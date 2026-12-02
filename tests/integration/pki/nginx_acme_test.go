@@ -48,7 +48,7 @@ import (
 	"time"
 )
 
-const nginxImage = "nginx@sha256:785835ea65db4bba6f021acc0f3be91b0fef76a53fe41f8588c6698d2aed0606"
+const nginxImage = "ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a"
 
 type fixtureConfig struct {
 	DSN, Network string
@@ -164,6 +164,10 @@ func command(t *testing.T, args ...string) string {
 // by their original window, including when preparing a software-emulated VM.
 func containerCommandContext(parent context.Context, args ...string) (context.Context, context.CancelFunc) {
 	budget := 12 * time.Second
+	if len(args) >= 2 && args[0] == "start" && args[1] == "-a" {
+		// Attached start waits for the pinned APK installation to exit.
+		budget = 60 * time.Second
+	}
 	if len(args) > 0 && os.Getenv("GATEBEAM_ACCEPTANCE_EXECUTION") == "software-emulated-vm" {
 		switch args[0] {
 		case "run", "start", "restart":
@@ -184,6 +188,23 @@ func write(t *testing.T, p string, b []byte) {
 		t.Fatal(e)
 	}
 }
+
+// The upstream unprivileged image omits the optional native ACME module.
+// Install the matching signed nginx.org package in a disposable container and
+// mount only the module into the real business Nginx fixture.
+func prepareNativeACMEModule(t *testing.T) string {
+	t.Helper()
+	const module = "/usr/lib/nginx/modules/ngx_http_acme_module.so"
+	container := command(t, "create", "--user", "0:0", "--memory", "128m", "--cpus", "1", "--pids-limit", "64",
+		"--entrypoint", "apk", nginxImage, "add", "--no-cache", "--repository",
+		"https://nginx.org/packages/mainline/alpine/v3.24/main", "nginx-module-acme=1.31.10.0.4.2-r1")
+	t.Cleanup(func() { command(t, "rm", "-f", container) })
+	command(t, "start", "-a", container)
+	path := filepath.Join(t.TempDir(), filepath.Base(module))
+	command(t, "cp", container+":"+module, path)
+	return path
+}
+
 func TestUnmodifiedNginxEABHTTP01Renewal(t *testing.T) { nativeACMEFixture(t, false) }
 func nativeACMEFixture(t *testing.T, mutual bool) {
 	binary := os.Getenv("GATEBEAM_P3_NATIVE_BINARY")
@@ -195,6 +216,7 @@ func nativeACMEFixture(t *testing.T, mutual bool) {
 		t.Fatal("owned PG container required")
 	}
 	requirePinnedNginx(t)
+	acmeModule := prepareNativeACMEModule(t)
 	db := testkit.Postgres(t)
 	ctx := context.Background()
 	var schema string
@@ -290,7 +312,7 @@ func nativeACMEFixture(t *testing.T, mutual bool) {
 	start := func(name, alias string, extra ...string) string {
 		t.Helper()
 		full := "p3-" + name + "-" + suffix
-		args := []string{"run", "-d", "--name", full, "--network", network, "--network-alias", alias, "--memory", "128m", "--cpus", "0.5", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1"}
+		args := []string{"run", "-d", "--user", "0:0", "--name", full, "--network", network, "--network-alias", alias, "--memory", "128m", "--cpus", "0.5", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1"}
 		args = append(args, extra...)
 		command(t, args...)
 		t.Cleanup(func() {
@@ -388,7 +410,7 @@ http {
 		if !mutual {
 			write(t, filepath.Join(lab, "business.crl"), []byte("unused"))
 		}
-		full := start(name, name+".internal.test", "-p", "127.0.0.1::443", "-v", filepath.Join(lab, name+".conf")+":/lab/"+name+".conf:ro", "-v", filepath.Join(lab, name+".eab")+":/lab/"+name+".eab:ro", "-v", filepath.Join(lab, "transport.pem")+":/lab/transport.pem:ro", "-v", state+":/state", "-v", filepath.Join(lab, "business.crl")+":/lab/business.crl:ro", "-v", filepath.Join(online, "root.pem")+":/lab/root.pem:ro", "--entrypoint", "nginx", nginxImage, "-c", "/lab/"+name+".conf", "-g", "daemon off;")
+		full := start(name, name+".internal.test", "-p", "127.0.0.1::443", "-v", acmeModule+":/usr/lib/nginx/modules/ngx_http_acme_module.so:ro", "-v", filepath.Join(lab, name+".conf")+":/lab/"+name+".conf:ro", "-v", filepath.Join(lab, name+".eab")+":/lab/"+name+".eab:ro", "-v", filepath.Join(lab, "transport.pem")+":/lab/transport.pem:ro", "-v", state+":/state", "-v", filepath.Join(lab, "business.crl")+":/lab/business.crl:ro", "-v", filepath.Join(online, "root.pem")+":/lab/root.pem:ro", "--entrypoint", "nginx", nginxImage, "-c", "/lab/"+name+".conf", "-g", "daemon off;")
 		containers[name] = full
 		addresses[name] = command(t, "port", full, "443/tcp")
 	}
@@ -420,7 +442,7 @@ http {
 	if bytes.Equal(firstA, firstB) {
 		t.Fatal("A/B shared leaf")
 	}
-	t.Log("unmodified Nginx 1.31.8/module 0.4.1: A/B EAB HTTP-01 issuance and trusted TLS PASS")
+	t.Log("unmodified Nginx 1.31.10/module 0.4.2: A/B EAB HTTP-01 issuance and trusted TLS PASS")
 	if mutual {
 		verifyBusinessMTLS(t, addresses, roots)
 		clientIdentityClosure(t, db, hc, roots, rootPEM, lab, online, bindings["client"], addresses, containers, ca, start)

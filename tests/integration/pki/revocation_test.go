@@ -243,7 +243,7 @@ func TestNativeNginxRevocationAndResumption(t *testing.T) {
 	if e = os.Chmod(filepath.Join(lab, "ok.txt"), 0644); e != nil {
 		t.Fatal(e)
 	}
-	command(t, "run", "-d", "--name", name, "--network", name, "--memory", "192m", "--cpus", "1", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "-p", "127.0.0.1::8443", "-p", "127.0.0.1::8444", "-p", "127.0.0.1::8080", "-v", lab+":/lab:ro", "--entrypoint", "nginx", nginxImage, "-c", "/lab/nginx.conf", "-g", "daemon off;")
+	command(t, "run", "-d", "--user", "0:0", "--name", name, "--network", name, "--memory", "192m", "--cpus", "1", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "-p", "127.0.0.1::8443", "-p", "127.0.0.1::8444", "-p", "127.0.0.1::8080", "-v", lab+":/lab:ro", "--entrypoint", "nginx", nginxImage, "-c", "/lab/nginx.conf", "-g", "daemon off;")
 	t.Cleanup(func() { cleanupCommand("rm", "-f", name) })
 	cached := command(t, "port", name, "8443/tcp")
 	cold := command(t, "port", name, "8444/tcp")

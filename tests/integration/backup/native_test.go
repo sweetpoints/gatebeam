@@ -108,7 +108,7 @@ func nginxClient(t *testing.T, root, server, issuer, client certPair, lists []by
 		}
 	}
 	name := fmt.Sprintf("gatebeam-o4-native-%d", time.Now().UnixNano())
-	docker(t, "run", "-d", "--name", name, "--label", "gatebeam.o4.run="+os.Getenv("GATEBEAM_TEST_BACKUP_RUN"), "--memory", "128m", "--cpus", "1", "--pids-limit", "64", "--read-only", "--tmpfs", "/tmp:size=16m", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "-v", dir+":/fixture:ro", "-p", "127.0.0.1::8443", "--entrypoint", "nginx", "nginx@sha256:785835ea65db4bba6f021acc0f3be91b0fef76a53fe41f8588c6698d2aed0606", "-c", "/fixture/nginx.conf", "-g", "daemon off;")
+	docker(t, "run", "-d", "--user", "0:0", "--name", name, "--label", "gatebeam.o4.run="+os.Getenv("GATEBEAM_TEST_BACKUP_RUN"), "--memory", "128m", "--cpus", "1", "--pids-limit", "64", "--read-only", "--tmpfs", "/tmp:size=16m", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "-v", dir+":/fixture:ro", "-p", "127.0.0.1::8443", "--entrypoint", "nginx", "ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a", "-c", "/fixture/nginx.conf", "-g", "daemon off;")
 	defer docker(t, "rm", "-f", name)
 	port := strings.TrimPrefix(docker(t, "port", name, "8443/tcp"), "127.0.0.1:")
 	pair, e := tls.X509KeyPair(append(pemCert(client), pemCert(issuer)...), pemKey(t, client))

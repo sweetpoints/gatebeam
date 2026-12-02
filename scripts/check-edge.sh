@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 mode="${1:-compiler}"
 case "$mode" in compiler|supervisor|runtime) ;; *) exit 2;; esac
 command -v docker >/dev/null
-image='nginx@sha256:785835ea65db4bba6f021acc0f3be91b0fef76a53fe41f8588c6698d2aed0606'
+image='ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a'
 # The pinned reference is a multi-platform index digest; .Id is the selected
 # platform's config digest and is necessarily different. Verify the retained
 # repository digest instead, without weakening the immutable reference.
@@ -12,7 +12,7 @@ actual=$(python3 scripts/bounded-command.py 10 docker image inspect "$image" --f
 python3 - "$image" "$actual" <<'PYIMAGE'
 import json,sys
 expected,actual=sys.argv[1],json.loads(sys.argv[2])
-if not isinstance(actual,list) or not any(x in (expected,'docker.io/library/'+expected) for x in actual):
+if not isinstance(actual,list) or expected not in actual:
     raise SystemExit('native Nginx immutable repository digest mismatch')
 PYIMAGE
 if [ "$mode" = runtime ]; then

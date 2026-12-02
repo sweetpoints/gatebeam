@@ -37,7 +37,7 @@ func TestBackupNativeLinuxExporterHasOnlyReadOnlySnapshotAndCiphertextMounts(t *
 	os.WriteFile(filepath.Join(cfgDir, "export.json"), b, 0600)
 	// Only ciphertext capsules, the SELECT-only login, binary and empty output
 	// are mounted. Offline recovery and API/edge/CA private files stay on host.
-	docker(t, "run", "--rm", "--network", "container:"+container, "--label", "gatebeam.o4.run="+os.Getenv("GATEBEAM_TEST_BACKUP_RUN"), "--memory", "512m", "--cpus", "1", "--pids-limit", "32", "--read-only", "--tmpfs", "/tmp:size=16m", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "-v", binary+":/gatebeam:ro", "-v", cfgDir+":/config:ro", "-v", s.Capsules+":/capsules:ro", "-v", spool+":/spool", "--entrypoint", "/gatebeam", "nginx@sha256:785835ea65db4bba6f021acc0f3be91b0fef76a53fe41f8588c6698d2aed0606", "--config", "/config/export.json")
+	docker(t, "run", "--rm", "--user", "0:0", "--network", "container:"+container, "--label", "gatebeam.o4.run="+os.Getenv("GATEBEAM_TEST_BACKUP_RUN"), "--memory", "512m", "--cpus", "1", "--pids-limit", "32", "--read-only", "--tmpfs", "/tmp:size=16m", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "-v", binary+":/gatebeam:ro", "-v", cfgDir+":/config:ro", "-v", s.Capsules+":/capsules:ro", "-v", spool+":/spool", "--entrypoint", "/gatebeam", "ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a", "--config", "/config/export.json")
 	a, e := (archive.Source{Directory: spool}).Latest(ctx, time.Hour)
 	if e != nil {
 		t.Fatal(e)

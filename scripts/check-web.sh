@@ -11,7 +11,7 @@ python3 scripts/aggregate-command.py 90 web/node_modules/.bin/vue-tsc --noEmit -
 python3 scripts/aggregate-command.py 90 web/node_modules/.bin/vite build web
 fi
 if [ "$GATEBEAM_WEB_SUITE" = ingress ] || [ "$GATEBEAM_WEB_SUITE" = pki ] || [ "$GATEBEAM_WEB_SUITE" = operations ]; then
- image='nginx@sha256:785835ea65db4bba6f021acc0f3be91b0fef76a53fe41f8588c6698d2aed0606'
+ image='ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a'
  arch=$(python3 scripts/bounded-command.py 10 docker image inspect "$image" --format '{{.Architecture}}')
  GOARCH="$arch" ./scripts/build-edge.sh
  export GATEBEAM_WEB_EDGE_BINARY="$PWD/.work/build/gatebeam"

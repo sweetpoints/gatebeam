@@ -179,7 +179,7 @@ func TestBootstrapCreatesConfirmedMinimalBundle(t *testing.T) {
 		t.Helper()
 		logical := name + "-" + service + "-secret"
 		volume := name + "_" + logical
-		docker(t, "run", "--rm", "--user", "0:0", "--read-only", "--network", "none", "--memory", "32m", "--cpus", ".5", "--pids-limit", "16", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--security-opt", "no-new-privileges:true", "--mount", "type=bind,src="+dirs[service]+",dst=/seed,readonly", "--mount", "type=volume,src="+volume+",dst=/dest", "--entrypoint", "sh", "nginx@sha256:785835ea65db4bba6f021acc0f3be91b0fef76a53fe41f8588c6698d2aed0606", "-ec", "cp /seed/* /dest/; chmod 700 /dest; chmod 600 /dest/*; chown -R 101:101 /dest")
+		docker(t, "run", "--rm", "--user", "0:0", "--read-only", "--network", "none", "--memory", "32m", "--cpus", ".5", "--pids-limit", "16", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--security-opt", "no-new-privileges:true", "--mount", "type=bind,src="+dirs[service]+",dst=/seed,readonly", "--mount", "type=volume,src="+volume+",dst=/dest", "--entrypoint", "sh", "ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a", "-ec", "cp /seed/* /dest/; chmod 700 /dest; chmod 600 /dest/*; chown -R 101:101 /dest")
 	}
 	seed("postgres")
 	compose("start", "postgres")

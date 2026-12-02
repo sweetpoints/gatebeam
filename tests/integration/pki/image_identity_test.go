@@ -37,7 +37,7 @@ func validatePinnedNginxMetadata(raw, architecture string) error {
 		return errors.New("invalid image config digest")
 	}
 	for _, reference := range image.RepoDigests {
-		if reference == nginxImage || reference == "docker.io/library/"+nginxImage {
+		if reference == nginxImage {
 			return nil
 		}
 	}
@@ -63,9 +63,9 @@ func TestPinnedNginxMetadataUsesRepositoryDigest(t *testing.T) {
 				return string(raw)
 			}
 			fullReference := valid
-			fullReference.RepoDigests = []string{"docker.io/library/" + nginxImage}
+			fullReference.RepoDigests = []string{nginxImage, "docker.io/library/nginx@sha256:" + strings.Repeat("f", 64)}
 			wrongReference := valid
-			wrongReference.RepoDigests = []string{"nginx@sha256:" + strings.Repeat("f", 64)}
+			wrongReference.RepoDigests = []string{strings.SplitN(nginxImage, "@", 2)[0] + "@sha256:" + strings.Repeat("f", 64)}
 			noReference := valid
 			noReference.RepoDigests = nil
 			wrongPlatform := valid
@@ -79,7 +79,7 @@ func TestPinnedNginxMetadataUsesRepositoryDigest(t *testing.T) {
 				valid     bool
 			}{
 				{"selected_config_differs_from_index", encode(valid), true},
-				{"fully_qualified_reference", encode(fullReference), true},
+				{"expected_reference_among_other_references", encode(fullReference), true},
 				{"wrong_repository_digest", encode(wrongReference), false},
 				{"missing_repository_digest", encode(noReference), false},
 				{"wrong_platform", encode(wrongPlatform), false},
