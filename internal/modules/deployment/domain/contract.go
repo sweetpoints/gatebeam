@@ -1,5 +1,13 @@
 package domain
 
+// ManagementHTTPSPort is reserved for the private management entry on hosts
+// and inside edge containers. Public business HTTPS remains on host port 443.
+const ManagementHTTPSPort = "8445"
+
+// ConfigurationFormat separates images with a private management listener
+// from older images that served the management virtual host on business TLS.
+const ConfigurationFormat uint32 = 3
+
 // RuntimeContract is compiled into the executable, available without config,
 // secrets, storage or network initialization. The operator inspects exact images.
 type RuntimeContract struct {
@@ -13,7 +21,7 @@ type RuntimeContract struct {
 }
 
 func CurrentRuntimeContract() RuntimeContract {
-	return RuntimeContract{ConfigurationFormat: 2, RuntimeProtocol: 1, BootFormat: BootFormat, SchemaMin: 27, SchemaMax: 27, RoleMin: 6, RoleMax: 7}
+	return RuntimeContract{ConfigurationFormat: ConfigurationFormat, RuntimeProtocol: 1, BootFormat: BootFormat, SchemaMin: 27, SchemaMax: 27, RoleMin: 6, RoleMax: 7}
 }
 
 func (c RuntimeContract) SupportsVersions(schema, roles int64) bool {

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"gatebeam/internal/modules/deployment/domain"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ocsp"
 	"io"
@@ -136,7 +137,11 @@ func (h LocalHost) functionalCanary(ctx context.Context, kind, id string) error 
 	if kind == "verify-private" {
 		return h.statusCanary(ctx)
 	}
-	host, port := edge.ManagementDomain, "443"
+	api, e := h.config("management")
+	if e != nil {
+		return e
+	}
+	host, port := edge.ManagementDomain, domain.ManagementHTTPSPort
 	var pair *tls.Certificate
 	trust, e := h.fileInRole("nginx", edge.ManagementTrustFile)
 	if e != nil {
@@ -167,7 +172,7 @@ func (h LocalHost) functionalCanary(ctx context.Context, kind, id string) error 
 	if e != nil {
 		return e
 	}
-	if e = VerifyManagementCanary(ctx, client, "https://"+host, "https://"+edge.ManagementDomain, spec, kind == "verify-api", id); e != nil {
+	if e = VerifyManagementCanary(ctx, client, "https://"+host, api.APIOrigin, spec, kind == "verify-api", id); e != nil {
 		return e
 	}
 	if kind == "verify-api" {

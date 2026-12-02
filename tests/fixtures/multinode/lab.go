@@ -606,7 +606,7 @@ func startNodes(t testing.TB, count int, firstReady func(*Lab)) *Lab {
 		api.APIPrivateNetwork = mainBase + "0/29"
 		api.APIOrigin = "https://management.dual.test"
 		api.ManagementDomain = "management.dual.test"
-		api.ManagementAddress = roleIP["nginx"] + ":8443"
+		api.ManagementAddress = roleIP["nginx"] + ":8445"
 		api.ManagementCertificateFile = "/run/gatebeam/management.pem"
 		api.ManagementTrustFile = "/run/gatebeam/roots.pem"
 		api.APITLSCertificateFile = "/run/gatebeam/api.pem"
@@ -701,7 +701,7 @@ func startNodes(t testing.TB, count int, firstReady func(*Lab)) *Lab {
 		// Register before starting any consumer; a partial startup must also
 		// quiesce every already-created peer before database role cleanup.
 		consumers = append(consumers, node)
-		routes := map[string]string{"0.0.0.0:80": roleIP["nginx"] + ":8080", "0.0.0.0:443": roleIP["nginx"] + ":8443", "0.0.0.0:9443": roleIP["management"] + ":9443", mainBase + "4:5432": "database:5432"}
+		routes := map[string]string{"0.0.0.0:80": roleIP["nginx"] + ":8080", "0.0.0.0:443": roleIP["nginx"] + ":8443", "0.0.0.0:8445": roleIP["nginx"] + ":8445", "0.0.0.0:9443": roleIP["management"] + ":9443", mainBase + "4:5432": "database:5432"}
 		for role, port := range HealthPorts {
 			routes["0.0.0.0:"+fmt.Sprint(port)] = roleIP[role] + ":9090"
 		}
@@ -709,7 +709,7 @@ func startNodes(t testing.TB, count int, firstReady func(*Lab)) *Lab {
 		raw, _ = json.Marshal(routes)
 		os.WriteFile(routeFile, raw, 0444)
 		routerArgs := []string{"create", "--name", node.Router, "--label", "gatebeam.fixture.run=" + run, "--user", "101:101", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "128m", "--cpus", "0.5", "--pids-limit", "64", "--sysctl", "net.ipv4.ip_unprivileged_port_start=0", "--network", network, "--ip", vm, "--network-alias", "gateway-" + label + ".dual.test", "--mount", "type=bind,src=" + probe + ",dst=/router.test,readonly", "-e", "GATEBEAM_TEST_TCP_ROUTES=env", "-e", "GATEBEAM_TEST_TCP_ROUTES_JSON=" + string(raw), "--entrypoint", "/router.test"}
-		for _, port := range []int{80, 443, 9443, 8444, 8081, 19091, 19092, 19093, 19094, 19095} {
+		for _, port := range []int{80, 443, 9443, 8444, 8445, 8081, 19091, 19092, 19093, 19094, 19095} {
 			routerArgs = append(routerArgs, "-p", "127.0.0.1::"+fmt.Sprint(port))
 		}
 		routerArgs = append(routerArgs, "gatebeam-edge:local")
@@ -777,7 +777,7 @@ func startNodes(t testing.TB, count int, firstReady func(*Lab)) *Lab {
 		node.prepareCompose(t, "start", "nginx", "management", "background-jobs", "log-query")
 		rootPool := x509.NewCertPool()
 		rootPool.AppendCertsFromPEM(trust)
-		node.PublicClient = fixtureTLSClient(rootPool, "management.dual.test", node.Port(t, 443), nil)
+		node.PublicClient = fixtureTLSClient(rootPool, "management.dual.test", node.Port(t, 8445), nil)
 		pair, e := tls.X509KeyPair(clientCert, clientKey)
 		if e != nil {
 			t.Fatal(e)

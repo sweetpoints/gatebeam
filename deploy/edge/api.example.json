@@ -5,9 +5,9 @@
   "identity_file": "/run/gatebeam/identity.agekey",
   "api_listen": "172.31.0.3:9443",
   "api_private_network": "172.31.0.0/29",
-  "api_origin": "https://management.example.com",
+  "api_origin": "https://management.example.com:8445",
   "management_domain": "management.example.com",
-  "management_address": "10.42.0.30:443",
+  "management_address": "10.42.0.30:8445",
   "management_certificate_file": "/run/gatebeam/management.pem",
   "management_trust_file": "/run/gatebeam/management-ca.pem",
   "protected_networks": [

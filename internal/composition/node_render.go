@@ -119,7 +119,7 @@ func RenderNodeConfigs(ctx context.Context, r NodeRenderRequest) error {
 			}
 		case "management":
 			c.HealthEndpoints = health
-			c.ManagementAddress = net.JoinHostPort(r.Node.PrivateAddress, "443")
+			c.ManagementAddress = net.JoinHostPort(r.Node.PrivateAddress, domain.ManagementHTTPSPort)
 		case "background-jobs":
 			c.BackupSpoolDirectory = "/var/lib/gatebeam/backups"
 			c.ManagementAPIAddress = net.JoinHostPort(r.Node.PrivateAddress, "9443")
