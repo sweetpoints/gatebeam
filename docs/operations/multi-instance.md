@@ -14,14 +14,16 @@
 
 | 服务 | 每台 VM 的职责 | 对外连接 |
 |---|---|---|
-| nginx | 同一进程树内的 Go supervisor 和 Nginx，确认后的本地启动基线、TLS/mTLS、OCSP DER 缓存、日志轮转 | 公网 80/443 映射容器 8080/8443；私网健康端口默认 19091 |
+| nginx | 同一进程树内的 Go supervisor 和 Nginx，确认后的本地启动基线、TLS/mTLS、OCSP DER 缓存、日志轮转 | 公网业务 80/443 映射容器 8080/8443。后台 HTTPS 仅发布到 VM 私网地址的 8445。私网健康端口默认 19091 |
 | management | 同一个逻辑管理后台的两个 API/Web 副本，账号及会话共享 | 本机及对端网关通过私网 9443 和标准 mTLS 访问；健康端口默认 19092 |
 | background-jobs | PG 租约协调的全局任务，以及按节点归属的采集、归档和本地查询 | 外部 PG、供应商、R2；仅通过同机 Unix socket 访问 query；健康端口默认 19093 |
 | log-query | 同机 worker 调用的受限 DuckDB，R2 只读和同机 spool 只读 | 查询仅 Unix socket，不提供查询网络 API、不含 DB 登录；私网只读健康端口默认 19095 |
 
 公网入口使用 regional external passthrough Network Load Balancer，TLS 在 Nginx 终止。私网 CA 使用独立稳定的内部 L4 入口，逻辑 ACME/状态域名保持稳定，TLS 在 CA 终止。在网关模板的 `protected_networks` 中填写独立 CA 及其内网入口的地址或网段，防止将这些地址设为业务上游。渲染节点配置时会保留这些网段，并补充两台网关的内网地址。节点 manifest 分别记录网关公网和私网入口的 backend service，以及本节点 instance group。滚动升级按节点摘除这两个网关入口的成员，独立 CA 的入口不参与变更。GCP LB、instance group、health check、DNS、TLS/防火墙和保留磁盘需单独准备，本地构建及测试不会修改它们。
 
-网关入口健康检查使用 `/readyz/data`。独立 CA 的验收使用 ACME 目录和签名 OCSP 响应。健康端口只绑定 VM 私网地址并由防火墙限定来源。健康监听只有 GET 探针；维护、排空、管理上游排除只能通过角色专属的 0600 Unix socket。控制 socket 不属于公开管理账号权限。
+后台域名仅在私网解析。经 VPN 或按需 IAP SSH 隧道访问后台的 8445。Docker 在 VM 的私网地址发布该端口，公网转发规则只发布业务 80/443。为直接访问 8445 的后台将 `api_origin` 配为 `https://<后台域名>:8445`。后台的管理 API 上游仍经私网 9443 使用 mTLS。
+
+网关入口健康检查使用 `/readyz/data`。独立 CA 的验收使用 ACME 目录和签名 OCSP 响应。各角色健康端口默认绑定 VM 私网地址。GCP 外部透传负载均衡将探测发往转发规则 VIP。只对 Nginx 的健康端口，在配置防火墙允许 Google 健康检查来源和受控私网运维来源后，在本机 `.env` 设置 `GATEBEAM_NGINX_HEALTH_BIND=0.0.0.0`，让同一 `19091` 能接收 VIP 探测和本机私网状态检查。健康检查用 HTTP 固定端口 `19091` 和路径 `/readyz/data`。公网转发规则继续只接收业务 80/443。用 GCP backend 状态实际确认 A、B 均健康。 [GCP 外部透传健康检查](https://docs.cloud.google.com/load-balancing/docs/network/networklb-backend-service#health-checks)健康监听只有 GET 探针；维护、排空、管理上游排除只能通过角色专属的 0600 Unix socket。控制 socket 不属于公开管理账号权限。
 
 容器中的 `172.31.0.x` 和 query 的 `172.29.0.x` 是各主机本地绑定，跨机上游必须使用 VM 的互通内网地址。两个宿主机可以有相同容器地址；地址不作为节点身份。节点/代次、PG 连接身份和注册的独立加密身份共同约束本地任务、证书信封及发布回执。
 
@@ -105,7 +107,7 @@ Cloudflare DNS 仍由管理员手工切换，可保留两条入口记录，让�
 
 若新容器已完成更新，但第一轮只读验证明确失败，此时管理上游和两个 LB 成员尚未加回，执行器会记录补偿步骤，仅恢复该节点原先批准的镜像，重新完成 API/私网/公网验证、加入和观察，最终批次标为 `rolled_back` 并返回非零结果，另一节点不升级。原计划与补偿步骤同时保留。更新命令的未知结果不能按“验证失败”处理；回退过程本身失败也会暂停。已经重新加回后的观察或基础设施故障会保留健康节点并暂停，需核对具体外部结果后处理。所有回退保留本地证书、撤销和时钟下限，不自动恢复旧 PG 或执行 goose down。
 
-实际预检还会在无网络、只读文件系统、无秘密/持久卷、cap-drop-ALL 的一次性容器中调用当前与候选固定镜像的 `gatebeam --runtime-contract`。输出必须声明本次 schema/角色迁移范围、runtime protocol 1、boot format 1 和 configuration format 2；不能仅凭 inventory 的兼容性确认绕过。该命令在读取任何配置之前返回编译清单。缺少该命令或不满足契约的镜像会被预检拒绝。
+实际预检还会在无网络、只读文件系统、无秘密/持久卷、cap-drop-ALL 的一次性容器中调用当前与候选固定镜像的 `gatebeam --runtime-contract`。输出必须声明本次 schema/角色迁移范围、runtime protocol 1、boot format 1 和 configuration format 3；不能仅凭 inventory 的兼容性确认绕过。该命令在读取任何配置之前返回编译清单。缺少该命令或不满足契约的镜像会被预检拒绝。
 
 实际云端执行还必须提供容量资格记录。可在 intent 增加 `capacity_report_file` 指向受保护 JSON；其内容为 `kind:production`、真实 `required_peak_rps` 和 `trials`。每份 trial 绑定 `node{id,epoch}`、完整 GCP `machine_type` 资源名、四个角色的精确 `images`、每角色 `limits{memory_bytes,nano_cpus,pids}`、`duration_seconds`、`requests`、`errors`、`p95_millis` 和实际 `workload` 描述。各节点的当前及候选镜像组合均须覆盖，相同组合可复用同一 trial。每份至少 10 秒且零错误。每次摘流后由已测的单机或已测的组合承担声明峰值。工具固化规范化内容摘要，并在云端重新核对 VM 类型、宿主实际容器资源限制和固定镜像。该记录必须来自可信的实际测量及人工核对，工具不会凭一个“兼容”确认推断真实业务峰值。没有记录时仍可查看 dry-run 计划，但实际执行会在读取 DB 配置/进行云操作之前被拒绝。
 
@@ -148,7 +150,7 @@ API 私网 mTLS 的信任链与撤销信息会自动重读；受控 `certificate
 
 capsule 的不可变 epoch 约束的是网关角色的解密身份；证书、信任和管理摘流状态变化会产生同 epoch 的新密封快照，保留历史密钥快照。旧格式缺少密钥指纹时，只允许原样读取，发生变化需要受控的新备份 epoch。正常摘流、证书续期和角色重启不会把可变状态误当作密钥替换。
 
-本次增强要求 configuration format 2。早期 protocol 1 开发镜像缺少新的证书配置/安全契约，也不能作为本版本自动回退目标；上线前必须确认当前与候选镜像都符合完整离线契约。配置与撤销下限不随程序回退而降低。
+私网后台监听要求 configuration format 3。早期 format 2 镜像把管理虚拟主机绑定到业务 TLS 端口，升级器拒绝将它作为本版本的候选或自动回退镜像。配置与撤销下限不随程序回退而降低。
 
 GCP 内网 DNS 可使用平台元数据 DNS 地址 `169.254.169.254:53` 或 `[fd20:ce::254]:53`；这里只为固定 DNS 目标开放 53，未开放元数据 HTTP 地址或任意 link-local 目标。[GCP 内网 DNS 官方说明](https://docs.cloud.google.com/compute/docs/internal-dns)。
 

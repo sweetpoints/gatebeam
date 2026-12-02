@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"gatebeam/internal/modules/deployment/domain"
 	"net/netip"
 	"slices"
 	"strings"
@@ -132,7 +133,12 @@ func (b *builder) management(w *strings.Builder) error {
 		proxy = "return 503;"
 	}
 	fmt.Fprintf(w, `server {
- listen 8443 ssl;
+ listen %s ssl default_server;
+ ssl_reject_handshake on;
+ return 444;
+}
+server {
+ listen %s ssl;
  server_name %s;
  ssl_certificate materials/management.pem;
  ssl_certificate_key materials/management.key;
@@ -153,6 +159,6 @@ func (b *builder) management(w *strings.Builder) error {
   %s
  }
 }
-`, m.Domain, m.Domain, m.Domain, m.Domain, proxy)
+`, domain.ManagementHTTPSPort, domain.ManagementHTTPSPort, m.Domain, m.Domain, m.Domain, m.Domain, proxy)
 	return nil
 }

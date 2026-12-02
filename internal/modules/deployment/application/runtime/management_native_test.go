@@ -120,7 +120,7 @@ func TestNativeManagementPeerFallbackDoesNotReplayWrites(t *testing.T) {
 		t.Fatal(e)
 	}
 	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "management.test", MinVersion: tls.VersionTLS12}, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:8443")
+		return (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:8445")
 	}}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
@@ -138,6 +138,22 @@ func TestNativeManagementPeerFallbackDoesNotReplayWrites(t *testing.T) {
 	}
 	if code, body := request("GET"); code != 200 || body != "A:session=shared-session" {
 		t.Fatal("local API not preferred", code, body)
+	}
+	public := transport.Clone()
+	public.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:8443")
+	}
+	defer public.CloseIdleConnections()
+	outside := &http.Client{Transport: public, Timeout: time.Second}
+	for _, path := range []string{"/", "/_gatebeam/ready"} {
+		response, err := outside.Get("https://management.test" + path)
+		if response != nil {
+			response.Body.Close()
+			t.Fatalf("public listener served the management virtual host on %s", path)
+		}
+		if err == nil || !strings.Contains(err.Error(), "tls: unrecognized name") {
+			t.Fatalf("public listener did not reject management SNI on %s: %v", path, err)
+		}
 	}
 	if code, _ := request("POST"); code != 502 || writesA.Load() != 1 || writesB.Load() != 0 {
 		t.Fatal("unknown-result POST replayed", code, writesA.Load(), writesB.Load())

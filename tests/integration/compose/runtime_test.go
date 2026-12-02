@@ -124,7 +124,7 @@ func TestBootstrapCreatesConfirmedMinimalBundle(t *testing.T) {
 		}
 		s["image"] = "gatebeam-" + image + ":local"
 		if role == "edge" {
-			s["ports"] = []string{"127.0.0.1::8443", "127.0.0.1::8080"}
+			s["ports"] = []string{"127.0.0.1::8445", "127.0.0.1::8080"}
 		}
 		mounts := []string{name + "-" + role + "-secret:/run/gatebeam:ro", binary + ":/capabilities:ro"}
 		if gateway := os.Getenv("GATEBEAM_COMPOSE_GATEWAY_BINARY"); gateway != "" && os.Getenv("GATEBEAM_COMPOSE_EXACT_IMAGES") != "1" {
@@ -280,7 +280,7 @@ func TestBootstrapCreatesConfirmedMinimalBundle(t *testing.T) {
 	}
 	configs := map[string]bootstrap.Config{
 		"edge":         {Environment: "production", Mode: "edge", DatabaseFile: "/run/gatebeam/database", CertificateIdentityFile: "/run/gatebeam/leaf.agekey", CertificateProviderRecipient: provider.Recipient(), EdgeRoot: "/var/lib/gatebeam", ManagementDomain: "management.test", ManagementAPIAddress: "172.31.0.3:8080", ManagementCertificateFile: "/run/gatebeam/management.pem", ManagementKeyFile: "/run/gatebeam/management.key", ManagementTrustFile: "/run/gatebeam/roots.pem", ProtectedNetworks: []string{"172.31.0.0/29", "172.31.0.0/29"}, ACMEWebRoot: "/var/lib/gatebeam/acme"},
-		"api":          {Environment: "production", Mode: "api", DatabaseFile: "/run/gatebeam/database", IdentityFile: "/run/gatebeam/identity.agekey", APIListen: "172.31.0.3:8080", APIPrivateNetwork: "172.31.0.0/29", APIOrigin: "https://management.test", ManagementDomain: "management.test", ManagementAddress: "172.31.0.2:8443", ManagementCertificateFile: "/run/gatebeam/management.pem", ManagementTrustFile: "/run/gatebeam/roots.pem"},
+		"api":          {Environment: "production", Mode: "api", DatabaseFile: "/run/gatebeam/database", IdentityFile: "/run/gatebeam/identity.agekey", APIListen: "172.31.0.3:8080", APIPrivateNetwork: "172.31.0.0/29", APIOrigin: "https://management.test", ManagementDomain: "management.test", ManagementAddress: "172.31.0.2:8445", ManagementCertificateFile: "/run/gatebeam/management.pem", ManagementTrustFile: "/run/gatebeam/roots.pem"},
 		"worker":       {Environment: "production", Mode: "worker", DatabaseFile: "/run/gatebeam/database", ManagementAPIAddress: "172.31.0.3:8080", CertificateProviderIdentityFile: "/run/gatebeam/provider.agekey", CertificateRecipient: leaf.Recipient(), ACMEWebRoot: "/var/lib/gatebeam/acme", LogDirectory: "/var/lib/gatebeam/logs", LogSpoolDirectory: "/var/lib/gatebeam/spool", QuerySocket: "/run/query/query.sock"},
 		"query-worker": {Environment: "production", Mode: "query", QueryCredentialsFile: "/run/gatebeam/objectstore.json", QuerySocket: "/run/query/query.sock", QueryLocalDirectory: "/var/lib/gatebeam/spool"},
 	}
@@ -417,7 +417,7 @@ func TestBootstrapCreatesConfirmedMinimalBundle(t *testing.T) {
 		t.Fatal("initialized bundle differs from enrollment reference", e)
 	}
 	compose("start", "nginx")
-	address := compose("port", "nginx", "8443")
+	address := compose("port", "nginx", "8445")
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(roots)
 	hc := &http.Client{Timeout: time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "management.test", MinVersion: tls.VersionTLS12}, DialContext: func(ctx context.Context, network, addressIgnored string) (net.Conn, error) {

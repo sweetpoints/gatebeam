@@ -115,6 +115,12 @@ func TestOldProtocolOneImageCannotIgnorePrivateTLSConfiguration(t *testing.T) {
 	if (LocalHost{Runner: old}).verifyImageContract(t.Context(), "registry.test/api@sha256:"+strings.Repeat("a", 64)) == nil {
 		t.Fatal("old config parser approved for new private TLS and safety configuration")
 	}
+	sharedListener := domain.CurrentRuntimeContract()
+	sharedListener.ConfigurationFormat = 2
+	legacy, _ := json.Marshal(sharedListener)
+	if (LocalHost{Runner: contractJSONRunner(legacy)}).verifyImageContract(t.Context(), "registry.test/api@sha256:"+strings.Repeat("a", 64)) == nil {
+		t.Fatal("image with a shared management listener was accepted")
+	}
 	raw, _ := json.Marshal(domain.CurrentRuntimeContract())
 	if e := (LocalHost{Runner: contractJSONRunner(raw)}).verifyImageContract(t.Context(), "registry.test/api@sha256:"+strings.Repeat("a", 64)); e != nil {
 		t.Fatal(e)

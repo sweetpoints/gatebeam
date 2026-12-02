@@ -128,7 +128,8 @@ services:
         ports:
             - ${EDGE_BIND:?Set gateway ingress bind}:80:8080
             - ${EDGE_BIND:?Set gateway ingress bind}:443:8443
-            - ${NODE_PRIVATE_ADDRESS:?Set this VM private address}:${GATEBEAM_NGINX_HEALTH_PORT:?Set role health port}:9090
+            - ${NODE_PRIVATE_ADDRESS:?Set this VM private address}:8445:8445
+            - ${GATEBEAM_NGINX_HEALTH_BIND:-${NODE_PRIVATE_ADDRESS:?Set this VM private address}}:${GATEBEAM_NGINX_HEALTH_PORT:?Set role health port}:9090
         read_only: true
         restart: on-failure:5
         security_opt:

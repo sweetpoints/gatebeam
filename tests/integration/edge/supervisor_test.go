@@ -121,7 +121,7 @@ func TestI4EdgeManagementAndDatabaseOutage(t *testing.T) {
 		t.Fatal(e)
 	}
 	edgeCfg := bootstrap.Config{Environment: "production", Mode: "edge", DatabaseFile: "/fixture/edge-database", EdgeRoot: "/state", ManagementDomain: "management.test", ManagementAPIAddress: net.JoinHostPort(apiIP.String(), "8080"), ManagementCertificateFile: "/fixture/management.pem", ManagementKeyFile: "/fixture/management.key", ManagementTrustFile: "/fixture/management-ca.pem", ProtectedNetworks: []string{subnet}}
-	apiCfg := bootstrap.Config{Environment: "production", Mode: "api", DatabaseFile: "/fixture/api-database", IdentityFile: "/fixture/identity.agekey", APIListen: net.JoinHostPort(apiIP.String(), "8080"), APIPrivateNetwork: subnet, APIOrigin: "https://management.test", ManagementDomain: "management.test", ManagementAddress: net.JoinHostPort(edgeIP.String(), "8443"), ManagementCertificateFile: "/fixture/management.pem", ManagementTrustFile: "/fixture/management-ca.pem"}
+	apiCfg := bootstrap.Config{Environment: "production", Mode: "api", DatabaseFile: "/fixture/api-database", IdentityFile: "/fixture/identity.agekey", APIListen: net.JoinHostPort(apiIP.String(), "8080"), APIPrivateNetwork: subnet, APIOrigin: "https://management.test", ManagementDomain: "management.test", ManagementAddress: net.JoinHostPort(edgeIP.String(), "8445"), ManagementCertificateFile: "/fixture/management.pem", ManagementTrustFile: "/fixture/management-ca.pem"}
 	apiCfg.HTTPSGatewayReady = true // negative readiness below must ignore this legacy declaration
 	for name, cfg := range map[string]bootstrap.Config{"edge.json": edgeCfg, "api.json": apiCfg} {
 		b, _ := json.Marshal(cfg)
@@ -153,7 +153,7 @@ func TestI4EdgeManagementAndDatabaseOutage(t *testing.T) {
 		args := []string{"docker", "create", "--name", name, "--user", "101:101", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "256m", "--cpus", "1", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "--tmpfs", "/tmp:size=32m,mode=1777", "--mount", "type=bind,src=" + files + ",dst=/fixture,readonly", "--mount", "type=bind,src=" + binary + ",dst=/gatebeam,readonly", "--entrypoint", "/gatebeam"}
 		if publish {
 			args = append(args, "--network", "bridge", "--mount", "type=bind,src="+stateDir+",dst=/state")
-			args = append(args, "-p", "127.0.0.1::8443", "-p", "127.0.0.1::8080")
+			args = append(args, "-p", "127.0.0.1::8445", "-p", "127.0.0.1::8080")
 		}
 		if !publish {
 			args = append(args, "--network", network, "--ip", ip)
@@ -174,7 +174,7 @@ func TestI4EdgeManagementAndDatabaseOutage(t *testing.T) {
 		})
 	}
 	start(edgeName, edgeIP.String(), "edge.json", true)
-	tlsPort := strings.TrimPrefix(command(t, "docker", "port", edgeName, "8443/tcp"), "127.0.0.1:")
+	tlsPort := strings.TrimPrefix(command(t, "docker", "port", edgeName, "8445/tcp"), "127.0.0.1:")
 	httpPort := strings.TrimPrefix(command(t, "docker", "port", edgeName, "8080/tcp"), "127.0.0.1:")
 	pool := caPool(ca.pem)
 	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "management.test"}, DisableKeepAlives: true}}
@@ -275,7 +275,7 @@ func TestI4EdgeManagementAndDatabaseOutage(t *testing.T) {
 	// Mid-switch interrupted journaling is covered independently by native recovery.
 	command(t, "docker", "kill", "--signal", "KILL", edgeName)
 	command(t, "docker", "start", edgeName)
-	tlsPort = strings.TrimPrefix(command(t, "docker", "port", edgeName, "8443/tcp"), "127.0.0.1:")
+	tlsPort = strings.TrimPrefix(command(t, "docker", "port", edgeName, "8445/tcp"), "127.0.0.1:")
 	httpPort = strings.TrimPrefix(command(t, "docker", "port", edgeName, "8080/tcp"), "127.0.0.1:")
 	await("/_gatebeam/ready")
 	await("/readyz")

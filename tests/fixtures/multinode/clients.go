@@ -46,7 +46,7 @@ func (n *Node) RefreshClients(t testing.TB, trust []byte) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	n.PublicClient = fixtureTLSClient(pool, "management.dual.test", n.Port(t, 443), nil)
+	n.PublicClient = fixtureTLSClient(pool, "management.dual.test", n.Port(t, 8445), nil)
 	n.APIClient = fixtureTLSClient(pool, "management-api.dual.test", n.Port(t, 9443), &pair)
 	n.CAClient = fixtureTLSClient(pool, "ca.dual.test", n.CAAddress, nil)
 }

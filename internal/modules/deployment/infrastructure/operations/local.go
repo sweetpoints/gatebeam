@@ -205,7 +205,7 @@ func (h LocalHost) verifyTLS(ctx context.Context, kind string) error {
 		host, port, trustFile = edge.ManagementAPIName, "9443", edge.ManagementAPITrustFile
 		certificate, key = edge.ManagementAPIClientCertificateFile, edge.ManagementAPIClientKeyFile
 	case "verify-public":
-		host, port, trustFile = edge.ManagementDomain, "443", edge.ManagementTrustFile
+		host, port, trustFile = edge.ManagementDomain, domain.ManagementHTTPSPort, edge.ManagementTrustFile
 	case "verify-private":
 		return h.externalCADirectory(ctx)
 	default:
@@ -319,7 +319,7 @@ func (h LocalHost) checkCapacityLimits(ctx context.Context, evidence *domain.Cap
 func (h LocalHost) verifyImageContract(ctx context.Context, image string) error {
 	raw, e := h.command(ctx, "run", "--rm", "--network", "none", "--read-only", "--user", "101:101", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "64m", "--pids-limit", "32", "--entrypoint", "/usr/local/bin/gatebeam", image, "--runtime-contract")
 	var v domain.RuntimeContract
-	if e != nil || json.Unmarshal(raw, &v) != nil || v.ConfigurationFormat != 2 || v.RuntimeProtocol != 1 || v.BootFormat != domain.BootFormat || v.SchemaMin < 1 || v.SchemaMin > 27 || v.SchemaMax < 27 || v.RoleMin < 1 || v.RoleMin > 6 || v.RoleMax < 6 {
+	if e != nil || json.Unmarshal(raw, &v) != nil || v.ConfigurationFormat != domain.ConfigurationFormat || v.RuntimeProtocol != 1 || v.BootFormat != domain.BootFormat || v.SchemaMin < 1 || v.SchemaMin > 27 || v.SchemaMax < 27 || v.RoleMin < 1 || v.RoleMin > 6 || v.RoleMax < 6 {
 		return ErrOperation
 	}
 	return nil

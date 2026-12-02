@@ -305,7 +305,7 @@ func startPublicEdge(t *testing.T, f *fixture, issuer pkicrypto.Issuer, specID, 
 		if err != nil {
 			t.Fatal(err)
 		}
-		apiCfg := bootstrap.Config{Environment: "production", Mode: "api", DatabaseFile: "/api/database", IdentityFile: "/api/identity.agekey", APIListen: net.JoinHostPort(apiIP.String(), "8080"), APIPrivateNetwork: subnet, APIOrigin: "https://management.test", ManagementDomain: "management.test", ManagementAddress: net.JoinHostPort(edgeIP.String(), "8443"), ManagementCertificateFile: "/api/management.pem", ManagementTrustFile: "/api/roots.pem"}
+		apiCfg := bootstrap.Config{Environment: "production", Mode: "api", DatabaseFile: "/api/database", IdentityFile: "/api/identity.agekey", APIListen: net.JoinHostPort(apiIP.String(), "8080"), APIPrivateNetwork: subnet, APIOrigin: "https://management.test", ManagementDomain: "management.test", ManagementAddress: net.JoinHostPort(edgeIP.String(), "8445"), ManagementCertificateFile: "/api/management.pem", ManagementTrustFile: "/api/roots.pem"}
 		body, err := json.Marshal(apiCfg)
 		if err != nil {
 			t.Fatal(err)
@@ -319,7 +319,7 @@ func startPublicEdge(t *testing.T, f *fixture, issuer pkicrypto.Issuer, specID, 
 	address := ""
 	startNative := func() {
 
-		nativeCommand(t, "create", "--name", name, "--network", "bridge", "--user", "101:101", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:size=64m,mode=1777", "--memory", "256m", "--cpus", "1", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "-p", "127.0.0.1::8443", "-p", "127.0.0.1::8080", "-v", edgeFiles+":/fixture:ro", "-v", state+":/state", "-v", filepath.Join(root, "challenges")+":/challenges:ro", "-v", binary+":/gatebeam:ro", "--entrypoint", "/gatebeam", "ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a", "--config", "/fixture/edge.json")
+		nativeCommand(t, "create", "--name", name, "--network", "bridge", "--user", "101:101", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:size=64m,mode=1777", "--memory", "256m", "--cpus", "1", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "-p", "127.0.0.1::8443", "-p", "127.0.0.1::8445", "-p", "127.0.0.1::8080", "-v", edgeFiles+":/fixture:ro", "-v", state+":/state", "-v", filepath.Join(root, "challenges")+":/challenges:ro", "-v", binary+":/gatebeam:ro", "--entrypoint", "/gatebeam", "ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a", "--config", "/fixture/edge.json")
 		nativeCommand(t, "network", "connect", "--ip", edgeIP.String(), network, name)
 		nativeCommand(t, "start", name)
 		address = nativeCommand(t, "port", name, "8443/tcp")
@@ -336,7 +336,7 @@ func startPublicEdge(t *testing.T, f *fixture, issuer pkicrypto.Issuer, specID, 
 			}
 			until := started.Add(preparation)
 			for {
-				conn, err := tls.DialWithDialer(&net.Dialer{Timeout: time.Second}, "tcp", address, &tls.Config{RootCAs: pool, ServerName: "management.test", MinVersion: tls.VersionTLS12})
+				conn, err := tls.DialWithDialer(&net.Dialer{Timeout: time.Second}, "tcp", nativeCommand(t, "port", name, "8445/tcp"), &tls.Config{RootCAs: pool, ServerName: "management.test", MinVersion: tls.VersionTLS12})
 				if err == nil {
 					conn.Close()
 					t.Logf("initial management TLS ready: elapsed=%s preparation_budget=%s; renewal certificate deadline remains 10s", time.Since(started), preparation)
