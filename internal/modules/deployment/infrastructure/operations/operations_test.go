@@ -3,6 +3,7 @@ package operations
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"gatebeam/internal/modules/deployment/application/upgrade"
 	"gatebeam/internal/modules/deployment/domain"
 	"net"
@@ -124,5 +125,49 @@ func TestOldProtocolOneImageCannotIgnorePrivateTLSConfiguration(t *testing.T) {
 	raw, _ := json.Marshal(domain.CurrentRuntimeContract())
 	if e := (LocalHost{Runner: contractJSONRunner(raw)}).verifyImageContract(t.Context(), "registry.test/api@sha256:"+strings.Repeat("a", 64)); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestImageRestrictionAppliesToRollbackAndObservedRejoin(t *testing.T) {
+	const oldRepository = "registry.test/previous@sha256:"
+	const observedRepository = "registry.test/running@sha256:"
+	digest := strings.Repeat("a", 64)
+	images := map[string]string{"nginx": oldRepository + digest}
+	adapter := Adapter{AdmitImages: func(_ context.Context, images map[string]string, _ func() error) error {
+		if !strings.HasSuffix(images["nginx"], digest) {
+			t.Fatalf("incorrect images checked: %v", images)
+		}
+		return upgrade.ErrImageRestricted
+	}}
+	for _, kind := range []string{"approve-images", "update"} {
+		rollback := upgrade.Step{Kind: kind, Images: images}
+		if op, err := adapter.Apply(t.Context(), rollback); !errors.Is(err, upgrade.ErrImageRestricted) || op != (upgrade.OperationRef{}) {
+			t.Fatalf("%s allowed restricted rollback: %v, %v", kind, op, err)
+		}
+	}
+
+	raw, err := os.ReadFile("../../../../../deploy/nodes/a.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var node domain.NodeDeployment
+	if err := json.Unmarshal([]byte(strings.NewReplacer("REPLACE_64_HEX", strings.Repeat("b", 64), "REPLACE", "owned").Replace(string(raw))), &node); err != nil {
+		t.Fatal(err)
+	}
+	running := make(map[string]string, len(node.Roles))
+	for role, value := range node.Roles {
+		running[role] = value.Image
+	}
+	running["nginx"] = observedRepository + digest
+	status, err := json.Marshal(upgrade.NodeState{Images: running})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter.Host.Runner = contractJSONRunner(status)
+	for _, kind := range []string{"management-restore", "private-add", "public-add"} {
+		step := upgrade.Step{Kind: kind, Node: node.Node, Targets: []domain.NodeDeployment{node}}
+		if err := adapter.CheckBeforeStep(t.Context(), step); !errors.Is(err, upgrade.ErrImageRestricted) {
+			t.Fatalf("%s ignored restricted running image: %v", kind, err)
+		}
 	}
 }

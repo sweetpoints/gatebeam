@@ -38,6 +38,7 @@ type Adapter struct {
 	Host               SSHHost
 	Approver           ImageApprover
 	CheckCompatibility func(context.Context) error
+	AdmitImages        func(context.Context, map[string]string, func() error) error
 }
 
 func (a *Adapter) step(id string) (upgrade.Step, error) {
@@ -112,6 +113,9 @@ func (a *Adapter) checkRemainingCapacity(ctx context.Context, s upgrade.Step) er
 // CheckBeforeStep runs before persisting an in-flight operation. A failed
 // read-only check leaves a paused step with no uncertain write to reconcile.
 func (a *Adapter) CheckBeforeStep(ctx context.Context, s upgrade.Step) error {
+	if err := a.withImageAdmission(ctx, s, func() error { return nil }); err != nil {
+		return err
+	}
 	switch s.Kind {
 	case "update", "approve-images":
 		for _, planned := range a.Plan.Steps {
@@ -136,7 +140,55 @@ func (a *Adapter) CheckBeforeStep(ctx context.Context, s upgrade.Step) error {
 	}
 }
 
+func (a *Adapter) withImageAdmission(ctx context.Context, s upgrade.Step, action func() error) error {
+	var images map[string]string
+	switch s.Kind {
+	case "precheck", "approve-images", "update":
+		images = s.Images
+	case "host-start":
+		node, err := a.node(s)
+		if err != nil {
+			return err
+		}
+		images = make(map[string]string, len(node.Roles))
+		for role, configuration := range node.Roles {
+			images[role] = configuration.Image
+		}
+	case "management-restore", "private-add", "public-add":
+		node, err := a.node(s)
+		if err != nil {
+			return err
+		}
+		state, err := a.Host.Observe(ctx, node)
+		if err != nil || len(state.Images) != len(node.Roles) {
+			return upgrade.ErrImageRestrictionsUnavailable
+		}
+		for role := range node.Roles {
+			if state.Images[role] == "" {
+				return upgrade.ErrImageRestrictionsUnavailable
+			}
+		}
+		images = state.Images
+	default:
+		return action()
+	}
+	if a.AdmitImages == nil {
+		return upgrade.ErrImageRestrictionsUnavailable
+	}
+	return a.AdmitImages(ctx, images, action)
+}
+
 func (a *Adapter) Apply(ctx context.Context, s upgrade.Step) (upgrade.OperationRef, error) {
+	var ref upgrade.OperationRef
+	err := a.withImageAdmission(ctx, s, func() error {
+		var err error
+		ref, err = a.apply(ctx, s)
+		return err
+	})
+	return ref, err
+}
+
+func (a *Adapter) apply(ctx context.Context, s upgrade.Step) (upgrade.OperationRef, error) {
 	expected, e := a.step(s.ID)
 	if e != nil || IntentDigest(expected) != IntentDigest(s) {
 		return upgrade.OperationRef{}, ErrOperation

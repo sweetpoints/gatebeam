@@ -136,6 +136,7 @@ GRANT SELECT ON observability_query_parts TO fixture_backup_snapshot;
 GRANT UPDATE(coverage,truncated) ON observability_queries TO fixture_observability_query_api;
 GRANT SELECT,INSERT,UPDATE ON deployment_upgrade_runs TO fixture_deployment_node_admin;
 GRANT SELECT ON deployment_upgrade_runs TO fixture_deployment_operations_reader,fixture_backup_snapshot;
+GRANT SELECT ON deployment_image_restrictions TO fixture_deployment_node_admin,fixture_backup_snapshot;
 GRANT SELECT ON deployment_nodes TO fixture_pki_ca;
 GRANT SELECT,INSERT,DELETE ON certificates_http_challenges TO fixture_runtime_api,fixture_pki_ca;
 GRANT UPDATE(retired) ON certificates_http_challenges TO fixture_runtime_api,fixture_pki_ca;

@@ -86,7 +86,7 @@ func ExecuteDeployment(ctx context.Context, plan upgrade.Plan, config, executor,
 	if e = check(ctx); e != nil {
 		return e
 	}
-	adapter := &operations.Adapter{Plan: plan, Cloud: operations.Cloud{Token: operations.GcloudToken}, Host: operations.SSHHost{}, Approver: store, Retirement: store, CheckCompatibility: check}
+	adapter := &operations.Adapter{Plan: plan, Cloud: operations.Cloud{Token: operations.GcloudToken}, Host: operations.SSHHost{}, Approver: store, Retirement: store, CheckCompatibility: check, AdmitImages: store.WithImageAdmission}
 	checkStep := func(ctx context.Context, step upgrade.Step) error {
 		if err := store.CheckMembers(ctx, step.Targets); err != nil {
 			return err

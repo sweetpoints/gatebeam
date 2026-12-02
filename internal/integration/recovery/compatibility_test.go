@@ -7,13 +7,13 @@ import (
 
 func TestSchemaContractsAreExplicit(t *testing.T) {
 	seen := map[string]bool{}
-	for _, v := range []int64{22, 23, 24, 25, 26, 27, CurrentSchema} {
+	for _, v := range []int64{22, 23, 24, 25, 26, 27, 28, CurrentSchema} {
 		c, e := SchemaContract(v)
 		if e != nil || c.Version != v || len(c.Digest) != 64 || len(c.Tables) == 0 || seen[c.Digest] {
 			t.Fatal(v, c, e)
 		}
 		seen[c.Digest] = true
-		if slices.Contains(c.Tables, "deployment_nodes") != (v >= 24) || slices.Contains(c.Tables, "certificates_node_envelopes") != (v >= 25) || slices.Contains(c.Tables, "observability_query_parts") != (v >= 26) || slices.Contains(c.Tables, "deployment_upgrade_runs") != (v >= 27) {
+		if slices.Contains(c.Tables, "deployment_nodes") != (v >= 24) || slices.Contains(c.Tables, "certificates_node_envelopes") != (v >= 25) || slices.Contains(c.Tables, "observability_query_parts") != (v >= 26) || slices.Contains(c.Tables, "deployment_upgrade_runs") != (v >= 27) || slices.Contains(c.Tables, "deployment_image_restrictions") != (v >= 29) {
 			t.Fatal("wrong finite table contract", v)
 		}
 		if e = RestoreCompatibility(v, CurrentSchema); e != nil {

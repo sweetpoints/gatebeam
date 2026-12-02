@@ -50,7 +50,7 @@ func TestSchemaMigrationWithoutRoleAdministration(t *testing.T) {
 			(SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = 'certificates_http_challenges'::regclass),
 			(SELECT rolcreaterole FROM pg_roles WHERE rolname = session_user)
 	`).Scan(&version, &enforced, &canCreateRoles)
-	if err != nil || version != 28 || !enforced || canCreateRoles {
+	if err != nil || version != 29 || !enforced || canCreateRoles {
 		t.Fatalf("schema migration: version=%d challenge policy enforced=%t role management=%t err=%v", version, enforced, canCreateRoles, err)
 	}
 }
@@ -78,8 +78,8 @@ func TestSchema27UpgradePreservesDataAndInstallsChallengePolicy(t *testing.T) {
 	if err := postgres.Migrate(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.QueryRow(ctx, schemaStatus).Scan(&version, &hasPolicy); err != nil || version != 28 || !hasPolicy {
-		t.Fatalf("expected schema 28 with challenge policy: version=%d policy=%t err=%v", version, hasPolicy, err)
+	if err := p.QueryRow(ctx, schemaStatus).Scan(&version, &hasPolicy); err != nil || version != 29 || !hasPolicy {
+		t.Fatalf("expected schema 29 with challenge policy: version=%d policy=%t err=%v", version, hasPolicy, err)
 	}
 	var revision int64
 	var state, status string
@@ -91,13 +91,8 @@ func TestSchema27UpgradePreservesDataAndInstallsChallengePolicy(t *testing.T) {
 }
 
 func TestConcurrentMigratorsSerialize(t *testing.T) {
-	p := testkit.Postgres(t)
+	p := testkit.PostgresAt(t, 28)
 	const schemaLock int64 = 0x474154454245414d
-	// Make the idempotent policy migration pending so both calls take the
-	// lock. Goose bypasses locking when the schema is already current.
-	if _, err := p.Exec(t.Context(), "DELETE FROM goose_db_version WHERE version_id=28"); err != nil {
-		t.Fatal(err)
-	}
 	conn, err := p.Acquire(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -128,7 +123,7 @@ func TestConcurrentMigratorsSerialize(t *testing.T) {
 		}
 	}
 	var n int
-	if err := p.QueryRow(t.Context(), "SELECT count(*) FROM goose_db_version WHERE version_id=28 AND is_applied").Scan(&n); err != nil || n != 1 {
+	if err := p.QueryRow(t.Context(), "SELECT count(*) FROM goose_db_version WHERE version_id=29 AND is_applied").Scan(&n); err != nil || n != 1 {
 		t.Fatalf("concurrent migration history count=%d err=%v", n, err)
 	}
 }
