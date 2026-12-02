@@ -196,7 +196,7 @@ func prepareNativeACMEModule(t *testing.T) string {
 	t.Helper()
 	const module = "/usr/lib/nginx/modules/ngx_http_acme_module.so"
 	container := command(t, "create", "--user", "0:0", "--memory", "128m", "--cpus", "1", "--pids-limit", "64",
-		"--entrypoint", "apk", nginxImage, "add", "--no-cache", "--repository",
+		"--entrypoint", "apk", nginxImage, "add", "--no-cache", "--repositories-file", "/dev/null", "--repository",
 		"https://nginx.org/packages/mainline/alpine/v3.24/main", "nginx-module-acme=1.31.10.0.4.2-r1")
 	t.Cleanup(func() { command(t, "rm", "-f", container) })
 	command(t, "start", "-a", container)
