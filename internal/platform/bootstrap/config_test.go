@@ -118,21 +118,6 @@ func TestNotificationIdentityOnlyWorkerCapability(t *testing.T) {
 	}
 }
 
-func TestRoleMigrationIsExplicitCapability(t *testing.T) {
-	for _, mode := range []string{"api", "edge", "worker", "ca", "query", "bootstrap", "backup-export", "backup-restore"} {
-		if ValidateCapabilities(mode, Config{MigrateRoles: true}) == nil {
-			t.Fatalf("%s accepted migration-only authority", mode)
-		}
-	}
-	if err := ValidateCapabilities("migrate", Config{MigrateRoles: true}); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := Load(configFile(t, `{"environment":"development","mode":"migrate","database_file":"migration-secret","migrate_roles":true}`))
-	if err != nil || !cfg.MigrateRoles {
-		t.Fatalf("explicit migration configuration not accepted: %v", err)
-	}
-}
-
 func TestOfflineEdgeLoadDoesNotReadDatabaseSecret(t *testing.T) {
 	for _, database := range []string{"", filepath.Join(t.TempDir(), "unreadable-database")} {
 		body := `{"environment":"production","mode":"edge","runtime_protocol":1,"node_id":"11111111-1111-4111-8111-111111111111","node_epoch":1,"edge_root":"/runtime","database_file":"` + database + `"}`

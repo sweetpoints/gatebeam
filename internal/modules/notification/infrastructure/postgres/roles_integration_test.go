@@ -15,7 +15,7 @@ func TestNotificationRoleCannotRewriteCredentialsOrReadCA(t *testing.T) {
 	p := testkit.Postgres(t)
 	ctx := t.Context()
 	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
-	roles := []string{"gatebeam_notification_management", "gatebeam_notification_worker", "gatebeam_deployment_alert_writer"}
+	roles := []string{"fixture_notification_management", "fixture_notification_worker", "fixture_deployment_alert_writer"}
 	deploymentfixture.ApplyRoles(t, p, suffix)
 	schema := p.Config().ConnConfig.RuntimeParams["search_path"]
 	if _, e := p.Exec(ctx, "GRANT USAGE ON SCHEMA "+pgx.Identifier{schema}.Sanitize()+" TO "+pgx.Identifier{roles[1] + suffix}.Sanitize()); e != nil {

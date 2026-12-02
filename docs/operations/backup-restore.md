@@ -34,11 +34,9 @@ roles, network permissions, systemd units or cloud accounts at runtime.
 1. Generate and custody a dedicated standard X25519 age recovery identity on an
    offline host. Transfer only its `age1...` public recipient to online config.
    Securely retain the offline identity independently of this backup storage.
-2. Apply the embedded schema migrations. As the migration owner, apply the
-   embedded `db/roles` goose migrations with `migrate_roles: true` in the selected
-   deployment schema, then provision a separate login that receives only
-   `gatebeam_backup_snapshot`, and grant that login schema USAGE. Grant the
-   existing worker login `gatebeam_backup_worker`. The exporter actively rejects
+2. Apply the embedded schema migrations. The DBA provisions a separate exporter
+   login with schema USAGE and the SELECT privileges needed for the snapshot,
+   and allows the worker login to record backup runs. The exporter actively rejects
    owner/superuser, SET-reachable privileged roles, membership administration,
    security-definer execution (including NOINHERIT roles reachable through SET
    ROLE), server file/program and table/column write capabilities. Do not use the migration login for recurring exports.

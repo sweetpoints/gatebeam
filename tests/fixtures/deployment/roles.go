@@ -3,19 +3,15 @@ package deployment
 
 import (
 	"context"
+	_ "embed"
 	"errors"
-	"gatebeam/db/roles"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/jackc/pgx/v5/stdlib"
-	"github.com/pressly/goose/v3"
-	"io/fs"
 	"os"
 	"regexp"
 	"strings"
 	"testing"
-	"testing/fstest"
 	"time"
 )
 
@@ -29,7 +25,7 @@ func QuiesceRuntimeRoles(p *pgxpool.Pool, names []string) error {
 	if len(names) == 0 {
 		return nil
 	}
-	owned := regexp.MustCompile(`^gatebeam_runtime_(api|worker|edge|ca)[a-f0-9]{12}$`)
+	owned := regexp.MustCompile(`^fixture_runtime_(api|worker|edge|ca)[a-f0-9]{12}$`)
 	for _, name := range names {
 		if !owned.MatchString(name) {
 			return errors.New("invalid owned runtime cleanup role")
@@ -68,40 +64,25 @@ func roleFixtureBudget() time.Duration {
 	return 5 * time.Second
 }
 
-// ApplyRoles executes the maintained goose role migrations with fixture-owned
-// names. It never changes the cluster-wide production capability identities.
+//go:embed privileges.sql
+var privileges string
+
+// ApplyRoles configures isolated test identities with the grants required by
+// the exercised services, as a DBA would do for a deployment.
 func ApplyRoles(t testing.TB, p *pgxpool.Pool, suffix string, beforeCleanup ...func()) map[string]string {
 	t.Helper()
 	if !regexp.MustCompile(`^[a-f0-9]{12,32}$`).MatchString(suffix) {
 		t.Fatal("invalid fixture suffix")
 	}
-	entries, e := fs.ReadDir(roles.Files, ".")
-	if e != nil {
-		t.Fatal(e)
-	}
-	files := fstest.MapFS{}
 	names := map[string]string{}
-	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), ".sql") {
-			continue
-		}
-		b, e := roles.Files.ReadFile(entry.Name())
-		if e != nil {
-			t.Fatal(e)
-		}
-		for _, match := range regexp.MustCompile(`gatebeam_[a-z_]+`).FindAllString(string(b), -1) {
-			names[match] = match + suffix
-		}
-		files[entry.Name()] = &fstest.MapFile{Data: b}
+	for _, name := range regexp.MustCompile(`fixture_[a-z_]+`).FindAllString(privileges, -1) {
+		names[name] = name + suffix
 	}
 	pairs := []string{}
 	for base, actual := range names {
 		pairs = append(pairs, base, actual)
 	}
 	replace := strings.NewReplacer(pairs...)
-	for _, file := range files {
-		file.Data = []byte(replace.Replace(string(file.Data)))
-	}
 	t.Cleanup(func() {
 		// Consumers can span several role sets in one owned database. Stop all
 		// of them before revoking any set's grants, using a shared once hook.
@@ -156,16 +137,17 @@ func ApplyRoles(t testing.TB, p *pgxpool.Pool, suffix string, beforeCleanup ...f
 			}
 		}
 	})
-	db := stdlib.OpenDBFromPool(p)
-	defer db.Close()
-	provider, e := goose.NewProvider(goose.DialectPostgres, db, files, goose.WithDisableGlobalRegistry(true), goose.WithTableName("role_fixture_"+suffix))
-	if e != nil {
-		t.Fatal(e)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), roleFixtureBudget())
 	defer cancel()
-	if _, e = provider.Up(ctx); e != nil {
-		t.Fatal(e)
+	schema := pgx.Identifier{p.Config().ConnConfig.RuntimeParams["search_path"]}.Sanitize()
+	var sql strings.Builder
+	for _, name := range names {
+		role := pgx.Identifier{name}.Sanitize()
+		sql.WriteString("CREATE ROLE " + role + " NOLOGIN; GRANT USAGE ON SCHEMA " + schema + " TO " + role + ";\n")
+	}
+	sql.WriteString(replace.Replace(privileges))
+	if _, err := p.Exec(ctx, sql.String()); err != nil {
+		t.Fatal(err)
 	}
 	return names
 }
@@ -178,7 +160,7 @@ func RuntimeRoles(t testing.TB, p *pgxpool.Pool, beforeCleanup ...func()) map[st
 	defer cancel()
 	out := map[string]Login{}
 	for _, name := range []string{"api", "worker", "edge", "ca"} {
-		login := Login{Name: names["gatebeam_runtime_"+name], Password: uuid.NewString()}
+		login := Login{Name: names["fixture_runtime_"+name], Password: uuid.NewString()}
 		if _, e := p.Exec(ctx, "ALTER ROLE "+pgx.Identifier{login.Name}.Sanitize()+" LOGIN PASSWORD '"+login.Password+"'"); e != nil {
 			t.Fatal("fixture login provision failed")
 		}

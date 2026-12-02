@@ -143,7 +143,7 @@ func TestEdgeRoleAndKeysCannotOpenProviderSecrets(t *testing.T) {
 	schema := p.Config().ConnConfig.RuntimeParams["search_path"]
 	suffix := strings.TrimPrefix(schema, "test_")
 	allRoles := deploymentfixture.ApplyRoles(t, p, suffix)
-	roles := map[string]string{"management": allRoles["gatebeam_certificates_management"], "worker": allRoles["gatebeam_certificates_worker"], "edge": allRoles["gatebeam_certificates_edge"]}
+	roles := map[string]string{"management": allRoles["fixture_certificates_management"], "worker": allRoles["fixture_certificates_worker"], "edge": allRoles["fixture_certificates_edge"]}
 	if _, e = p.Exec(ctx, "GRANT SELECT ON pki_leaf_status TO "+pgx.Identifier{roles["edge"]}.Sanitize()); e != nil {
 		t.Fatal(e)
 	}

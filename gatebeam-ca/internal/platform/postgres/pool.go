@@ -4,13 +4,11 @@ import (
 	"context"
 	"errors"
 	"gatebeam-ca/db/migrations"
-	"gatebeam-ca/db/roles"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 	"io"
-	"io/fs"
 	"os"
 	"strings"
 	"time"
@@ -52,21 +50,13 @@ func Open(ctx context.Context, databaseFile string) (*pgxpool.Pool, error) {
 	return p, nil
 }
 func Migrate(ctx context.Context, p *pgxpool.Pool) error {
-	return migrate(ctx, p, migrations.Files, "goose_db_version", 0x4742434144420001)
-}
-
-func MigrateRoles(ctx context.Context, p *pgxpool.Pool) error {
-	return migrate(ctx, p, roles.Files, "goose_ca_roles_version", 0x4742434144420002)
-}
-
-func migrate(ctx context.Context, p *pgxpool.Pool, files fs.FS, table string, lockID int64) error {
 	db := stdlib.OpenDBFromPool(p)
 	defer db.Close()
-	locker, e := lock.NewPostgresSessionLocker(lock.WithLockID(lockID), lock.WithLockTimeout(1, 30), lock.WithUnlockTimeout(1, 5))
+	locker, e := lock.NewPostgresSessionLocker(lock.WithLockID(0x4742434144420001), lock.WithLockTimeout(1, 30), lock.WithUnlockTimeout(1, 5))
 	if e != nil {
 		return errors.New("migration lock unavailable")
 	}
-	provider, e := goose.NewProvider(goose.DialectPostgres, db, files, goose.WithDisableGlobalRegistry(true), goose.WithTableName(table), goose.WithSessionLocker(locker))
+	provider, e := goose.NewProvider(goose.DialectPostgres, db, migrations.Files, goose.WithDisableGlobalRegistry(true), goose.WithSessionLocker(locker))
 	if e != nil {
 		return errors.New("migration initialization failed")
 	}

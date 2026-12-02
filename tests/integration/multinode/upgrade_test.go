@@ -28,7 +28,7 @@ import (
 
 func upgradePlan(t testing.TB, l *fixture.Lab, id, executor, scope, image string) upgrade.Plan {
 	t.Helper()
-	i := upgrade.Inventory{Schema: 27, RoleSchema: 7, Compatible: true}
+	i := upgrade.Inventory{Schema: 28, Compatible: true}
 	for _, n := range l.Nodes {
 		i.Nodes = append(i.Nodes, n.Info)
 	}

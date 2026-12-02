@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"gatebeam-ca/internal/modules/pki/application"
-	"gatebeam-ca/internal/platform/postgres"
 	"gatebeam-ca/internal/platform/testkit"
 
 	legoacme "github.com/go-acme/lego/v5/acme"
@@ -38,9 +37,6 @@ func TestStandaloneCA(t *testing.T) {
 	db := testkit.Postgres(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	if err := postgres.MigrateRoles(ctx, db); err != nil {
-		t.Fatal(err)
-	}
 	base, err := url.Parse(os.Getenv("GATEBEAM_CA_TEST_DATABASE_URL"))
 	if err != nil || base.Scheme == "" {
 		t.Fatal("test database URL syntax is required")
@@ -59,30 +55,40 @@ func TestStandaloneCA(t *testing.T) {
 		}
 		return path
 	}
-	login := func(suffix, role string) string {
+	login := func(suffix string) string {
 		t.Helper()
 		name := pgx.Identifier{schema + "_" + suffix}.Sanitize()
 		if _, err := db.Exec(ctx, "CREATE ROLE "+name+" LOGIN PASSWORD 'owned-fixture-only'"); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			if _, err := db.Exec(context.Background(), "DROP ROLE "+name); err != nil {
+			if _, err := db.Exec(context.Background(), "DROP OWNED BY "+name+"; DROP ROLE "+name); err != nil {
 				t.Error(err)
 			}
 		})
-		if _, err := db.Exec(ctx, "GRANT "+role+" TO "+name); err != nil {
-			t.Fatal(err)
-		}
 		u := *base
 		u.User = url.UserPassword(schema+"_"+suffix, "owned-fixture-only")
 		return write(suffix+".dsn", []byte(u.String()))
+	}
+	runtimeDSN, operatorDSN := login("runtime"), login("admin")
+	grants, err := os.ReadFile(filepath.Join("..", "..", "internal", "platform", "testkit", "ca-privileges.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	privileges := strings.NewReplacer(
+		"__fixture_schema__", pgx.Identifier{schema}.Sanitize(),
+		"fixture_ca_issuer", pgx.Identifier{schema + "_runtime"}.Sanitize(),
+		"fixture_ca_operator", pgx.Identifier{schema + "_admin"}.Sanitize(),
+	).Replace(string(grants))
+	if _, err := db.Exec(ctx, privileges); err != nil {
+		t.Fatal(err)
 	}
 	addr, statusAddr := unusedAddress(t), unusedAddress(t)
 	if addr == statusAddr {
 		statusAddr = unusedAddress(t)
 	}
 	c := config{
-		DatabaseFile: login("runtime", "gatebeam_ca_runtime"),
+		DatabaseFile: runtimeDSN,
 		Listen:       addr, Origin: "https://" + addr,
 		StatusListen: statusAddr, StatusOrigin: "http://" + statusAddr,
 		ServerNames: []string{"fixture.internal.test"}, ClientNames: []string{"client.internal.test"},
@@ -146,7 +152,7 @@ func TestStandaloneCA(t *testing.T) {
 		t.Fatal(err)
 	}
 	admin := config{
-		DatabaseFile: login("admin", "gatebeam_ca_admin"), Origin: c.Origin,
+		DatabaseFile: operatorDSN, Origin: c.Origin,
 		Recipient: strings.TrimSpace(string(recipient)), ServerNames: c.ServerNames, ClientNames: c.ClientNames,
 	}
 	adminPath := encodeConfig("admin.json", admin)
@@ -166,6 +172,19 @@ func TestStandaloneCA(t *testing.T) {
 	}
 	if err := run(ctx, []string{"inspect", "-config", servePath}, io.Discard); err == nil {
 		t.Fatal("runtime login acquired administration access")
+	}
+	// Even a login that can only switch into issuance privileges is
+	// unsuitable for operator commands.
+	issuerLogin := pgx.Identifier{schema + "_runtime"}.Sanitize()
+	operatorLogin := pgx.Identifier{schema + "_admin"}.Sanitize()
+	if _, err := db.Exec(ctx, "GRANT "+issuerLogin+" TO "+operatorLogin+" WITH INHERIT FALSE, SET TRUE"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(ctx, []string{"inspect", "-config", adminPath}, io.Discard); err == nil {
+		t.Fatal("operator login with SET-reachable signing privileges was accepted")
+	}
+	if _, err := db.Exec(ctx, "REVOKE "+issuerLogin+" FROM "+operatorLogin); err != nil {
+		t.Fatal(err)
 	}
 	auditActors := 0
 	if err := db.QueryRow(ctx, "SELECT count(*) FROM audit WHERE actor_id=$1", schema+"_admin").Scan(&auditActors); err != nil || auditActors != 2 {

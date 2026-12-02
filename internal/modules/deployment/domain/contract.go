@@ -16,14 +16,14 @@ type RuntimeContract struct {
 	BootFormat          uint32 `json:"boot_format"`
 	SchemaMin           int64  `json:"schema_min"`
 	SchemaMax           int64  `json:"schema_max"`
-	RoleMin             int64  `json:"role_min"`
-	RoleMax             int64  `json:"role_max"`
 }
+
+const RuntimeSchemaVersion int64 = 28
 
 func CurrentRuntimeContract() RuntimeContract {
-	return RuntimeContract{ConfigurationFormat: ConfigurationFormat, RuntimeProtocol: 1, BootFormat: BootFormat, SchemaMin: 27, SchemaMax: 27, RoleMin: 6, RoleMax: 7}
+	return RuntimeContract{ConfigurationFormat: ConfigurationFormat, RuntimeProtocol: 1, BootFormat: BootFormat, SchemaMin: RuntimeSchemaVersion, SchemaMax: RuntimeSchemaVersion}
 }
 
-func (c RuntimeContract) SupportsVersions(schema, roles int64) bool {
-	return schema >= c.SchemaMin && schema <= c.SchemaMax && roles >= c.RoleMin && roles <= c.RoleMax
+func (c RuntimeContract) SupportsSchema(schema int64) bool {
+	return schema >= c.SchemaMin && schema <= c.SchemaMax
 }

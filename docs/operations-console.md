@@ -12,6 +12,6 @@
 
 本地 `backup-restore` 可配置 `recovery_report_directory`，在固定文件 `latest-recovery-report.json` 原子覆盖最近一次安全报告。报告包含随机命令 ID、产物 ID（仅已验证后）、UTC 时间、固定 configuration/verify/stage 阶段与失败/isolated_staged 结果、固定原因，绝不包含路径、密钥、DSN 或原始错误。仅 `backup-restore` 写入该目录；API 用同一路径的只读挂载读取，目录应位于共享安全报告卷，不能挂载恢复私钥或完整离线目录。未配置/未运行时显示 unavailable。文件损坏或不可读时拒绝展示报告。该报告不是业务激活凭证；隔离暂存后仍需本地人工 rebootstrap、信任/凭据轮换、安全水位核验与单独入口/业务验收。Web API 不提供恢复或恢复私钥上传动作。
 
-迁移 00021 属于 observability 查询取消与 deployment 诊断元数据。由专用迁移身份以 `migrate_roles: true` 执行内嵌 `db/roles` goose 权限迁移：API 仅有本地对象元数据只读权限，备份 reader 仅可读备份回执，诊断 reader/writer 分别授予 API/edge 能力角色。诊断表进入受控恢复表清单，但恢复隔离清理会删除旧运行诊断，避免历史报告误当当前生效证据。
+迁移 00021 属于 observability 查询取消与 deployment 诊断元数据。由 DBA 配置对象权限。API 只读本地对象元数据和备份回执，诊断权限由 API 读取、edge 写入。诊断表进入受控恢复表清单，但恢复隔离清理会删除旧运行诊断，避免历史报告误当当前生效证据。
 
 本地验收：`GATEBEAM_BROWSER_CHANNEL=chrome ./scripts/check-web.sh operations` 使用新浏览器配置、真实 PostgreSQL 18、S3 兼容夹具、独立 query-worker / DuckDB、实际本地恢复 CLI 失败与本地通知 provider 失败，不接入生产/云或真实 Telegram/邮件。所有夹具有时间、内存、进程和日志大小限制；不录制截图、视频、trace 或 storage state。

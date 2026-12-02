@@ -457,7 +457,7 @@ func startNodes(t testing.TB, count int, firstReady func(*Lab)) *Lab {
 	}
 	online = filepath.Join(caRoot, "online")
 	caCert, caKey := pair("ca.dual.test", pkidomain.ServerAuth)
-	lab.startCA(t, caRoot, caCert, caKey, clientNames)
+	lab.startCA(t, project, caRoot, caCert, caKey, clientNames)
 	images := map[string]string{}
 	for role, mode := range Modes {
 		images[role] = prepareDocker(t, "image", "inspect", "gatebeam-"+mode+":local", "--format", "{{.Id}}")

@@ -27,7 +27,7 @@ func BuildPlan(r Request, i Inventory) (Plan, error) {
 	}
 	r, i = snapshot.Request, snapshot.Inventory
 	p := Plan{Request: r, Inventory: i, ID: r.BatchID, ExecutorInstance: r.ExecutorInstance, Scope: r.Scope}
-	if !(domain.NodeRef{ID: r.BatchID, Epoch: 1}).Valid() || domain.ValidateNodeInventory(i.Nodes) != nil || !domain.CurrentRuntimeContract().SupportsVersions(i.Schema, i.RoleSchema) || !i.Compatible || !slices.Contains([]string{"node", "role", "host", "retire"}, r.Scope) {
+	if !(domain.NodeRef{ID: r.BatchID, Epoch: 1}).Valid() || domain.ValidateNodeInventory(i.Nodes) != nil || !domain.CurrentRuntimeContract().SupportsSchema(i.Schema) || !i.Compatible || !slices.Contains([]string{"node", "role", "host", "retire"}, r.Scope) {
 		return p, ErrInvalid
 	}
 	executor := strings.Split(r.ExecutorInstance, "/")

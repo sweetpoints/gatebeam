@@ -13,23 +13,22 @@ HTTP listener. Source derived from the PKI module at Gatebeam revision
 ## Build and provision
 
 Build with Go 1.27 or later and provision a dedicated PostgreSQL 18 database.
-Run schema and role migrations as the schema owner with permission to create
-the two capability roles. The DSN file contains one PostgreSQL connection
+Run schema migrations as the schema owner. The DSN file contains one PostgreSQL connection
 string and is readable only by the migration operator. Use the same schema in
 `search_path` for each database login.
 
 ```sh
 go build -o bin/gatebeam-ca ./cmd/gatebeam-ca
 bin/gatebeam-ca migrate -database-file /secure/ca-owner.dsn
-bin/gatebeam-ca migrate-roles -database-file /secure/ca-owner.dsn
 ```
 
-Create a login for the serving process and a separate login for each CA
-operator. Grant `gatebeam_ca_runtime` to the serving login and
-`gatebeam_ca_admin` to the operator logins. Use restricted logins with the
-default inherited role membership, no ownership, and no database or role
-creation privileges. Audit rows record the authenticated database login
-for enrollment, EAB issuance, principal disabling and administrator revocation.
+Have the DBA provision a restricted serving login and a separate login for each
+CA operator, with schema access and the object privileges their commands need.
+Operator logins need INSERT on enrollment principals and grants. Keep serial
+reservation, ACME account creation and certificate insertion with the serving
+login. Use logins without object ownership, database creation or role
+administration privileges. Audit rows record the authenticated operator login
+for enrollment, EAB issuance, principal disabling and revocation.
 
 ## Prepare issuer and start
 

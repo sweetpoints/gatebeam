@@ -61,7 +61,7 @@ func TestBothNodesReceiveAuthorizedCertificateVersion(t *testing.T) {
 		if e := p.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema); e != nil {
 			t.Fatal(e)
 		}
-		if _, e = p.Exec(ctx, `CREATE ROLE `+quoted+` LOGIN PASSWORD 'fixture-only';GRANT `+pgx.Identifier{capabilities["gatebeam_runtime_edge"]}.Sanitize()+` TO `+quoted+`;GRANT USAGE ON SCHEMA `+pgx.Identifier{schema}.Sanitize()+` TO `+quoted); e != nil {
+		if _, e = p.Exec(ctx, `CREATE ROLE `+quoted+` LOGIN PASSWORD 'fixture-only';GRANT `+pgx.Identifier{capabilities["fixture_runtime_edge"]}.Sanitize()+` TO `+quoted+`;GRANT USAGE ON SCHEMA `+pgx.Identifier{schema}.Sanitize()+` TO `+quoted); e != nil {
 			t.Fatal(e)
 		}
 		t.Cleanup(func() { _, _ = p.Exec(context.Background(), `DROP OWNED BY `+quoted+`;DROP ROLE `+quoted) })

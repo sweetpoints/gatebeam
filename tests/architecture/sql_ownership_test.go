@@ -12,13 +12,13 @@ import (
 	"testing"
 )
 
-// This executes the maintained deployment grants, not a fixture GRANT ALL.
+// Verify the services can run with restricted, fixture-owned database identities.
 func TestCombinedRuntimeRolesRejectForeignCapabilities(t *testing.T) {
 	p := testkit.Postgres(t)
 	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 	deploymentfixture.ApplyRoles(t, p, suffix)
 	for _, name := range []string{"api", "worker", "edge", "ca"} {
-		role := pgx.Identifier{"gatebeam_runtime_" + name + suffix}.Sanitize()
+		role := pgx.Identifier{"fixture_runtime_" + name + suffix}.Sanitize()
 		if _, e := p.Exec(t.Context(), "GRANT USAGE ON SCHEMA "+pgx.Identifier{p.Config().ConnConfig.RuntimeParams["search_path"]}.Sanitize()+" TO "+role); e != nil {
 			t.Fatal(e)
 		}

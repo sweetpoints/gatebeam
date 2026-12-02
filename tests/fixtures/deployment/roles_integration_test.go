@@ -159,7 +159,7 @@ func TestRoleCleanupQuiescesAllOwnedConsumersBeforeObjectTeardown(t *testing.T) 
 		second := RuntimeRoles(t, pool, quiesce)["api"]
 		// Reject the entire mixed request before changing the first valid role.
 		// The real connections opened below must therefore still authenticate.
-		if err := QuiesceRuntimeRoles(pool, []string{first.Name, "gatebeam_runtime_api"}); err == nil {
+		if err := QuiesceRuntimeRoles(pool, []string{first.Name, "fixture_runtime_api"}); err == nil {
 			t.Fatal("cleanup accepted an unowned production role name")
 		}
 		for _, login := range []Login{first, second} {

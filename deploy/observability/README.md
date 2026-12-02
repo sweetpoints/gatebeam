@@ -69,9 +69,8 @@ Counts, duration sum and a mergeable 12-bucket histogram are persisted separatel
 P50/P95 are bucket upper-bound approximations of the merged population. The
 response includes the latest ingestion timestamp. There is no Prometheus or exporter. O5 owns the management HTTP adapter and UI.
 
-Apply embedded goose role migrations with the explicit migration configuration
-(`migrate_roles: true`), then grant the reader/worker memberships
-to the existing process logins. Identity/ingress authorization read permissions
+Apply the embedded goose schema migrations, then have the DBA assign the
+reader and worker object privileges to their process logins. Identity/ingress authorization read permissions
 and the existing fixed job enqueue permission are separate owner grants; the
 observability roles confer no signing, CA or certificate secret capability.
 

@@ -45,9 +45,8 @@ needed only when trust references require it. Worker rejects a configured leaf
 identity and edge rejects a configured provider identity. Do not mount the
 provider identity into edge or either identity into API.
 
-Apply the embedded `db/roles` goose migrations using the explicit migration
-configuration (`migrate_roles: true`), then provision separate service logins
-with their role-scoped capabilities. The edge role grants revision metadata
+Apply the embedded goose schema migrations. The DBA provisions separate
+service logins and assigns object privileges. The edge login needs revision metadata
 columns without `secret`, leaf-version reads and watermark UPDATE needed for
 PostgreSQL row locking. It does not grant issuance/preparation writes or challenge
 receipt access. Remove obsolete broad certificate runtime-role membership from
@@ -190,9 +189,11 @@ and verify the matching Cloudflare dashboard feature for the domain/account and
 current plan. This API only manages gateway resources; it does not enable Cloudflare
 account features or change a Cloudflare plan.
 
-Apply versioned capability grants from `db/roles` with `migrate_roles: true`
-using the migration owner during upgrade; these include preparation metadata
-and public order-purpose column access. Runtime/API startup does not grant privileges.
+During upgrades, the DBA reviews the preparation and public order-purpose
+column privileges. On a fresh database, grant EXECUTE on
+`internal_http_challenge_authorized(text,text)` to the limited HTTP challenge
+publishers that rely on it. The schema migration restricts public execution of
+this function.
 
 `GATEBEAM_BROWSER_CHANNEL=chrome ./scripts/check-web.sh pki` builds the actual Linux
 edge and uses disposable Chrome, PostgreSQL, native Nginx, owned standard ACME CA
