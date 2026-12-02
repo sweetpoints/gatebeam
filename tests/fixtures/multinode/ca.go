@@ -23,7 +23,7 @@ import (
 const caOrigin = "https://ca.dual.test:8444"
 const caStatusOrigin = "http://ca.dual.test:8081"
 
-func (l *Lab) startCA(t testing.TB, root string, cert, key []byte, clients []string) {
+func (l *Lab) startCA(t testing.TB, project, root string, cert, key []byte, clients []string) {
 	t.Helper()
 	l.CADirectory = root
 	l.CAContainer = l.Run + "-ca"
@@ -45,8 +45,18 @@ func (l *Lab) startCA(t testing.TB, root string, cert, key []byte, clients []str
 		l.caFile(t, file, raw)
 	}
 	l.caCommand(t, "migrate", "-database-file", "/ca/owner.dsn")
-	l.caCommand(t, "migrate-roles", "-database-file", "/ca/owner.dsn")
-	prepareDocker(t, "exec", dbContainer, "psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "GRANT gatebeam_ca_runtime TO owned_ca_runtime; GRANT gatebeam_ca_admin TO owned_ca_admin; REVOKE CONNECT ON DATABASE authority FROM PUBLIC; GRANT CONNECT ON DATABASE authority TO owned_ca_runtime, owned_ca_admin;")
+	// The test acts as DBA for its disposable CA database.
+	grants, err := os.ReadFile(filepath.Join(project, "gatebeam-ca", "internal", "platform", "testkit", "ca-privileges.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	privileges := strings.NewReplacer(
+		"__fixture_schema__", "public",
+		"fixture_ca_issuer", "owned_ca_runtime",
+		"fixture_ca_operator", "owned_ca_admin",
+	).Replace(string(grants))
+	prepareDocker(t, "exec", dbContainer, "psql", "-U", "postgres", "-d", "authority", "-v", "ON_ERROR_STOP=1", "-c", privileges)
+	prepareDocker(t, "exec", dbContainer, "psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "REVOKE CONNECT ON DATABASE authority FROM PUBLIC; GRANT CONNECT ON DATABASE authority TO owned_ca_runtime, owned_ca_admin;")
 	recipient, err := os.ReadFile(filepath.Join(root, "online", "recipient.txt"))
 	if err != nil {
 		t.Fatal(err)

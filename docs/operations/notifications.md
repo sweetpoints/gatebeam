@@ -2,7 +2,7 @@
 
 通知由独立 worker 循环消费持久化 outbox，按资源、种类和指纹合并失败，并仅对状态转变创建通知。每个事件的 `notification/v1` consumer receipt 与 incident、transition、独立渠道 delivery 和 `notification.delivery` job 同事务提交。旧序号和重复事件不能重新激活已恢复的 incident。首次正常观测不发恢复通知。
 
-先应用迁移 `00019_notifications.sql`，并由专用迁移身份以 `migrate_roles: true` 执行内嵌 `db/roles` goose 权限迁移，补齐通知及既有 certificates/observability 能力角色。新通知角色不赋予 identity/ingress 任意写入、CA 或证书秘密能力；API/worker 的平台 jobs/audit 与当前身份/引用查询权限沿用既有独立能力。
+先应用迁移 `00019_notifications.sql`，由 DBA 为通知 API 和 worker 登录配置所需对象权限。通知权限不包含 identity/ingress 任意写入、CA 或证书秘密能力；API/worker 的平台 jobs/audit 与当前身份/引用查询权限沿用既有独立能力。
 
 API 配置 `notification_recipient` 为专用 age X25519 公钥。worker 配置相同公钥及 `notification_identity_file` 私钥文件；该身份必须独立于 API、CA、叶证书和证书提供商身份。API 没有通知解密能力，数据库仅保存密文。worker 缺少通知私钥配置时不发送，其他工作循环照常运行。通道未填写收件人会留下 `no_recipient` 结果，不假称成功。
 

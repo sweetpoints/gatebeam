@@ -1,0 +1,144 @@
+-- Grants for isolated integration test identities.
+GRANT SELECT, INSERT ON pki_issuers TO fixture_pki_ca;
+GRANT INSERT ON pki_serial_reservations TO fixture_pki_ca;
+GRANT SELECT ON pki_principals,pki_grants,pki_eab TO fixture_pki_ca;
+GRANT UPDATE(consumed) ON pki_eab TO fixture_pki_ca;
+GRANT SELECT,INSERT ON pki_accounts TO fixture_pki_ca;
+GRANT UPDATE(thumbprint,public_key,status,contacts,revision) ON pki_accounts TO fixture_pki_ca;
+GRANT SELECT,INSERT,DELETE ON pki_nonces TO fixture_pki_ca;
+GRANT SELECT,INSERT ON pki_orders,pki_certificates TO fixture_pki_ca;
+GRANT UPDATE(status,challenges,revision) ON pki_orders TO fixture_pki_ca;
+GRANT SELECT,INSERT ON pki_revocations TO fixture_pki_ca;
+GRANT SELECT,INSERT ON pki_status_certificates,pki_crl_versions TO fixture_pki_ca;
+GRANT UPDATE(number) ON pki_crl_versions TO fixture_pki_ca;
+GRANT SELECT,INSERT ON pki_root_crl_state TO fixture_pki_ca;
+GRANT UPDATE(number,der,revoked_serials) ON pki_root_crl_state TO fixture_pki_ca;
+GRANT SELECT ON pki_restore_quarantine TO fixture_pki_ca;
+GRANT UPDATE(key_fingerprint) ON pki_issuers TO fixture_pki_ca;
+GRANT SELECT ON certificates_resources,certificates_revisions,certificates_versions,
+ certificates_attempts,certificates_status,certificates_watermark
+ TO fixture_certificates_management,fixture_certificates_worker;
+GRANT INSERT ON certificates_resources,certificates_revisions TO fixture_certificates_management;
+GRANT UPDATE(revision,enabled) ON certificates_resources TO fixture_certificates_management;
+GRANT INSERT ON certificates_versions,certificates_attempts
+ TO fixture_certificates_management,fixture_certificates_worker;
+GRANT UPDATE ON certificates_attempts,certificates_watermark
+ TO fixture_certificates_management,fixture_certificates_worker;
+GRANT SELECT,INSERT,UPDATE ON certificates_issuance_leases
+ TO fixture_certificates_management,fixture_certificates_worker;
+GRANT SELECT ON certificates_preparations TO fixture_certificates_management;
+GRANT SELECT,INSERT,UPDATE ON certificates_preparations TO fixture_certificates_worker;
+GRANT INSERT ON certificates_status TO fixture_certificates_worker;
+GRANT SELECT,INSERT,UPDATE,DELETE ON certificates_challenges TO fixture_certificates_worker;
+GRANT SELECT ON certificates_resources,certificates_versions,certificates_attempts,
+ certificates_status,certificates_watermark TO fixture_certificates_edge;
+GRANT SELECT(kind,id,revision,body,pem) ON certificates_revisions TO fixture_certificates_edge;
+GRANT UPDATE ON certificates_watermark TO fixture_certificates_edge;
+GRANT SELECT,INSERT,UPDATE ON certificates_alert_outcomes TO fixture_certificates_worker;
+GRANT INSERT ON outbox TO fixture_certificates_worker;
+GRANT SELECT,INSERT,UPDATE ON observability_segments TO fixture_observability_worker;
+GRANT SELECT,INSERT,UPDATE ON observability_batches TO fixture_observability_worker;
+GRANT SELECT,INSERT,UPDATE ON observability_stats TO fixture_observability_worker;
+GRANT INSERT ON outbox TO fixture_observability_worker;
+GRANT SELECT ON observability_stats TO fixture_observability_reader;
+GRANT SELECT ON observability_manifests,observability_archive_objects,observability_batches TO fixture_observability_query_api;
+GRANT SELECT,INSERT,UPDATE,DELETE ON observability_queries TO fixture_observability_query_api;
+GRANT SELECT,INSERT,UPDATE ON observability_manifests,observability_archive_objects TO fixture_observability_worker;
+GRANT USAGE,SELECT ON SEQUENCE observability_manifests_sequence_seq TO fixture_observability_worker;
+GRANT SELECT,INSERT,UPDATE,DELETE ON observability_queries TO fixture_observability_worker;
+GRANT SELECT,INSERT,UPDATE ON observability_alert_outcomes TO fixture_observability_worker;
+GRANT SELECT,INSERT,UPDATE ON notification_channels TO fixture_notification_management;
+GRANT SELECT,INSERT ON notification_incidents,notification_transitions,notification_deliveries TO fixture_notification_management;
+GRANT SELECT ON notification_attempts TO fixture_notification_management;
+GRANT SELECT ON notification_channels TO fixture_notification_worker;
+GRANT UPDATE(enabled) ON notification_channels TO fixture_notification_worker;
+GRANT SELECT,INSERT,UPDATE ON notification_incidents,notification_transitions,notification_deliveries,notification_attempts TO fixture_notification_worker;
+GRANT SELECT ON outbox TO fixture_notification_worker;
+GRANT SELECT,INSERT ON consumer_receipts TO fixture_notification_worker;
+GRANT SELECT,INSERT,UPDATE ON deployment_alert_outcomes TO fixture_deployment_alert_writer;
+GRANT INSERT ON outbox TO fixture_deployment_alert_writer;
+GRANT SELECT ON goose_db_version,jobs,job_attempts,audit,outbox,consumer_receipts,identity_watermark,identity_accounts,identity_challenges,identity_sessions,identity_recovery,identity_grants,identity_tokens,ingress_graph_watermark,ingress_groups,ingress_sites,ingress_site_groups,ingress_site_revisions,ingress_domains,ingress_targets,ingress_target_revisions,ingress_idempotency,deployment_candidates,deployment_releases,deployment_execution_reports,deployment_runtime,deployment_generation,deployment_target_runtime,pki_issuers,pki_serial_reservations,pki_principals,pki_grants,pki_eab,pki_accounts,pki_nonces,pki_orders,pki_certificates,pki_revocations,pki_crl_versions,pki_status_certificates,pki_root_crl_state,certificates_watermark,certificates_resources,certificates_revisions,certificates_versions,certificates_attempts,certificates_status,certificates_challenges,certificates_preparations,deployment_cloudflare,certificates_issuance_leases,deployment_route_verifications,observability_segments,observability_batches,observability_stats,observability_manifests,observability_archive_objects,observability_queries,notification_channels,notification_incidents,notification_transitions,notification_deliveries,notification_attempts,deployment_alert_outcomes,certificates_alert_outcomes,observability_alert_outcomes,backup_runs,identity_restore_bootstrap,pki_restore_quarantine TO fixture_backup_snapshot;
+GRANT SELECT,INSERT,UPDATE,DELETE ON backup_runs TO fixture_backup_worker;
+GRANT SELECT ON backup_runs TO fixture_backup_reader;
+GRANT SELECT ON deployment_execution_reports,deployment_route_verifications,deployment_runtime TO fixture_deployment_operations_reader;
+GRANT SELECT(kind,key,status,attempt) ON jobs TO fixture_deployment_operations_reader;
+GRANT SELECT,INSERT,UPDATE ON deployment_execution_reports TO fixture_deployment_operations_writer;
+GRANT fixture_certificates_management,
+ fixture_observability_reader,fixture_observability_query_api,
+ fixture_notification_management,fixture_backup_reader,
+ fixture_deployment_operations_reader TO fixture_runtime_api;
+GRANT fixture_certificates_worker,fixture_observability_worker,
+ fixture_notification_worker,fixture_deployment_alert_writer,
+ fixture_backup_worker TO fixture_runtime_worker;
+GRANT fixture_certificates_edge,fixture_deployment_alert_writer,
+ fixture_deployment_operations_writer TO fixture_runtime_edge;
+GRANT fixture_pki_ca TO fixture_runtime_ca;
+GRANT SELECT,INSERT,UPDATE,DELETE ON identity_accounts,identity_challenges,
+ identity_sessions,identity_recovery,identity_grants,identity_tokens TO fixture_runtime_api;
+GRANT SELECT,UPDATE ON identity_watermark TO fixture_runtime_api;
+GRANT SELECT ON identity_accounts,identity_sessions,identity_grants,identity_tokens,
+ identity_watermark TO fixture_runtime_edge,fixture_runtime_worker;
+GRANT UPDATE(id) ON identity_watermark TO fixture_runtime_edge,fixture_runtime_worker;
+GRANT SELECT,INSERT,UPDATE,DELETE ON ingress_groups,ingress_sites,
+ ingress_site_groups,ingress_site_revisions,ingress_domains,ingress_targets,
+ ingress_target_revisions,ingress_idempotency TO fixture_runtime_api;
+GRANT SELECT,UPDATE ON ingress_graph_watermark TO fixture_runtime_api;
+GRANT SELECT ON ingress_groups,ingress_sites,ingress_site_groups,
+ ingress_site_revisions,ingress_domains,ingress_targets,ingress_target_revisions,
+ ingress_graph_watermark TO fixture_runtime_edge,fixture_runtime_worker;
+GRANT UPDATE(id) ON ingress_graph_watermark TO fixture_runtime_edge,fixture_runtime_worker;
+GRANT UPDATE(published_revision) ON ingress_sites,ingress_targets TO fixture_runtime_edge;
+GRANT INSERT,DELETE ON ingress_domains TO fixture_runtime_edge;
+GRANT SELECT,INSERT ON deployment_candidates,deployment_releases TO fixture_runtime_api;
+GRANT UPDATE(id) ON deployment_candidates TO fixture_runtime_api,fixture_runtime_edge;
+GRANT SELECT ON deployment_candidates,deployment_releases,deployment_runtime,
+ deployment_generation,deployment_target_runtime,deployment_cloudflare TO fixture_runtime_api,fixture_runtime_worker,fixture_runtime_edge;
+GRANT UPDATE ON deployment_releases TO fixture_runtime_edge;
+GRANT INSERT,UPDATE ON deployment_runtime TO fixture_runtime_edge;
+GRANT SELECT,INSERT ON deployment_route_verifications TO fixture_runtime_edge;
+GRANT INSERT,UPDATE ON deployment_target_runtime TO fixture_runtime_worker,fixture_runtime_edge;
+GRANT UPDATE ON deployment_generation TO fixture_runtime_worker,fixture_runtime_edge;
+GRANT INSERT,UPDATE ON deployment_cloudflare TO fixture_runtime_worker;
+GRANT SELECT,INSERT,UPDATE ON jobs,job_attempts TO fixture_runtime_worker,fixture_runtime_edge;
+GRANT SELECT,INSERT ON jobs TO fixture_runtime_api;
+GRANT INSERT ON audit TO fixture_runtime_api,fixture_runtime_worker,fixture_runtime_edge,fixture_runtime_ca;
+GRANT SELECT(id,action,actor_id,occurred_at) ON audit TO fixture_runtime_api;
+GRANT INSERT ON outbox TO fixture_runtime_api,fixture_runtime_ca;
+GRANT SELECT ON pki_leaf_status TO fixture_runtime_api,fixture_runtime_edge,fixture_runtime_worker;
+GRANT SELECT(target_node_id,target_node_epoch) ON jobs TO fixture_deployment_operations_reader;
+GRANT UPDATE(key) ON jobs TO fixture_runtime_api;
+GRANT SELECT ON deployment_nodes,deployment_desired,deployment_node_runtime,deployment_node_events TO fixture_runtime_api,fixture_runtime_edge,fixture_runtime_worker,fixture_deployment_operations_reader,fixture_backup_snapshot;
+GRANT SELECT,INSERT,UPDATE,DELETE ON deployment_nodes,deployment_desired,deployment_node_runtime,deployment_node_events TO fixture_deployment_node_admin;
+GRANT SELECT ON deployment_candidates,deployment_releases,deployment_runtime,deployment_generation TO fixture_deployment_node_admin;
+GRANT UPDATE(id) ON deployment_generation TO fixture_deployment_node_admin,fixture_runtime_api;
+GRANT INSERT ON audit TO fixture_deployment_node_admin;
+GRANT INSERT,UPDATE ON deployment_desired TO fixture_runtime_api;
+GRANT INSERT,UPDATE ON deployment_node_runtime,deployment_node_events TO fixture_runtime_edge;
+GRANT SELECT,INSERT ON certificates_node_envelopes TO fixture_certificates_edge;
+GRANT SELECT ON certificates_node_envelopes TO fixture_backup_snapshot;
+GRANT SELECT,INSERT,UPDATE,DELETE ON certificates_http_challenges,certificates_http_targets TO fixture_certificates_worker;
+GRANT SELECT ON certificates_http_challenges,certificates_http_targets TO fixture_certificates_edge,fixture_backup_snapshot;
+GRANT UPDATE(ready) ON certificates_http_targets TO fixture_certificates_edge;
+GRANT SELECT ON certificates_provider_envelopes TO fixture_certificates_management;
+GRANT SELECT ON certificates_provider_envelopes TO fixture_certificates_worker;
+GRANT SELECT ON certificates_revisions,certificates_watermark TO fixture_certificate_rewrap;
+GRANT UPDATE ON certificates_watermark TO fixture_certificate_rewrap;
+GRANT SELECT,INSERT,UPDATE ON certificates_provider_envelopes TO fixture_certificate_rewrap;
+GRANT SELECT ON pki_eab_envelopes TO fixture_pki_ca;
+GRANT SELECT ON pki_eab TO fixture_pki_rewrap;
+GRANT UPDATE(consumed) ON pki_eab TO fixture_pki_rewrap;
+GRANT SELECT,INSERT,UPDATE ON pki_eab_envelopes TO fixture_pki_rewrap;
+GRANT SELECT ON notification_channels TO fixture_notification_rewrap;
+GRANT UPDATE(secret) ON notification_channels TO fixture_notification_rewrap;
+GRANT SELECT ON certificates_provider_envelopes,pki_eab_envelopes TO fixture_backup_snapshot;
+GRANT SELECT,INSERT,UPDATE,DELETE ON observability_query_parts TO fixture_observability_worker,fixture_observability_query_api;
+GRANT SELECT ON observability_query_parts TO fixture_backup_snapshot;
+GRANT UPDATE(coverage,truncated) ON observability_queries TO fixture_observability_query_api;
+GRANT SELECT,INSERT,UPDATE ON deployment_upgrade_runs TO fixture_deployment_node_admin;
+GRANT SELECT ON deployment_upgrade_runs TO fixture_deployment_operations_reader,fixture_backup_snapshot;
+GRANT SELECT ON deployment_nodes TO fixture_pki_ca;
+GRANT SELECT,INSERT,DELETE ON certificates_http_challenges TO fixture_runtime_api,fixture_pki_ca;
+GRANT UPDATE(retired) ON certificates_http_challenges TO fixture_runtime_api,fixture_pki_ca;
+GRANT SELECT ON certificates_http_targets TO fixture_runtime_api,fixture_pki_ca;
+GRANT INSERT(owner,token,node_id,node_epoch) ON certificates_http_targets TO fixture_runtime_api,fixture_pki_ca;
+GRANT EXECUTE ON FUNCTION internal_http_challenge_authorized(text,text) TO fixture_runtime_api,fixture_pki_ca,fixture_certificates_worker;

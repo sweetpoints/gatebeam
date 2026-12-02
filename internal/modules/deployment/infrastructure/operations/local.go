@@ -319,7 +319,7 @@ func (h LocalHost) checkCapacityLimits(ctx context.Context, evidence *domain.Cap
 func (h LocalHost) verifyImageContract(ctx context.Context, image string) error {
 	raw, e := h.command(ctx, "run", "--rm", "--network", "none", "--read-only", "--user", "101:101", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "64m", "--pids-limit", "32", "--entrypoint", "/usr/local/bin/gatebeam", image, "--runtime-contract")
 	var v domain.RuntimeContract
-	if e != nil || json.Unmarshal(raw, &v) != nil || v.ConfigurationFormat != domain.ConfigurationFormat || v.RuntimeProtocol != 1 || v.BootFormat != domain.BootFormat || v.SchemaMin < 1 || v.SchemaMin > 27 || v.SchemaMax < 27 || v.RoleMin < 1 || v.RoleMin > 6 || v.RoleMax < 6 {
+	if e != nil || json.Unmarshal(raw, &v) != nil || v.ConfigurationFormat != domain.ConfigurationFormat || v.RuntimeProtocol != 1 || v.BootFormat != domain.BootFormat || v.SchemaMin < 1 || !v.SupportsSchema(domain.RuntimeSchemaVersion) {
 		return ErrOperation
 	}
 	return nil

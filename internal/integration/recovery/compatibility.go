@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-const CurrentSchema int64 = 27
+const CurrentSchema int64 = 28
 
 type Contract struct {
 	Version int64
@@ -32,7 +32,7 @@ var addedTables = map[string]int64{
 // contract change and cannot silently authorize arbitrary backup input.
 func SchemaContract(version int64) (Contract, error) {
 	switch version {
-	case 22, 23, 24, 25, 26, 27:
+	case 22, 23, 24, 25, 26, 27, CurrentSchema:
 	default:
 		return Contract{}, ErrRecovery
 	}
@@ -76,7 +76,7 @@ func RestoreCompatibility(source, target int64) error {
 	return nil
 }
 func contractByDigest(digest string) (Contract, error) {
-	for _, v := range []int64{22, 23, 24, 25, 26, 27} {
+	for _, v := range []int64{22, 23, 24, 25, 26, 27, CurrentSchema} {
 		c, e := SchemaContract(v)
 		if e == nil && c.Digest == digest {
 			return c, nil

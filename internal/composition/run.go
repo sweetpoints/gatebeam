@@ -67,13 +67,7 @@ func runProcess(ctx context.Context, mode string, cfg bootstrap.Config) error {
 			return e
 		}
 		defer p.Close()
-		if e = postgres.Migrate(c, p); e != nil {
-			return e
-		}
-		if cfg.MigrateRoles {
-			return postgres.MigrateRoles(c, p)
-		}
-		return nil
+		return postgres.Migrate(c, p)
 	}
 	return ErrNotImplemented
 }

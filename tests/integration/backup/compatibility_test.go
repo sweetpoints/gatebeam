@@ -12,7 +12,7 @@ import (
 )
 
 func TestRestoreCannotReviveNodeOrCAAuthority(t *testing.T) {
-	for _, version := range []int64{22, 23, 24, 25, 26, 27} {
+	for _, version := range []int64{22, 23, 24, 25, 26, 27, recovery.CurrentSchema} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			s, key, p := fixtureAt(t, version)
 			ctx := t.Context()

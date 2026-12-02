@@ -36,7 +36,7 @@ disposable development database in a separate Compose project.
    firewall rules, Cloud SQL connectivity, and retained runtime and log
    storage. The dual-node runbook specifies the health endpoints and port
    bindings. Keep role health ports and the management HTTPS listener on the private network. Use the management DNS name and port 8445 through the approved private access path. Verify that the public business VIP refuses the management SNI.
-2. Run the schema and role migrations explicitly against the shared database
+2. Run the schema migrations explicitly against the shared database
    using the protected migration configuration. Use separate limited database
    identities for each node and role. The runtime services load their own
    credentials. The query role has no database login.

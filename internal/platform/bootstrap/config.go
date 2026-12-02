@@ -49,7 +49,6 @@ type Config struct {
 	NodeID                             string                       `json:"node_id"`
 	NodeEpoch                          uint64                       `json:"node_epoch"`
 	RuntimeProtocol                    uint32                       `json:"runtime_protocol"`
-	MigrateRoles                       bool                         `json:"migrate_roles"`
 	CAImportDirectory                  string                       `json:"ca_import_directory"`
 	RecoveryReportDirectory            string                       `json:"recovery_report_directory"`
 	BackupRecipient                    string                       `json:"backup_recipient"`
@@ -218,9 +217,6 @@ func ValidateCapabilities(mode string, cfg Config) error {
 		if err != nil || id == uuid.Nil || id.String() != cfg.NodeID || cfg.NodeEpoch == 0 || cfg.NodeEpoch > 1<<63-1 {
 			return errors.New("stable node identity required")
 		}
-	}
-	if cfg.MigrateRoles && mode != "migrate" {
-		return errors.New("role migration capability forbidden")
 	}
 	if cfg.CAImportDirectory != "" && mode != "ca-import" {
 		return errors.New("offline CA import source forbidden online")

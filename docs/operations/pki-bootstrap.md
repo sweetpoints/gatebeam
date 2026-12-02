@@ -73,11 +73,9 @@ processes. Restrict these files and the destination directory to the CA OS user.
 
 ## CA process configuration
 
-Provision a separate CA database login after applying all embedded migrations. As the
-migration owner, run the embedded `db/roles` goose migrations with
-`migrate_roles: true` and the deployment schema selected in `search_path`; grant schema USAGE and the `gatebeam_pki_ca` capability role to
-the CA login. The gateway API login has no CA enrollment or administrative
-revocation privileges. These roles contain no passwords. Do not use
+After applying schema migrations, the DBA provisions a separate CA login with
+schema USAGE and the privileges necessary for the CA to operate. The gateway
+API login has no CA enrollment or administrative revocation privileges. Do not use
 an owner/superuser login or grant broad table privileges to runtime processes.
 The CA startup checks read/append privileges and rejects mutable issuer or
 serial authority. The API capability can read public issuer metadata but cannot
@@ -416,9 +414,8 @@ provider.
 
 ## Recovery quarantine
 
-Migration 00020 adds permanent `pki_restore_quarantine`. Existing CA/API
-capability roles receive its SELECT grant through the versioned `db/roles`
-goose migrations (`migrate_roles: true`), without recreating existing roles.
+Migration 00020 adds permanent `pki_restore_quarantine`. The DBA grants SELECT
+to the logins that consult this safety check.
 Do not grant INSERT/UPDATE/DELETE/TRUNCATE to online roles. The isolated local
 restorer owns entry creation, and CA startup refuses a quarantined issuer.
 See [backup and conservative recovery](backup-restore.md) for the required offline

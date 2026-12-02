@@ -111,7 +111,7 @@ func (r contractJSONRunner) Run(context.Context, string, ...string) ([]byte, err
 	return []byte(r), nil
 }
 func TestOldProtocolOneImageCannotIgnorePrivateTLSConfiguration(t *testing.T) {
-	old := contractJSONRunner(`{"runtime_protocol":1,"boot_format":1,"schema_min":27,"schema_max":27,"role_min":6,"role_max":6}`)
+	old := contractJSONRunner(`{"runtime_protocol":1,"boot_format":1,"schema_min":27,"schema_max":27}`)
 	if (LocalHost{Runner: old}).verifyImageContract(t.Context(), "registry.test/api@sha256:"+strings.Repeat("a", 64)) == nil {
 		t.Fatal("old config parser approved for new private TLS and safety configuration")
 	}

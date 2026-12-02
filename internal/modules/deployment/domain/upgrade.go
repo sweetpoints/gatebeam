@@ -34,6 +34,5 @@ type UpgradeInventory struct {
 	Capacity   *CapacityEvidence `json:"capacity,omitempty"`
 	Nodes      []NodeDeployment  `json:"nodes"`
 	Schema     int64             `json:"schema"`
-	RoleSchema int64             `json:"role_schema"`
 	Compatible bool              `json:"compatible"`
 }

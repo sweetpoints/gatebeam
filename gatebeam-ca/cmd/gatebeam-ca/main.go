@@ -29,7 +29,7 @@ func main() {
 
 func run(ctx context.Context, args []string, output io.Writer) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(output, "usage: gatebeam-ca <serve|migrate|migrate-roles|bootstrap|import|authorize|issue-eab|inspect|disable|revoke> [flags]")
+		fmt.Fprintln(output, "usage: gatebeam-ca <serve|migrate|bootstrap|import|authorize|issue-eab|inspect|disable|revoke> [flags]")
 		return nil
 	}
 	command := args[0]
@@ -57,7 +57,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 			return err
 		}
 		return pki.ImportOffline(ctx, c)
-	case "migrate", "migrate-roles":
+	case "migrate":
 		file := flags.String("database-file", "", "file containing owner PostgreSQL DSN")
 		if err := parse(flags, args[1:]); err != nil {
 			return err
@@ -67,10 +67,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 			return err
 		}
 		defer db.Close()
-		if command == "migrate" {
-			return postgres.Migrate(ctx, db)
-		}
-		return postgres.MigrateRoles(ctx, db)
+		return postgres.Migrate(ctx, db)
 	case "serve":
 		path := flags.String("config", "", "server JSON configuration")
 		if err := parse(flags, args[1:]); err != nil {

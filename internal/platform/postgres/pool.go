@@ -10,7 +10,6 @@ import (
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 	"io"
-	"io/fs"
 	"os"
 	"strings"
 	"time"
@@ -52,17 +51,13 @@ func Open(ctx context.Context, cfg bootstrap.Config) (*pgxpool.Pool, error) {
 	return p, nil
 }
 func Migrate(ctx context.Context, p *pgxpool.Pool) error {
-	return migrate(ctx, p, migrations.Files, "goose_db_version", 0x474154454245414d)
-}
-
-func migrate(ctx context.Context, p *pgxpool.Pool, files fs.FS, table string, lockID int64) error {
 	db := stdlib.OpenDBFromPool(p)
 	defer db.Close()
-	locker, e := lock.NewPostgresSessionLocker(lock.WithLockID(lockID), lock.WithLockTimeout(1, 30), lock.WithUnlockTimeout(1, 5))
+	locker, e := lock.NewPostgresSessionLocker(lock.WithLockID(0x474154454245414d), lock.WithLockTimeout(1, 30), lock.WithUnlockTimeout(1, 5))
 	if e != nil {
 		return errors.New("migration lock unavailable")
 	}
-	provider, e := goose.NewProvider(goose.DialectPostgres, db, files, goose.WithDisableGlobalRegistry(true), goose.WithTableName(table), goose.WithSessionLocker(locker))
+	provider, e := goose.NewProvider(goose.DialectPostgres, db, migrations.Files, goose.WithDisableGlobalRegistry(true), goose.WithSessionLocker(locker))
 	if e != nil {
 		return errors.New("migration initialization failed")
 	}
