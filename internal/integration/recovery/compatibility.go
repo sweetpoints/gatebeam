@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-const CurrentSchema int64 = 28
+const CurrentSchema int64 = 29
 
 type Contract struct {
 	Version int64
@@ -24,7 +24,7 @@ type Contract struct {
 var addedTables = map[string]int64{
 	"deployment_nodes": 24, "deployment_desired": 24, "deployment_node_runtime": 24, "deployment_node_events": 24,
 	"certificates_node_envelopes": 25, "certificates_http_challenges": 25, "certificates_http_targets": 25, "certificates_provider_envelopes": 25, "pki_eab_envelopes": 25,
-	"observability_query_parts": 26, "deployment_upgrade_runs": 27,
+	"observability_query_parts": 26, "deployment_upgrade_runs": 27, "deployment_image_restrictions": 29,
 }
 
 // SchemaContract accepts only explicitly reviewed schemas. Each digest covers
@@ -32,7 +32,7 @@ var addedTables = map[string]int64{
 // contract change and cannot silently authorize arbitrary backup input.
 func SchemaContract(version int64) (Contract, error) {
 	switch version {
-	case 22, 23, 24, 25, 26, 27, CurrentSchema:
+	case 22, 23, 24, 25, 26, 27, 28, CurrentSchema:
 	default:
 		return Contract{}, ErrRecovery
 	}
@@ -76,7 +76,7 @@ func RestoreCompatibility(source, target int64) error {
 	return nil
 }
 func contractByDigest(digest string) (Contract, error) {
-	for _, v := range []int64{22, 23, 24, 25, 26, 27, CurrentSchema} {
+	for _, v := range []int64{22, 23, 24, 25, 26, 27, 28, CurrentSchema} {
 		c, e := SchemaContract(v)
 		if e == nil && c.Digest == digest {
 			return c, nil

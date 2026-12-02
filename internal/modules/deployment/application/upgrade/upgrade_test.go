@@ -27,7 +27,7 @@ func fleetFixture(count int) (Request, Inventory) {
 		}
 		nodes = append(nodes, n)
 	}
-	return Request{BatchID: "33333333-3333-4333-8333-333333333333", ExecutorInstance: "projects/owned/zones/us-west1-c/instances/operator", Scope: "role", Role: "management", Images: map[string]string{"management": "registry.test/api@sha256:" + strings.Repeat("b", 64)}}, Inventory{Nodes: nodes, Schema: 28, Compatible: true}
+	return Request{BatchID: "33333333-3333-4333-8333-333333333333", ExecutorInstance: "projects/owned/zones/us-west1-c/instances/operator", Scope: "role", Role: "management", Images: map[string]string{"management": "registry.test/api@sha256:" + strings.Repeat("b", 64)}}, Inventory{Nodes: nodes, Schema: 29, Compatible: true}
 }
 func TestDryRunPerformsZeroWrites(t *testing.T) {
 	r, i := fixture()
@@ -355,5 +355,35 @@ func TestCapacityLossRestoresConfirmedPartialDrain(t *testing.T) {
 	batch, err := store.Load(t.Context(), plan.ID)
 	if err != nil || batch.State != "rolled_back" || batch.Pending != nil {
 		t.Fatalf("restoration not confirmed in journal: %+v, %v", batch, err)
+	}
+}
+
+type restrictionRaceOps struct{ fakeOps }
+
+func (f *restrictionRaceOps) Apply(ctx context.Context, s Step) (OperationRef, error) {
+	if s.Kind == "approve-images" {
+		return OperationRef{}, ErrImageRestricted
+	}
+	return f.fakeOps.Apply(ctx, s)
+}
+
+func TestRestrictionAtDispatchPausesWithoutUncertainOperation(t *testing.T) {
+	req, inventory := fixture()
+	plan, err := BuildPlan(req, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := NewMemoryStore()
+	ops := &restrictionRaceOps{}
+	executor := Executor{Store: store, Operations: ops, ExecutorInstance: req.ExecutorInstance}
+	if err := executor.Run(t.Context(), plan); !errors.Is(err, ErrImageRestricted) || !errors.Is(err, ErrPaused) {
+		t.Fatalf("expected blocked dispatch to pause the batch: %v", err)
+	}
+	run, err := store.Load(t.Context(), plan.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.State != "paused" || run.Pending != nil || run.Operation != nil || plan.Steps[run.Next].Kind != "approve-images" {
+		t.Fatalf("blocked dispatch left an uncertain operation: %+v", run)
 	}
 }

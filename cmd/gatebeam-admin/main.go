@@ -14,7 +14,7 @@ import (
 )
 
 func main() {
-	op := flag.String("operation", "", "prepare-role, prepare-management, inspect-boot, validate-node, provision-node, verify-storage, render-node, register-node, activate-nodes, rewrap-role, verify-role, map-legacy-archives")
+	op := flag.String("operation", "", "prepare-role, prepare-management, inspect-boot, validate-node, provision-node, verify-storage, render-node, register-node, activate-nodes, record-image-restriction, rewrap-role, verify-role, map-legacy-archives")
 	config := flag.String("config", "", "local role/operator config")
 	request := flag.String("request", "", "protected local JSON input")
 	flag.Parse()

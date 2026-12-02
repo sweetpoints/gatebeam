@@ -9,14 +9,17 @@ import (
 	nodebootstrap "gatebeam/internal/modules/deployment/application/bootstrap"
 	"gatebeam/internal/modules/deployment/application/nodes"
 	"gatebeam/internal/modules/deployment/application/runtime"
+	"gatebeam/internal/modules/deployment/application/upgrade"
 	"gatebeam/internal/modules/deployment/domain"
 	nodeinfra "gatebeam/internal/modules/deployment/infrastructure/bootstrap"
 	diskfs "gatebeam/internal/modules/deployment/infrastructure/filesystem"
+	deploymentpg "gatebeam/internal/modules/deployment/infrastructure/postgres"
 	"gatebeam/internal/modules/observability"
 	"gatebeam/internal/platform/bootstrap"
 	"gatebeam/internal/platform/postgres"
 	"gatebeam/internal/platform/secrets"
 	"gatebeam/internal/platform/transaction"
+	"github.com/jackc/pgx/v5"
 	"io"
 	"os"
 )
@@ -87,7 +90,7 @@ func OperatorOperation(ctx context.Context, op, config, request string) (any, er
 		return map[string]bool{"rendered": e == nil}, e
 	}
 	switch op {
-	case "prepare-management", "prepare-role", "inspect-boot", "rewrap-role", "verify-role", "register-node", "activate-nodes", "map-legacy-archives":
+	case "prepare-management", "prepare-role", "inspect-boot", "rewrap-role", "verify-role", "register-node", "activate-nodes", "map-legacy-archives", "record-image-restriction":
 	default:
 		return nil, errors.New("unknown operator operation")
 	}
@@ -144,6 +147,13 @@ func OperatorOperation(ctx context.Context, op, config, request string) (any, er
 	tx := postgres.NewRunner(pool)
 	owner := deployment.NewNodes()
 	switch op {
+	case "record-image-restriction":
+		var restriction upgrade.ImageRestriction
+		if e = input(request, &restriction); e != nil {
+			return nil, e
+		}
+		e = (deploymentpg.UpgradeStore{Pool: pool}).RecordImageRestriction(ctx, restriction)
+		return map[string]bool{"recorded": e == nil}, e
 	case "register-node":
 		var r nodes.NodeRegistration
 		if e = input(request, &r); e != nil {
@@ -163,7 +173,20 @@ func OperatorOperation(ctx context.Context, op, config, request string) (any, er
 		if e != nil {
 			return nil, e
 		}
-		e = tx.Within(ctx, func(sc transaction.Scope) error { return owner.ActivateVerifiedWithin(sc, proof) })
+		e = tx.Within(ctx, func(sc transaction.Scope) error {
+			var digests []string
+			for _, node := range proof {
+				for _, digest := range node.Images {
+					digests = append(digests, digest)
+				}
+			}
+			if err := postgres.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
+				return deploymentpg.RequireImageAdmission(ctx, tx, digests)
+			}); err != nil {
+				return err
+			}
+			return owner.ActivateVerifiedWithin(sc, proof)
+		})
 		return map[string]bool{"activated": e == nil}, e
 	case "map-legacy-archives":
 		var r struct {

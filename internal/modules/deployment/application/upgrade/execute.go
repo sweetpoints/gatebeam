@@ -68,6 +68,11 @@ func (x *Executor) execute(ctx context.Context, r Run) error {
 		}
 		op, e := x.Operations.Apply(ctx, s)
 		if e != nil {
+			// These results are returned before dispatch. A resumed executor
+			// can recheck the same step without requesting provider evidence.
+			if errors.Is(e, ErrImageRestricted) || errors.Is(e, ErrImageRestrictionsUnavailable) {
+				r.Pending = nil
+			}
 			return x.pause(ctx, &r, e)
 		}
 		if op.StepID != s.ID || op.CloudOperation == "" && op.HostCommandID == "" {

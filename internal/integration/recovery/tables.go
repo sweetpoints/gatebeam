@@ -33,6 +33,7 @@ var tables = []string{
 	"deployment_runtime",
 	"deployment_nodes",
 	"deployment_upgrade_runs",
+	"deployment_image_restrictions",
 	"deployment_desired",
 	"deployment_node_runtime",
 	"deployment_node_events",

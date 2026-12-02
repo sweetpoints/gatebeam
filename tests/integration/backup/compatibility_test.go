@@ -12,7 +12,7 @@ import (
 )
 
 func TestRestoreCannotReviveNodeOrCAAuthority(t *testing.T) {
-	for _, version := range []int64{22, 23, 24, 25, 26, 27, recovery.CurrentSchema} {
+	for _, version := range []int64{22, 23, 24, 25, 26, 27, 28, recovery.CurrentSchema} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			s, key, p := fixtureAt(t, version)
 			ctx := t.Context()
@@ -32,6 +32,12 @@ func TestRestoreCannotReviveNodeOrCAAuthority(t *testing.T) {
 			}
 			if version >= 27 {
 				if _, e := p.Exec(ctx, `INSERT INTO deployment_upgrade_runs(id,revision,owner_instance,state,document) VALUES('33333333-3333-4333-8333-333333333333',1,'old-executor','paused','{"state":"paused"}')`); e != nil {
+					t.Fatal(e)
+				}
+			}
+			if version >= 29 {
+				if _, e := p.Exec(ctx, `INSERT INTO deployment_image_restrictions(id,digest,advisory,blocked,evidence,revision)
+					VALUES ('44444444-4444-4444-8444-444444444444','sha256:'||repeat('b',64),'CVE-2026-12345',true,'vendor notice',1)`); e != nil {
 					t.Fatal(e)
 				}
 			}
@@ -62,6 +68,14 @@ func TestRestoreCannotReviveNodeOrCAAuthority(t *testing.T) {
 				t.Fatal(e)
 			}
 			defer out.Close()
+			var restricted int
+			wantRestricted := 0
+			if version >= 29 {
+				wantRestricted = 1
+			}
+			if e = out.QueryRow(ctx, `SELECT count(*) FROM deployment_image_restrictions WHERE blocked AND evidence='vendor notice'`).Scan(&restricted); e != nil || restricted != wantRestricted {
+				t.Fatalf("image restriction history was lost or fabricated: schema=%d count=%d err=%v", version, restricted, e)
+			}
 			var valid bool
 			for _, sql := range []string{
 				`SELECT state='disabled' AND password_hash='' FROM identity_accounts WHERE id='historical'`,

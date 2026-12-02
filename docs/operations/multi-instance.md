@@ -91,9 +91,9 @@ Cloudflare DNS 仍由管理员手工切换，可保留两条入口记录，让�
 
 升级工具使用 `sh scripts/build-deploy.sh` 单独构建 `gatebeam-deploy` 和 `gatebeam-deploy-host`。前者运行在专用执行 VM；该 VM 不能是两台网关之一。后者仅作为网关宿主 root 拥有的一次性命令安装到 `/usr/local/bin/gatebeam-deploy-host`，不安装常驻服务，不接触业务服务器。在两台网关分别准备 root 只读受控 `/etc/gatebeam/host.json`，字段为 `node`（本机完整 NodeDeployment）和 `storage_root`（provision-node 的同一根目录），并创建 root 拥有的 0700 `/var/lib/gatebeam-upgrades`。使用 GCP OS Login/IAM、私网 SSH 和已核对的主机密钥；工具强制严格主机密钥检查。
 
-先用独立迁移身份执行现有 goose 命令，将 schema 扩展到 28。升级批次自身依赖该日志表，不能先开始未记录的操作再创建日志。部署身份需读取 goose 版本记录并具有受控节点管理能力；普通运行角色不具有升级日志写权限。恢复到隔离数据库时，历史升级批次会被隔离，不能直接继续原批次。
+先用独立迁移身份执行现有 goose 命令，将 schema 扩展到 29。升级批次自身依赖该日志表，不能先开始未记录的操作再创建日志。部署身份需读取 goose 版本记录并具有受控节点管理能力；普通运行角色不具有升级日志写权限。恢复到隔离数据库时，历史升级批次会被隔离，不能直接继续原批次。
 
-`gatebeam-deploy --dry-run --intent /path/intent.json` 只读取显式输入并向 stdout 输出计划。intent 包含 `request` 和 `inventory`；request 提供 `batch_id`、专用 `executor_instance`、`scope`（node、role 或 host）、role 模式下的 `role`，以及变更角色的固定 `images`。inventory 提供两台完整 `nodes`、`schema:28`、已审阅桥接兼容性的 `compatible:true`。缺输入或错误拓扑会失败；该标记仍需实际执行的 schema 版本、原镜像和健康检查佐证。dry-run 不读取 DB 密钥，不调用 gcloud，不创建锁、日志、缓存或临时文件。
+`gatebeam-deploy --dry-run --intent /path/intent.json` 只读取显式输入并向 stdout 输出计划。intent 包含 `request` 和 `inventory`；request 提供 `batch_id`、专用 `executor_instance`、`scope`（node、role 或 host）、role 模式下的 `role`，以及变更角色的固定 `images`。inventory 提供两台完整 `nodes`、`schema:29`、已审阅桥接兼容性的 `compatible:true`。缺输入或错误拓扑会失败；该标记仍需实际执行的 schema 版本、原镜像和健康检查佐证。dry-run 不读取 DB 密钥，不调用 gcloud，不创建锁、日志、缓存或临时文件。
 
 确认输出后，实际运行命令为 `gatebeam-deploy --intent /path/intent.json --config /path/deployment-db.json --executor-instance projects/PROJECT/zones/ZONE/instances/EXECUTOR`。默认每节点排空 60 秒、重新加入后观察 120 秒，显式 drain_seconds/observe_seconds 可在受控范围调整。仅替换 digest 变化的角色；不执行 Compose build/down，不删除 runtime、日志或 spool。镜像先在两边预拉取，外层和私网成员均摘除后等待有限排空；冻结本节点有限的日志偏移，等待实际持久化游标；配置了归档时还必须取得对应批次已提交的归档凭据。worker 在维护模式下停止全局领任务，保留本地收尾，完成后再进入排空。任何缺失凭据都会暂停，不能把 fsync 视为已归档。
 
@@ -107,7 +107,7 @@ Cloudflare DNS 仍由管理员手工切换，可保留两条入口记录，让�
 
 若新容器已完成更新，但第一轮只读验证明确失败，此时管理上游和两个 LB 成员尚未加回，执行器会记录补偿步骤，仅恢复该节点原先批准的镜像，重新完成 API/私网/公网验证、加入和观察，最终批次标为 `rolled_back` 并返回非零结果，另一节点不升级。原计划与补偿步骤同时保留。更新命令的未知结果不能按“验证失败”处理；回退过程本身失败也会暂停。已经重新加回后的观察或基础设施故障会保留健康节点并暂停，需核对具体外部结果后处理。所有回退保留本地证书、撤销和时钟下限，不自动恢复旧 PG 或执行 goose down。
 
-实际预检还会在无网络、只读文件系统、无秘密/持久卷、cap-drop-ALL 的一次性容器中调用当前与候选固定镜像的 `gatebeam --runtime-contract`。输出必须声明支持 schema 28、runtime protocol 1、boot format 1 和 configuration format 3；不能仅凭 inventory 的兼容性确认绕过。该命令在读取任何配置之前返回编译清单。缺少该命令或不满足契约的镜像会被预检拒绝。
+实际预检还会在无网络、只读文件系统、无秘密/持久卷、cap-drop-ALL 的一次性容器中调用当前与候选固定镜像的 `gatebeam --runtime-contract`。输出必须声明支持 schema 29、runtime protocol 1、boot format 1 和 configuration format 3；不能仅凭 inventory 的兼容性确认绕过。该命令在读取任何配置之前返回编译清单。缺少该命令或不满足契约的镜像会被预检拒绝。
 
 实际云端执行还必须提供容量资格记录。可在 intent 增加 `capacity_report_file` 指向受保护 JSON；其内容为 `kind:production`、真实 `required_peak_rps` 和 `trials`。每份 trial 绑定 `node{id,epoch}`、完整 GCP `machine_type` 资源名、四个角色的精确 `images`、每角色 `limits{memory_bytes,nano_cpus,pids}`、`duration_seconds`、`requests`、`errors`、`p95_millis` 和实际 `workload` 描述。各节点的当前及候选镜像组合均须覆盖，相同组合可复用同一 trial。每份至少 10 秒且零错误。每次摘流后由已测的单机或已测的组合承担声明峰值。工具固化规范化内容摘要，并在云端重新核对 VM 类型、宿主实际容器资源限制和固定镜像。该记录必须来自可信的实际测量及人工核对，工具不会凭一个“兼容”确认推断真实业务峰值。没有记录时仍可查看 dry-run 计划，但实际执行会在读取 DB 配置/进行云操作之前被拒绝。
 
@@ -115,6 +115,14 @@ Cloudflare DNS 仍由管理员手工切换，可保留两条入口记录，让�
 
 容量关卡停止 B 的四个角色，由 A 承担新的业务 TLS 连接和真实 S3 归档/DuckDB 查询，记录每档并发、错误、延迟、吞吐、查询完成数及 Docker 资源。测量报告位于 `.work/system-acceptance/multinode/single-node-capacity.json`，明确为 `kind:fixture`，真实业务峰值未知；该报告不能用于生产资格。测试环境是同一个 Docker/Lima VM，包含本地 S3 和私网 HTTP 测试后端，其网络和硬件条件不同于 GCP/R2。报告的是这些条件下的实测值，不是生产容量承诺。节点级故障通过四个角色及网络的销毁/重建、保留卷和断开控制连接模拟；真实 GCP 内核重启、LB 数据路径、供应商权限及逐站 DNS 迁移仍须在后续明确授权的环境验收。
 
+
+## CVE 镜像限制
+
+确认某镜像受影响后，通过 `gatebeam-admin --operation record-image-restriction --config /path/operator-db.json --request /path/restriction.json` 登记。请求填写 `digest`（完整的 `sha256:…`）、`advisory`（CVE 编号）、`action`（`block` 或 `clear`）和 `evidence`（已审阅的公告或修复依据）。受同一 CVE 影响的不同架构镜像若摘要不同，要逐个登记。更换仓库或标签不会解除同一摘要的限制。若同一摘要有多个有效限制，逐项清除后才恢复准入。
+
+部署执行身份需要读取 `deployment_image_restrictions`。登记身份需要读权限以及对 `id, digest, advisory, blocked, evidence, revision` 列的 INSERT 权限。由 DBA 按本地权限体系配置，应用不创建角色或授予权限。记录的操作者来自 PostgreSQL 登录身份。
+
+限制适用于后续受控升级、回退、节点激活及重新接流。接流时读取宿主实际运行的固定镜像。无法读取限制时暂停对应操作，本地已生效的数据平面仍可以离线重启。登记不会改变现有流量或撤销云端已经受理的请求。在途请求应先核对最终结果。发现旧镜像已限制时，自动回退暂停，保留批次和容量保护。
 
 ## 升级的功能验证与凭据
 
