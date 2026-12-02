@@ -23,7 +23,8 @@ FROM ${WEB_STAGE} AS web
 
 # Build the static Go binary with scripts/build-edge.sh; the runtime never
 # includes Go tooling, a Docker socket, or an executor command protocol.
-FROM nginx@sha256:785835ea65db4bba6f021acc0f3be91b0fef76a53fe41f8588c6698d2aed0606 AS edge
+FROM ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a AS edge
+USER 0:0
 COPY --chown=101:101 .work/build/gatebeam /usr/local/bin/gatebeam
 COPY --chown=101:101 .work/build/gatebeam-admin /usr/local/bin/gatebeam-admin
 # Execute only compiled offline contracts/help; no DB or initialization required.

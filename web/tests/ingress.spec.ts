@@ -30,7 +30,7 @@ test('真实入口：草稿隔离、共享权限、选站发布、恢复结果�
     await page.getByRole('button', { name: '新建目标组', exact: true }).click();
     await page.getByLabel('目标组名称').fill('共享后端');
     await page.getByLabel('连接地址', { exact: true }).fill(fixture.upstreamAddress);
-    await page.getByLabel('端口', { exact: true }).fill('80');
+    await page.getByLabel('端口', { exact: true }).fill('8080');
     await page.getByLabel('HTTP Host', { exact: true }).fill('backend.test');
     await page.getByLabel('允许连接网络').fill(fixture.upstreamNetwork);
     await page.getByLabel('权重 1', { exact: true }).fill('3');

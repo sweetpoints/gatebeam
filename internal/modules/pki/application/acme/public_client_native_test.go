@@ -319,7 +319,7 @@ func startPublicEdge(t *testing.T, f *fixture, issuer pkicrypto.Issuer, specID, 
 	address := ""
 	startNative := func() {
 
-		nativeCommand(t, "create", "--name", name, "--network", "bridge", "--user", "101:101", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:size=64m,mode=1777", "--memory", "256m", "--cpus", "1", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "-p", "127.0.0.1::8443", "-p", "127.0.0.1::8080", "-v", edgeFiles+":/fixture:ro", "-v", state+":/state", "-v", filepath.Join(root, "challenges")+":/challenges:ro", "-v", binary+":/gatebeam:ro", "--entrypoint", "/gatebeam", "nginx@sha256:785835ea65db4bba6f021acc0f3be91b0fef76a53fe41f8588c6698d2aed0606", "--config", "/fixture/edge.json")
+		nativeCommand(t, "create", "--name", name, "--network", "bridge", "--user", "101:101", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:size=64m,mode=1777", "--memory", "256m", "--cpus", "1", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "-p", "127.0.0.1::8443", "-p", "127.0.0.1::8080", "-v", edgeFiles+":/fixture:ro", "-v", state+":/state", "-v", filepath.Join(root, "challenges")+":/challenges:ro", "-v", binary+":/gatebeam:ro", "--entrypoint", "/gatebeam", "ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a", "--config", "/fixture/edge.json")
 		nativeCommand(t, "network", "connect", "--ip", edgeIP.String(), network, name)
 		nativeCommand(t, "start", name)
 		address = nativeCommand(t, "port", name, "8443/tcp")
@@ -349,7 +349,7 @@ func startPublicEdge(t *testing.T, f *fixture, issuer pkicrypto.Issuer, specID, 
 			}
 		}
 		if len(beforePublish) > 0 {
-			nativeCommand(t, "run", "-d", "--name", name+"-api", "--network", network, "--ip", apiIP.String(), "--user", "101:101", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "256m", "--cpus", ".5", "--pids-limit", "64", "--tmpfs", "/tmp:size=16m,mode=1777", "--mount", "type=bind,src="+apiFiles+",dst=/api,readonly", "--mount", "type=bind,src="+binary+",dst=/gatebeam,readonly", "--entrypoint", "/gatebeam", "nginx@sha256:785835ea65db4bba6f021acc0f3be91b0fef76a53fe41f8588c6698d2aed0606", "--config", "/api/api.json")
+			nativeCommand(t, "run", "-d", "--name", name+"-api", "--network", network, "--ip", apiIP.String(), "--user", "101:101", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "256m", "--cpus", ".5", "--pids-limit", "64", "--tmpfs", "/tmp:size=16m,mode=1777", "--mount", "type=bind,src="+apiFiles+",dst=/api,readonly", "--mount", "type=bind,src="+binary+",dst=/gatebeam,readonly", "--entrypoint", "/gatebeam", "ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a", "--config", "/api/api.json")
 		}
 	}
 	if len(beforePublish) > 0 {

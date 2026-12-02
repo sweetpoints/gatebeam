@@ -31,7 +31,7 @@ import (
 	"time"
 )
 
-const image = "nginx@sha256:785835ea65db4bba6f021acc0f3be91b0fef76a53fe41f8588c6698d2aed0606"
+const image = "ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a"
 
 type authority struct {
 	cert *x509.Certificate
@@ -138,7 +138,7 @@ func setupLifetime(t *testing.T, seconds int) *fixture {
 		exec.CommandContext(ctx, "docker", "rm", "-f", f.name).Run()
 	})
 	// Creating the container includes Docker's mount and network setup.
-	commandWithTimeout(t, 45*time.Second, "docker", "run", "-d", "--name", f.name, "--memory", "128m", "--cpus", "0.5", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "-p", "127.0.0.1::8443", "-v", root+":/fixture:ro", image, "sh", "-c", fmt.Sprintf("sleep %d", seconds))
+	commandWithTimeout(t, 45*time.Second, "docker", "run", "-d", "--user", "0:0", "--name", f.name, "--memory", "128m", "--cpus", "0.5", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "-p", "127.0.0.1::8443", "-v", root+":/fixture:ro", image, "sh", "-c", fmt.Sprintf("sleep %d", seconds))
 	t.Cleanup(func() {
 		if !t.Failed() {
 			return

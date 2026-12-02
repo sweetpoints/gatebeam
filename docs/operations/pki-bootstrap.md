@@ -236,8 +236,9 @@ GATEBEAM_TEST_OPENSSL=/absolute/path/to/openssl ./scripts/check-pki.sh acme
 ```
 
 Docker must already have PostgreSQL 18 and the official Nginx image
-`nginx@sha256:785835ea65db4bba6f021acc0f3be91b0fef76a53fe41f8588c6698d2aed0606`
-(Nginx 1.31.8, bundled ACME module 0.4.1). Set `GOARCH` to the Docker engine's
+`ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a`
+(Nginx 1.31.10). The native business fixture installs the matching official
+ACME package 0.4.2. Set `GOARCH` to the Docker engine's
 architecture if it differs from the default arm64. The script builds the current
 source's Linux test fixture. This uses the production ACME application,
 PostgreSQL adapters and P1 signer under a restricted CA role, with a test-only

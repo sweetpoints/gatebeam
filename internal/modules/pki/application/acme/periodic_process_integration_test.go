@@ -68,7 +68,7 @@ func (e *publicEdge) periodicHealthDNS(worker string, leaf []byte) {
 		if alias {
 			args = append(args, "--network-alias", "origin.owned.test")
 		}
-		args = append(args, "nginx@sha256:785835ea65db4bba6f021acc0f3be91b0fef76a53fe41f8588c6698d2aed0606", "-c", "/backend/nginx.conf", "-g", "daemon off;")
+		args = append(args, "ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a", "-c", "/backend/nginx.conf", "-g", "daemon off;")
 		nativeCommand(t, args...)
 	}
 	start("a", true)

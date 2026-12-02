@@ -91,7 +91,7 @@ class BuildTests(unittest.TestCase):
 
  def test_native_edge_validates_index_reference_instead_of_config_id(self):
   import os,subprocess
-  expected='nginx@sha256:785835ea65db4bba6f021acc0f3be91b0fef76a53fe41f8588c6698d2aed0606'
+  expected='ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a'
   with tempfile.TemporaryDirectory() as td:
    directory=Path(td)
    docker=directory/'docker';docker.write_text("""#!/bin/sh
@@ -101,7 +101,7 @@ case "$*" in *RepoDigests*) printf '%s\n' "$TEST_REPO_DIGESTS";; *) echo sha256:
    env={**os.environ,'PATH':td+':'+os.environ['PATH'],'TEST_REPO_DIGESTS':json.dumps([expected])}
    result=subprocess.run(['sh','scripts/check-edge.sh','compiler'],cwd=ROOT,env=env,capture_output=True,text=True)
    self.assertEqual(result.returncode,0,result.stderr)
-   env['TEST_REPO_DIGESTS']=json.dumps(['nginx@sha256:'+'f'*64])
+   env['TEST_REPO_DIGESTS']=json.dumps([expected.split('@')[0]+'@sha256:'+'f'*64])
    result=subprocess.run(['sh','scripts/check-edge.sh','compiler'],cwd=ROOT,env=env,capture_output=True,text=True)
    self.assertNotEqual(result.returncode,0)
 

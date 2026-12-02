@@ -8,7 +8,7 @@ worker 只持有 provider 私有 age identity 和 leaf 公钥 recipient。新客
 
 ## 独立 TLS 名称、SNI 与 HTTP Host
 
-Nginx 原生 HTTP 客户端证书验证存在 SNI/Host 限制：在有虚拟主机选择时，发送 `SNI=a.internal.example` 与 `Host=shop.example.com` 可能返回 421，即便两个名称属于同一个 server。参见 [Nginx 请求处理源码](https://github.com/nginx/nginx/blob/release-1.31.8/src/http/ngx_http_request.c) 和 [proxy_ssl_server_name](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_ssl_server_name)。单一监听器的简化夹具不一定触发该分支，不能据此承诺跨虚拟主机兼容。
+Nginx 原生 HTTP 客户端证书验证存在 SNI/Host 限制：在有虚拟主机选择时，发送 `SNI=a.internal.example` 与 `Host=shop.example.com` 可能返回 421，即便两个名称属于同一个 server。参见 [Nginx 请求处理源码](https://github.com/nginx/nginx/blob/release-1.31.10/src/http/ngx_http_request.c) 和 [proxy_ssl_server_name](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_ssl_server_name)。单一监听器的简化夹具不一定触发该分支，不能据此承诺跨虚拟主机兼容。
 
 专用私网业务 mTLS 监听器可在 target 显式选择 `tls_server_name_mode: verify_only`。Gatebeam 仍以成员 `tls_name`（或固定 `tls_name`）校验证书名称、有效期、链和完整 CRL，并发送客户端证书，保留原始业务 Host；只把 `proxy_ssl_server_name` 设为 `off`。`proxy_ssl_name` 和 `proxy_ssl_verify on` 不变。其他目标默认 `send`。模式变化属于草稿修订，必须发布，不是自动续期操作。
 
