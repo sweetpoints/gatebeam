@@ -218,8 +218,11 @@ func testStandaloneCA(t *testing.T, sharedLogin bool) {
 	trust := x509.NewCertPool()
 	trust.AddCert(root)
 	client := &http.Client{
-		Timeout:   2 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: trust, MinVersion: tls.VersionTLS12}},
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			TLSClientConfig:   &tls.Config{RootCAs: trust, MinVersion: tls.VersionTLS12},
+		},
 	}
 	defer client.CloseIdleConnections()
 	directory := c.Origin + "/acme/server/directory"
@@ -261,7 +264,11 @@ func testStandaloneCA(t *testing.T, sharedLogin bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	statusClient := &http.Client{Timeout: 2 * time.Second}
+	statusClient := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	defer statusClient.CloseIdleConnections()
 	r, err := statusClient.Post(c.StatusOrigin+"/ocsp", "application/ocsp-request", bytes.NewReader(ocspRequest))
 	body := readResponse(t, r, err)
 	status, err := ocsp.ParseResponseForCert(body, issuer, root)
