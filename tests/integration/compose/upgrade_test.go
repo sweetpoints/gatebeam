@@ -16,7 +16,7 @@ import (
 )
 
 func TestUpgradeTwoIndependentProjectsOnlyRecreatesSelectedRole(t *testing.T) {
-	lab := labfixture.Start(t)
+	lab := labfixture.StartWithSharedDatabaseLogin(t)
 	ops := labfixture.NewUpgradeOperations(t, lab)
 	caInstance := labfixture.Docker(t, "inspect", "--format", "{{.Id}}/{{.State.StartedAt}}", lab.CAContainer)
 	tag := "gatebeam-owned-upgrade:" + strings.ToLower(time.Now().Format("150405000000000"))
@@ -50,6 +50,11 @@ func TestUpgradeTwoIndependentProjectsOnlyRecreatesSelectedRole(t *testing.T) {
 	}
 	x := upgrade.Executor{Store: repo.UpgradeStore{Pool: lab.Pool}, Operations: ops, ExecutorInstance: request.ExecutorInstance}
 	if e = x.Run(t.Context(), plan); e != nil {
+		run, err := ops.Store.Load(t.Context(), plan.ID)
+		if err == nil && run.Next < len(plan.Steps) {
+			t.Logf("upgrade failure state=%s step=%s", run.State, plan.Steps[run.Next].Kind)
+		}
+		lab.LogManagementReadiness(t)
 		t.Fatal(e)
 	}
 	run, e := ops.Store.Load(t.Context(), plan.ID)
