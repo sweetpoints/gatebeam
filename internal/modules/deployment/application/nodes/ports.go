@@ -11,8 +11,6 @@ import (
 type NodeRegistration struct {
 	Node                        domain.NodeRef
 	EncryptionRecipients        map[string]string
-	Principal                   string
-	RolePrincipals              map[string]string
 	RuntimeProtocol, BootFormat uint32
 	BootArtifactID              string
 	BridgeImages                map[string]string

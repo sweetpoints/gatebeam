@@ -18,7 +18,7 @@ stale export, missing capsule or inconsistent key epoch produces
 | Component | Database and files | Authority |
 |---|---|---|
 | API/edge/CA/worker role capsule export | Only that role's existing explicit key-file configuration | Seal to public recovery recipient; write only its own capsule subdirectory |
-| `backup-export` one-shot service | Dedicated SELECT-only login; public recipient; read-only encrypted capsules; writable ciphertext spool | Consistent database collection; no signing key, API seed, recovery identity, security write or object-store credential |
+| `backup-export` one-shot service | Read-only database transaction; public recipient; read-only encrypted capsules; writable ciphertext spool | Consistent database collection; no signing key, API seed, recovery identity, security write or object-store credential |
 | Existing worker backup loop | `backup_runs` catalog; ciphertext spool; dedicated backup R2 credential | Upload/read verification and bounded retention; no cross-owner snapshot reads or foreign private-key mounts |
 | `backup-restore` local command | Offline recovery identity; a local PostgreSQL 18 recovery-admin connection; existing empty output parent | Create a randomly named new database and directory; invoke owner recovery ports; no network/DNS/Nginx activation |
 
@@ -72,7 +72,7 @@ roles, network permissions, systemd units or cloud accounts at runtime.
    key sets still get an explicit capsule. All paths are selected by composition,
    not by an archive manifest or command supplied by a backup.
 5. Configure `deploy/backup/export.example.json` with the public recipient,
-   same epoch, ciphertext directories and dedicated SELECT login file. Install
+   same epoch, ciphertext directories and database connection file. Install
    `gatebeam-backup-export.service` and `.timer` from `deploy/backup/` after
    adapting paths and creating `gatebeam-backup`. The service has a 60-second
    watchdog, 512 MiB memory limit, one CPU quota, 32-task limit and a restricted

@@ -60,7 +60,7 @@ func enrolledPeers(t *testing.T, f *fixture) nodePeers {
 			images[role] = image
 			protocols[role] = 1
 		}
-		registration := nodes.NodeRegistration{Node: ref, Principal: principal, RuntimeProtocol: 1, BootFormat: 1, BootArtifactID: strings.Repeat("b", 64), BridgeImages: images, RoleProtocols: protocols}
+		registration := nodes.NodeRegistration{Node: ref, RuntimeProtocol: 1, BootFormat: 1, BootArtifactID: strings.Repeat("b", 64), BridgeImages: images, RoleProtocols: protocols}
 		if err := f.tx.Within(t.Context(), func(sc transaction.Scope) error { _, err := owner.RegisterWithin(sc, registration); return err }); err != nil {
 			t.Fatal(err)
 		}

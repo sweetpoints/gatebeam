@@ -9,10 +9,6 @@
     "notification": "age1_REPLACE_WITH_NODE_B_NOTIFICATION_PUBLIC_RECIPIENT",
     "leaf": "age1_REPLACE_WITH_NODE_B_LEAF_PUBLIC_RECIPIENT"
   },
-  "Principal": "gatebeam_b_edge_e1",
-  "RolePrincipals": {
-    "background-jobs": "gatebeam_b_jobs_e1"
-  },
   "RuntimeProtocol": 1,
   "BootFormat": 1,
   "BootArtifactID": "REPLACE_WITH_ENROLLMENT_REFERENCE",

@@ -34,6 +34,11 @@ import (
 )
 
 func TestStandaloneCA(t *testing.T) {
+	t.Run("separate logins", func(t *testing.T) { testStandaloneCA(t, false) })
+	t.Run("shared database owner", func(t *testing.T) { testStandaloneCA(t, true) })
+}
+
+func testStandaloneCA(t *testing.T, sharedLogin bool) {
 	db := testkit.Postgres(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -70,18 +75,23 @@ func TestStandaloneCA(t *testing.T) {
 		u.User = url.UserPassword(schema+"_"+suffix, "owned-fixture-only")
 		return write(suffix+".dsn", []byte(u.String()))
 	}
-	runtimeDSN, operatorDSN := login("runtime"), login("admin")
-	grants, err := os.ReadFile(filepath.Join("..", "..", "internal", "platform", "testkit", "ca-privileges.sql"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	privileges := strings.NewReplacer(
-		"__fixture_schema__", pgx.Identifier{schema}.Sanitize(),
-		"fixture_ca_issuer", pgx.Identifier{schema + "_runtime"}.Sanitize(),
-		"fixture_ca_operator", pgx.Identifier{schema + "_admin"}.Sanitize(),
-	).Replace(string(grants))
-	if _, err := db.Exec(ctx, privileges); err != nil {
-		t.Fatal(err)
+	ownerDSN := write("owner.dsn", []byte(base.String()))
+	runtimeDSN, operatorDSN, operatorID := ownerDSN, ownerDSN, base.User.Username()
+	if !sharedLogin {
+		operatorID = schema + "_admin"
+		runtimeDSN, operatorDSN = login("runtime"), login("admin")
+		grants, err := os.ReadFile(filepath.Join("..", "..", "internal", "platform", "testkit", "ca-privileges.sql"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		privileges := strings.NewReplacer(
+			"__fixture_schema__", pgx.Identifier{schema}.Sanitize(),
+			"fixture_ca_issuer", pgx.Identifier{schema + "_runtime"}.Sanitize(),
+			"fixture_ca_operator", pgx.Identifier{schema + "_admin"}.Sanitize(),
+		).Replace(string(grants))
+		if _, err := db.Exec(ctx, privileges); err != nil {
+			t.Fatal(err)
+		}
 	}
 	addr, statusAddr := unusedAddress(t), unusedAddress(t)
 	if addr == statusAddr {
@@ -170,24 +180,25 @@ func TestStandaloneCA(t *testing.T) {
 	if err := run(ctx, []string{"issue-eab", "-config", adminPath, "-grant", grant.ID, "-output", eabPath}, io.Discard); err != nil {
 		t.Fatal("issue EAB:", err)
 	}
-	if err := run(ctx, []string{"inspect", "-config", servePath}, io.Discard); err == nil {
-		t.Fatal("runtime login acquired administration access")
-	}
-	// Even a login that can only switch into issuance privileges is
-	// unsuitable for operator commands.
-	issuerLogin := pgx.Identifier{schema + "_runtime"}.Sanitize()
-	operatorLogin := pgx.Identifier{schema + "_admin"}.Sanitize()
-	if _, err := db.Exec(ctx, "GRANT "+issuerLogin+" TO "+operatorLogin+" WITH INHERIT FALSE, SET TRUE"); err != nil {
-		t.Fatal(err)
-	}
-	if err := run(ctx, []string{"inspect", "-config", adminPath}, io.Discard); err == nil {
-		t.Fatal("operator login with SET-reachable signing privileges was accepted")
-	}
-	if _, err := db.Exec(ctx, "REVOKE "+issuerLogin+" FROM "+operatorLogin); err != nil {
-		t.Fatal(err)
+	if !sharedLogin {
+		if err := run(ctx, []string{"inspect", "-config", servePath}, io.Discard); err == nil {
+			t.Fatal("runtime login acquired administration access")
+		}
+		// Enrollment commands also work when the login can assume issuance permissions.
+		issuerLogin := pgx.Identifier{schema + "_runtime"}.Sanitize()
+		operatorLogin := pgx.Identifier{schema + "_admin"}.Sanitize()
+		if _, err := db.Exec(ctx, "GRANT "+issuerLogin+" TO "+operatorLogin+" WITH INHERIT FALSE, SET TRUE"); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(ctx, []string{"inspect", "-config", adminPath}, io.Discard); err != nil {
+			t.Fatal("operator login with SET-reachable signing privileges was rejected", err)
+		}
+		if _, err := db.Exec(ctx, "REVOKE "+issuerLogin+" FROM "+operatorLogin); err != nil {
+			t.Fatal(err)
+		}
 	}
 	auditActors := 0
-	if err := db.QueryRow(ctx, "SELECT count(*) FROM audit WHERE actor_id=$1", schema+"_admin").Scan(&auditActors); err != nil || auditActors != 2 {
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM audit WHERE actor_id=$1", operatorID).Scan(&auditActors); err != nil || auditActors != 2 {
 		t.Fatal("management audit missing", err)
 	}
 

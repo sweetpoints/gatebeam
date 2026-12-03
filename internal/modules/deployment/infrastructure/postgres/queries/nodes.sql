@@ -5,10 +5,10 @@ SELECT has_table_privilege(session_user,'deployment_nodes'::regclass,'INSERT') A
 -- name: NodeConnectionPrincipal :one
 SELECT session_user::text;
 -- name: RegisteredNode :one
-SELECT id,epoch,principal::text,state,enabled,legacy_origin,registration FROM deployment_nodes WHERE id=$1;
+SELECT id,epoch,state,enabled,legacy_origin,registration FROM deployment_nodes WHERE id=$1;
 -- name: RegisterNode :exec
-INSERT INTO deployment_nodes(id,epoch,principal,registration,legacy_origin) VALUES($1,$2,$3,$4,$5)
-ON CONFLICT(id) DO UPDATE SET epoch=excluded.epoch,principal=excluded.principal,registration=excluded.registration,legacy_origin=deployment_nodes.legacy_origin OR excluded.legacy_origin,state='active',registered_at=clock_timestamp();
+INSERT INTO deployment_nodes(id,epoch,registration,legacy_origin) VALUES($1,$2,$3,$4)
+ON CONFLICT(id) DO UPDATE SET epoch=excluded.epoch,registration=excluded.registration,legacy_origin=deployment_nodes.legacy_origin OR excluded.legacy_origin,state='active',registered_at=clock_timestamp();
 -- name: EnabledNodeTargets :many
 SELECT id,epoch,state,registration FROM deployment_nodes WHERE enabled ORDER BY id;
 -- name: EnableNodeMembership :exec

@@ -39,20 +39,9 @@ type Snapshot struct {
 }
 
 func schemaDigest() string { c, _ := SchemaContract(CurrentSchema); return c.Digest }
-func CheckSnapshotRole(ctx context.Context, p *pgxpool.Pool) error {
-	var safe bool
-	e := p.QueryRow(ctx, `WITH reachable AS(SELECT * FROM pg_roles WHERE rolname=current_user OR rolname=session_user OR pg_has_role(session_user,oid,'SET')) SELECT NOT EXISTS(SELECT 1 FROM reachable r WHERE rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls OR EXISTS(SELECT 1 FROM pg_roles cap WHERE pg_has_role(r.oid,cap.oid,'MEMBER WITH ADMIN OPTION') OR (cap.rolname IN('pg_read_server_files','pg_write_server_files','pg_execute_server_program') AND pg_has_role(r.oid,cap.oid,'USAGE'))) OR EXISTS(SELECT 1 FROM pg_namespace n WHERE n.nspname=current_schema() AND (pg_has_role(r.oid,n.nspowner,'USAGE') OR has_schema_privilege(r.oid,n.oid,'CREATE'))) OR EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relkind IN('r','p') AND (pg_has_role(r.oid,c.relowner,'USAGE') OR has_table_privilege(r.oid,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE,REFERENCES')))) AND NOT EXISTS(SELECT 1 FROM reachable r CROSS JOIN pg_proc f JOIN pg_namespace n ON n.oid=f.pronamespace WHERE f.prosecdef AND n.nspname NOT IN('pg_catalog','information_schema') AND has_function_privilege(r.oid,f.oid,'EXECUTE'))`).Scan(&safe)
-	if e != nil || !safe {
-		return ErrRecovery
-	}
-	return nil
-}
 func (s Snapshot) Export(ctx context.Context) (application.Artifact, error) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	if e := CheckSnapshotRole(ctx, s.DB); e != nil {
-		return application.Artifact{}, e
-	}
 	caps, e := archive.ReadCapsulesForCA(s.Capsules, s.Epoch, s.Recipient, s.ExternalCA)
 	if e != nil {
 		return application.Artifact{}, e

@@ -22,13 +22,10 @@ go build -o bin/gatebeam-ca ./cmd/gatebeam-ca
 bin/gatebeam-ca migrate -database-file /secure/ca-owner.dsn
 ```
 
-Have the DBA provision a restricted serving login and a separate login for each
-CA operator, with schema access and the object privileges their commands need.
-Operator logins need INSERT on enrollment principals and grants. Keep serial
-reservation, ACME account creation and certificate insertion with the serving
-login. Use logins without object ownership, database creation or role
-administration privileges. Audit rows record the authenticated operator login
-for enrollment, EAB issuance, principal disabling and revocation.
+The CA serving process and operator commands may use the same CA database
+login. The DBA grants the privileges required by the operations it will
+perform. Audit rows record the authenticated operator login for enrollment,
+EAB issuance, principal disabling and revocation.
 
 ## Prepare issuer and start
 

@@ -16,7 +16,7 @@ import (
 )
 
 func TestTwoProjectsShareExternalPostgresAndPeerTLS(t *testing.T) {
-	lab := labfixture.Start(t)
+	lab := labfixture.StartWithSharedDatabaseLogin(t)
 	a, b := lab.Nodes[0], lab.Nodes[1]
 	ctx := t.Context()
 	ids := credential.New()
@@ -128,5 +128,5 @@ func TestTwoProjectsShareExternalPostgresAndPeerTLS(t *testing.T) {
 			t.Fatal("mutable query image")
 		}
 	}
-	t.Log("two isolated four-role Compose projects, independent role identities, external PostgreSQL, peer API TLS, shared/revoked session, scoped local queries and surviving CA verified")
+	t.Log("two isolated four-role Compose projects, independent role identities, one PostgreSQL login shared across both nodes, peer API TLS, shared/revoked session, scoped local queries and surviving CA verified")
 }

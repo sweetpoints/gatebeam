@@ -29,21 +29,10 @@ func (a adminAction) Within(ctx context.Context, actor application.ActorRef, fn 
 				SELECT session_user::text = $1 AND current_user = session_user
 				   AND has_table_privilege(session_user, c.oid, 'INSERT')
 				   AND has_table_privilege(session_user, 'pki_grants'::regclass, 'INSERT')
-				   AND NOT EXISTS (
-					SELECT 1 FROM pg_roles r
-					WHERE (r.rolname = session_user OR pg_has_role(session_user, r.oid, 'SET'))
-					  AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls
-					    OR pg_has_role(r.oid, c.relowner, 'USAGE')
-					    OR pg_has_role(r.oid, n.nspowner, 'USAGE')
-					    OR has_any_column_privilege(r.oid, 'pki_serial_reservations'::regclass, 'INSERT')
-					    OR has_any_column_privilege(r.oid, 'pki_certificates'::regclass, 'INSERT')
-					    OR has_any_column_privilege(r.oid, 'pki_accounts'::regclass, 'INSERT'))
-				   )
 				FROM pg_class c
-				JOIN pg_namespace n ON n.oid = c.relnamespace
 				WHERE c.oid = 'pki_principals'::regclass`, actor.UserID).Scan(&allowed)
 			if err != nil || !allowed {
-				return errors.New("a separate restricted CA administrator database login is required")
+				return errors.New("CA database login lacks enrollment administration permissions")
 			}
 			return nil
 		})

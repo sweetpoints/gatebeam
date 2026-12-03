@@ -25,18 +25,18 @@
 
 网关入口健康检查使用 `/readyz/data`。独立 CA 的验收使用 ACME 目录和签名 OCSP 响应。各角色健康端口默认绑定 VM 私网地址。GCP 外部透传负载均衡将探测发往转发规则 VIP。只对 Nginx 的健康端口，在配置防火墙允许 Google 健康检查来源和受控私网运维来源后，在本机 `.env` 设置 `GATEBEAM_NGINX_HEALTH_BIND=0.0.0.0`，让同一 `19091` 能接收 VIP 探测和本机私网状态检查。健康检查用 HTTP 固定端口 `19091` 和路径 `/readyz/data`。公网转发规则继续只接收业务 80/443。用 GCP backend 状态实际确认 A、B 均健康。 [GCP 外部透传健康检查](https://docs.cloud.google.com/load-balancing/docs/network/networklb-backend-service#health-checks)健康监听只有 GET 探针；维护、排空、管理上游排除只能通过角色专属的 0600 Unix socket。控制 socket 不属于公开管理账号权限。
 
-容器中的 `172.31.0.x` 和 query 的 `172.29.0.x` 是各主机本地绑定，跨机上游必须使用 VM 的互通内网地址。两个宿主机可以有相同容器地址；地址不作为节点身份。节点/代次、PG 连接身份和注册的独立加密身份共同约束本地任务、证书信封及发布回执。
+容器中的 `172.31.0.x` 和 query 的 `172.29.0.x` 是各主机本地绑定，跨机上游必须使用 VM 的互通内网地址。两个宿主机可以有相同容器地址；地址不作为节点身份。节点 ID、代次以及登记的独立加密身份用于跟踪本地任务、证书信封及发布回执。共享数据库登录的进程须处于同一信任边界。
 
 ## 构建、迁移、初始化、运行分别执行
 
 1. 在 CI 或构建机器运行 `scripts/build-system.sh`，评审源 commit、检查结果和 `.work/artifacts/manifest.json`，发布获准的固定 registry digest。生产 manifest 的五个镜像（四个网关角色加独立 CA）都要求 `repository@sha256:...`；`.env.example` 的占位符不能用于部署。Compose 没有 build，也不会隐式迁移或初始化。
 2. 单独使用 `deploy/migration.example.json` 运行 `gatebeam --config ...`。配置的 mode 是 migrate，由 goose 执行 schema 迁移。DDL 凭据只供这次操作。普通运行身份不具备 DDL/角色管理权限。将模式为 migrate、只引用 node-admin DB 文件的独立配置用于 `gatebeam-admin register-node/activate-nodes`，这两个命令不会执行迁移。
-3. 为两台 VM、每个角色、每次替换分别准备登录身份及独立 age 身份。数据库登录和授权由 DBA 管理。登记 edge principal 和 background-jobs principal。不能把同一登录身份跨角色/跨节点复用，替换节点也不能只修改自报 epoch。
+3. 为两台 VM 的各角色分别准备独立 age 身份。网关各角色可以共享同一个 Gatebeam 数据库登录，数据库授权由 DBA 管理。替换节点仍需验证新一代节点及其加密身份。
 4. 本机使用所属角色的一次性准备容器或该受控 OS 身份执行 `gatebeam-admin --operation prepare-role --config <该角色受控配置>`，只返回 public recipient。它保留已存在的密钥，不输出私钥，不把 A 的私钥复制到 B。准备配置需要真实 node_id/epoch 和本角色私有文件引用；准备目录只在这一步对所属身份可写，不使用生产的只读 secrets 挂载。公共 recipient 汇总后先生成全新的配置树，再将本机准备的秘密安装到对应本机角色目录；不能从对端复制私钥。prepare-role 不会要求尚未生成的 identity/signer 文件预先存在，也不连接数据库。不得给 query、management 或普通 worker 配置 CA 签名私钥。
 5. 使用本机和对端的公共 node manifest、完整公共角色 recipient policy、本机自己的 public recipient 映射构造 `render-node` 请求。`gatebeam-admin --operation render-node --request <文件>` 一次生成新目录内的四个角色 JSON 和相邻 `.env`；拒绝覆盖既有目录或环境文件。`node`、`peer_node`、`templates_directory`、`output_directory`、`recipients`、`node_recipients` 是请求字段；备份另提供离线 `backup_recipient` 和共同 `backup_epoch`。`NodeDeployment.roles[*].config_file` 必须与输出路径对应，`environment_file` 为 `<output_directory>.env`。A/B 的 API 上游顺序、UUID、健康端口和镜像 digest 由清单生成，不能直接将 A 的生成结果复制给 B。
-6. 独立安装本角色的 DB 文件、TLS/信任材料及 R2 权限文件；模板中的 `age1_REPLACE...`、域名、角色文件路径等必须替换。生成配置只有秘密引用，不会替用户生成或复制这些实际秘密。容器 UID/GID 为 101，角色目录及私有文件应由该身份读取；公共配置由本地受控部署身份管理，容器挂载只读。迁移、node-admin、离线恢复凭据不挂载给运行角色。
+6. 独立安装本角色的 DB 文件、TLS/信任材料及 R2 权限文件；模板中的 `age1_REPLACE...`、域名、角色文件路径等必须替换。生成配置只有秘密引用，不会替用户生成或复制这些实际秘密。容器 UID/GID 为 101，角色目录及私有文件应由该身份读取；公共配置由本地受控部署身份管理，容器挂载只读。离线恢复凭据留在离线环境。若迁移或节点管理使用单独的登录，运行容器只挂载运行所需的连接文件。
 
-`deploy/nodes/a.example.json` 和 `b.example.json` 是两个受控节点清单，示例私网地址为 10.42.0.30/31。`deploy/nodes/*.registration.example.json` 使用当前 owner 的登记结构；其中 `BootArtifactID` 填入下述登记参考值，`BridgeImages` 填入清单中获准镜像的 sha256 部分，`EncryptionRecipients` 填本机各角色的公共身份，`RolePrincipals.background-jobs` 填本机该代次的真实 DB 登录。
+`deploy/nodes/a.example.json` 和 `b.example.json` 是两个受控节点清单，示例私网地址为 10.42.0.30/31。`deploy/nodes/*.registration.example.json` 使用当前 owner 的登记结构；其中 `BootArtifactID` 填入下述登记参考值，`BridgeImages` 填入清单中获准镜像的 sha256 部分，`EncryptionRecipients` 填本机各角色的公共身份。
 
 ## 保留存储和启动前提
 
@@ -58,7 +58,7 @@ raw logs 和 spool 必须位于与 runtime 不同的文件系统设备，可将�
 
 - 先通过导入管理入口证书，或标准 DNS-01 获得该入口的 TLS 材料。API 和每台网关的私网 mTLS 身份也独立授权；两台 API 可以使用同一受信服务 DNS 名，但私钥独立。CA 只使用标准 X.509、ACME v2/EAB、CRL/OCSP；离线根私钥不进入任何网关运行容器。
 - 在 edge 角色容器中先执行 `gatebeam-admin --operation prepare-management --config /run/gatebeam/edge.json`，创建初始私有上游维护状态；已有排除项/版本不会被重置。随后执行 `gatebeam --config /run/gatebeam/edge.json --preview-edge`。已有已验证发布时返回它的 artifact 参考；全新安装则编译本机管理入口的最小配置。它不启动 Nginx，不建立本机成功回执。参考用于受控登记，随后仍需真实验证。
-- 本地 operator 使用独立 node-admin DB 配置，执行 `gatebeam-admin --operation register-node --config <node-admin配置> --request <节点registration文件>`。没有登记/连接身份不符不能加载业务材料。
+- 本地 operator 使用具备节点管理权限的 DB 配置，执行 `gatebeam-admin --operation register-node --config <node-admin配置> --request <节点registration文件>`。未登记、代次不符或失效节点不能加载业务材料。
 - 在该节点执行 `docker compose --env-file <本机env> -f <compose文件> run --no-deps --rm nginx --config /run/gatebeam/edge.json --initialize-edge`。初始化在线重新检查授权，Nginx 实际校验、加载和探测后，保存完整本地材料/确认凭据及单调安全下限；同时建立本机标准 OCSP DER 缓存和新日志卷归属。已存在确认凭据时，初始化会拒绝，应走普通重启/升级流程。
 - `gatebeam-admin --operation inspect-boot --config <edge配置>` 输出确认的公开证据，不输出 PEM、私钥或业务材料。`docker compose ... up -d --no-build --no-deps nginx management background-jobs log-query` 启动四个角色。确认每个角色、mTLS、管理会话和日志查询链路。
 - 两节点准备完毕，使用 `{ "nodes": [<A完整清单>, <B完整清单>] }` 请求执行 `gatebeam-admin --operation activate-nodes --config <node-admin配置> --request <文件>`。命令检查两台网关的八个私网角色探针及当前确认 artifact/镜像/代次；有缺口拒绝激活。它只修改受控节点成员状态，不创建 LB/DNS、不替代实际业务验收。
@@ -69,7 +69,7 @@ raw logs 和 spool 必须位于与 runtime 不同的文件系统设备，可将�
 
 对原始持有者的所属角色执行 `gatebeam-admin --operation rewrap-role --config <本角色maintenance配置>`，将历史密文重封装给授权的 A/B public recipients。API 处理 TOTP，worker 处理供应商及通知秘密。重封装使用单独授予的维护 DB 登录；普通 worker 不获得此写能力。CA 的 EAB 和签名密钥由独立 CA 部署管理。保留原始持有者直至每个 B 角色执行 `--operation verify-role` 成功；验证使用只读事务、不重封装、不改变业务版本、订单或账号权限。不能只改公共 recipient 列表就认定历史数据可读。
 
-每个角色只写自己的 sealed capsule 卷。snapshot exporter 作为独立、有界的一次性任务，挂载三个网关 capsule 子目录只读和本节点 backup-spool 可写，使用专属只读 snapshot DB 登录；不用运行角色拿到其他角色的明文私钥。上传由 worker 只读取密文 spool、使用限定 R2 backup 权限执行；query 使用另一个 R2 只读身份，日志归档 writer 也使用独立范围。`deploy/backup/` 提供 exporter/timer 模板，应绑定本节点命名卷与受控配置。备份 node/epoch 必须一致；混入另一节点 capsule 会被拒绝。离线恢复 private identity 不放在网关，recovery public recipient 也不能复用任何在线角色身份。
+每个角色只写自己的 sealed capsule 卷。snapshot exporter 作为独立、有界的一次性任务，挂载三个网关 capsule 子目录只读和本节点 backup-spool 可写，用只读事务采集数据库快照；不用运行角色拿到其他角色的明文私钥。上传由 worker 只读取密文 spool、使用限定 R2 backup 权限执行；query 使用另一个 R2 只读身份，日志归档 writer 也使用独立范围。`deploy/backup/` 提供 exporter/timer 模板，应绑定本节点命名卷与受控配置。备份 node/epoch 必须一致；混入另一节点 capsule 会被拒绝。离线恢复 private identity 不放在网关，recovery public recipient 也不能复用任何在线角色身份。
 
 备份按明确 schema 契约导出/恢复，未知版本拒绝；恢复到隔离的新数据库/目录，所有 owner 再次隔离旧账号、节点、查询/任务租约与不可信 CA 权威。恢复的密钥是历史材料，不授权新节点自动上线；必须重新登记、核对水位、轮换/验证需要的材料并重新初始化。普通镜像回退不运行 restore 或 goose down。
 
@@ -93,7 +93,7 @@ Cloudflare DNS 仍由管理员手工切换，可保留两条入口记录，让�
 
 先用独立迁移身份执行现有 goose 命令，将 schema 扩展到 29。升级批次自身依赖该日志表，不能先开始未记录的操作再创建日志。部署身份需读取 goose 版本记录并具有受控节点管理能力；普通运行角色不具有升级日志写权限。恢复到隔离数据库时，历史升级批次会被隔离，不能直接继续原批次。
 
-`gatebeam-deploy --dry-run --intent /path/intent.json` 只读取显式输入并向 stdout 输出计划。intent 包含 `request` 和 `inventory`；request 提供 `batch_id`、专用 `executor_instance`、`scope`（node、role 或 host）、role 模式下的 `role`，以及变更角色的固定 `images`。inventory 提供两台完整 `nodes`、`schema:29`、已审阅桥接兼容性的 `compatible:true`。缺输入或错误拓扑会失败；该标记仍需实际执行的 schema 版本、原镜像和健康检查佐证。dry-run 不读取 DB 密钥，不调用 gcloud，不创建锁、日志、缓存或临时文件。
+`gatebeam-deploy --dry-run --intent /path/intent.json` 只读取显式输入并向 stdout 输出计划。intent 包含 `request` 和 `inventory`；request 提供 `batch_id`、专用 `executor_instance`、`scope`（node、role 或 host）、role 模式下的 `role`，以及变更角色的固定 `images`。inventory 提供两台完整 `nodes`、`schema:30`、已审阅桥接兼容性的 `compatible:true`。缺输入或错误拓扑会失败；该标记仍需实际执行的 schema 版本、原镜像和健康检查佐证。dry-run 不读取 DB 密钥，不调用 gcloud，不创建锁、日志、缓存或临时文件。
 
 确认输出后，实际运行命令为 `gatebeam-deploy --intent /path/intent.json --config /path/deployment-db.json --executor-instance projects/PROJECT/zones/ZONE/instances/EXECUTOR`。默认每节点排空 60 秒、重新加入后观察 120 秒，显式 drain_seconds/observe_seconds 可在受控范围调整。仅替换 digest 变化的角色；不执行 Compose build/down，不删除 runtime、日志或 spool。镜像先在两边预拉取，外层和私网成员均摘除后等待有限排空；冻结本节点有限的日志偏移，等待实际持久化游标；配置了归档时还必须取得对应批次已提交的归档凭据。worker 在维护模式下停止全局领任务，保留本地收尾，完成后再进入排空。任何缺失凭据都会暂停，不能把 fsync 视为已归档。
 
@@ -107,7 +107,7 @@ Cloudflare DNS 仍由管理员手工切换，可保留两条入口记录，让�
 
 若新容器已完成更新，但第一轮只读验证明确失败，此时管理上游和两个 LB 成员尚未加回，执行器会记录补偿步骤，仅恢复该节点原先批准的镜像，重新完成 API/私网/公网验证、加入和观察，最终批次标为 `rolled_back` 并返回非零结果，另一节点不升级。原计划与补偿步骤同时保留。更新命令的未知结果不能按“验证失败”处理；回退过程本身失败也会暂停。已经重新加回后的观察或基础设施故障会保留健康节点并暂停，需核对具体外部结果后处理。所有回退保留本地证书、撤销和时钟下限，不自动恢复旧 PG 或执行 goose down。
 
-实际预检还会在无网络、只读文件系统、无秘密/持久卷、cap-drop-ALL 的一次性容器中调用当前与候选固定镜像的 `gatebeam --runtime-contract`。输出必须声明支持 schema 29、runtime protocol 1、boot format 1 和 configuration format 3；不能仅凭 inventory 的兼容性确认绕过。该命令在读取任何配置之前返回编译清单。缺少该命令或不满足契约的镜像会被预检拒绝。
+实际预检还会在无网络、只读文件系统、无秘密/持久卷、cap-drop-ALL 的一次性容器中调用当前与候选固定镜像的 `gatebeam --runtime-contract`。输出必须声明支持 schema 30、runtime protocol 1、boot format 1 和 configuration format 3；不能仅凭 inventory 的兼容性确认绕过。该命令在读取任何配置之前返回编译清单。缺少该命令或不满足契约的镜像会被预检拒绝。
 
 实际云端执行还必须提供容量资格记录。可在 intent 增加 `capacity_report_file` 指向受保护 JSON；其内容为 `kind:production`、真实 `required_peak_rps` 和 `trials`。每份 trial 绑定 `node{id,epoch}`、完整 GCP `machine_type` 资源名、四个角色的精确 `images`、每角色 `limits{memory_bytes,nano_cpus,pids}`、`duration_seconds`、`requests`、`errors`、`p95_millis` 和实际 `workload` 描述。各节点的当前及候选镜像组合均须覆盖，相同组合可复用同一 trial。每份至少 10 秒且零错误。每次摘流后由已测的单机或已测的组合承担声明峰值。工具固化规范化内容摘要，并在云端重新核对 VM 类型、宿主实际容器资源限制和固定镜像。该记录必须来自可信的实际测量及人工核对，工具不会凭一个“兼容”确认推断真实业务峰值。没有记录时仍可查看 dry-run 计划，但实际执行会在读取 DB 配置/进行云操作之前被拒绝。
 

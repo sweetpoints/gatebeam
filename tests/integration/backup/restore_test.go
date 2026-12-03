@@ -242,25 +242,12 @@ func TestRestoreCannotWriteArbitraryPathsOrOpenPublicIngress(t *testing.T) {
 
 }
 
-func TestBackupSnapshotRejectsWriterRoleAndMissingEpoch(t *testing.T) {
+func TestBackupSnapshotAllowsSharedLoginAndRejectsMissingEpoch(t *testing.T) {
 	s, _, p := fixture(t)
-	ctx := context.Background()
-	unsafe := s
-	unsafe.DB = p
-	if _, e := unsafe.Export(ctx); e == nil {
-		t.Fatal("snapshot exporter accepted admin authority")
-	}
-	var schema string
-	p.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema)
-	role := schema + "_backup"
-	if _, e := p.Exec(ctx, `GRANT UPDATE(password_hash) ON identity_accounts TO `+role); e != nil {
-		t.Fatal(e)
-	}
-	if _, e := s.Export(ctx); e == nil {
-		t.Fatal("snapshot exporter accepted security write capability")
-	}
-	if _, e := p.Exec(ctx, `REVOKE UPDATE(password_hash) ON identity_accounts FROM `+role); e != nil {
-		t.Fatal(e)
+	ctx := t.Context()
+	s.DB = p
+	if _, e := s.Export(ctx); e != nil {
+		t.Fatal("snapshot exporter rejected the shared database login", e)
 	}
 	s.Epoch = "missing"
 	if _, e := s.Export(ctx); e == nil {
