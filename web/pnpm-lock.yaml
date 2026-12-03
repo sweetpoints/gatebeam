@@ -181,6 +181,9 @@ importers:
       tailwindcss:
         specifier: 4.3.4
         version: 4.3.4
+      uqr:
+        specifier: 0.1.3
+        version: 0.1.3
       vue:
         specifier: 3.5.45
         version: 3.5.45(typescript@5.9.3)
@@ -961,6 +964,9 @@ packages:
       webpack:
         optional: true
 
+  uqr@0.1.3:
+    resolution: {integrity: sha512-0rjE8iEJe4YmT9TOhwsZtqCMRLc5DXZUI2UEYUUg63ikBkqqE5EYWaI0etFe/5KUcmcYwLih2RND1kq+hrUJXA==}
+
   vdirs@0.1.8:
     resolution: {integrity: sha512-H9V1zGRLQZg9b+GdMk8MXDN2Lva0zx72MPahDKc30v+DtwKjfyOSXWRIX4t2mhDubM1H09gPhWeth/BJWPHGUw==}
     peerDependencies:
@@ -1736,6 +1742,8 @@ snapshots:
     optionalDependencies:
       rolldown: 1.2.16
       vite: 8.3.6(@types/node@26.6.6)(jiti@2.7.0)
+
+  uqr@0.1.3: {}
 
   vdirs@0.1.8(vue@3.5.45(typescript@5.9.3)):
     dependencies:

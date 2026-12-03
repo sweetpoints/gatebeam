@@ -159,7 +159,16 @@ func New(s Service, ping func(context.Context) error, cfg Config, registrations 
 			return failure(c, e)
 		}
 		out, e := s.EnrollTOTP(c.Request().Context(), v.Invite, v.Password, v.Code)
-		if e != nil {
+		switch {
+		case errors.Is(e, auth.ErrEnrollmentPassword):
+			return restError(c, 400, "invalid_enrollment_password", "password must be 15 to 1024 UTF-8 bytes")
+		case errors.Is(e, auth.ErrEnrollmentCode):
+			return restError(c, 401, "enrollment_code_rejected", "authenticator code rejected")
+		case errors.Is(e, auth.ErrDenied):
+			return restError(c, 401, "enrollment_invite_unavailable", "enrollment invitation unavailable")
+		case errors.Is(e, auth.ErrInvalid):
+			return restError(c, 400, "enrollment_invite_unavailable", "enrollment invitation unavailable")
+		case e != nil:
 			return failure(c, e)
 		}
 		return c.JSON(200, out)

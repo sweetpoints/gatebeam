@@ -4,6 +4,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"gatebeam/internal/modules/identity/application/access"
 	"gatebeam/internal/modules/identity/domain"
 	"gatebeam/internal/platform/audit"
@@ -23,6 +24,8 @@ func lookupError(e error) error {
 }
 
 var ErrInvalid = errors.New("invalid authentication request")
+var ErrEnrollmentPassword = fmt.Errorf("%w: enrollment password", ErrInvalid)
+var ErrEnrollmentCode = fmt.Errorf("%w: enrollment code", ErrDenied)
 
 type Service struct {
 	access      *access.Service
@@ -145,8 +148,11 @@ func (s *Service) Bootstrap(ctx context.Context, name string) (EnrollmentChallen
 }
 func (s *Service) EnrollTOTP(ctx context.Context, inviteID, password, code string) (EnrollmentResult, error) {
 	var out EnrollmentResult
-	if len(inviteID) != 43 || !validPassword(password) {
+	if len(inviteID) != 43 {
 		return out, ErrInvalid
+	}
+	if !validPassword(password) {
+		return out, ErrEnrollmentPassword
 	}
 	hash, e := s.password.Hash(password)
 	if e != nil {
@@ -199,7 +205,7 @@ func (s *Service) EnrollTOTP(ctx context.Context, inviteID, password, code strin
 		return EnrollmentResult{}, e
 	}
 	if denied {
-		return EnrollmentResult{}, ErrDenied
+		return EnrollmentResult{}, ErrEnrollmentCode
 	}
 	return out, nil
 }

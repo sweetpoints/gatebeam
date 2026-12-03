@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"gatebeam/internal/modules/identity/application/auth"
 	"net/http"
@@ -28,6 +29,44 @@ func (authStub) Authenticate(context.Context, string) (auth.Actor, error) {
 	return auth.Actor{}, auth.ErrDenied
 }
 func (authStub) Logout(context.Context, string, string) error { return auth.ErrDenied }
+
+type enrollmentValidationService struct {
+	authStub
+	service auth.Service
+}
+
+func (s *enrollmentValidationService) EnrollTOTP(ctx context.Context, invite, password, code string) (auth.EnrollmentResult, error) {
+	return s.service.EnrollTOTP(ctx, invite, password, code)
+}
+
+func TestEnrollmentReportsUTF8PasswordLimit(t *testing.T) {
+	const origin = "https://admin.example"
+	handler, err := New(&enrollmentValidationService{}, func(context.Context) error { return nil }, Config{Origin: origin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]string{
+		"invite_id": strings.Repeat("x", 43),
+		"password":  strings.Repeat("密", 350),
+		"code":      "123456",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "/auth/enroll", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", origin)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, req)
+	var response struct{ Code string }
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if recorder.Code != 400 || response.Code != "invalid_enrollment_password" {
+		t.Fatalf("got HTTP %d with error code %q", recorder.Code, response.Code)
+	}
+}
+
 func TestOriginCookieAndPendingDenied(t *testing.T) {
 	h, e := New(authStub{}, func(context.Context) error { return nil }, Config{Origin: "https://admin.example", Production: true})
 	if e != nil {
