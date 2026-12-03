@@ -1,4 +1,5 @@
 """The public acceptance workflow runs the full suite on both GitHub-hosted architectures."""
+from acceptance_phases import SHARDS
 from pathlib import Path
 import unittest
 
@@ -12,11 +13,13 @@ class WorkflowTests(unittest.TestCase):
         action = (ROOT / '.github/actions/native-acceptance/action.yml').read_text()
         for required in (
             'pull_request:', 'branches: [main]', 'contents: read',
-            'arch: amd64', 'runner: ubuntu-24.04',
-            'arch: arm64', 'runner: ubuntu-24.04-arm',
+            'arch: [amd64, arm64]', 'ubuntu-24.04', 'ubuntu-24.04-arm',
+            'group: [' + ', '.join(SHARDS) + ']',
+            'needs: [release_plan, acceptance]',
+            'test "$ACCEPTANCE_RESULT" = success',
             'GATEBEAM_ACCEPTANCE_EXECUTION: native',
             'name: Full acceptance / ${{ matrix.arch }}',
-            'uses: ./.github/actions/native-acceptance', 'scripts/public_release.py verify',
+            'uses: ./.github/actions/native-acceptance', 'group: ${{ matrix.group }}',
         ):
             self.assertIn(required, normal)
         self.assertIn('sh scripts/check-system.sh full', action)
@@ -36,7 +39,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_host_can_access_bind_mounts_owned_by_fixture_container_users(self):
         action = (ROOT / '.github/actions/native-acceptance/action.yml').read_text()
-        start = action.index('name: Run all twenty gates against local images')
+        start = action.index('name: Run acceptance against local images')
         acceptance = action[start:]
         self.assertIn('sudo --non-interactive', acceptance)
         self.assertIn('GIT_CONFIG_KEY_0=safe.directory', acceptance)
