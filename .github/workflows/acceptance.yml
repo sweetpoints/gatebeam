@@ -32,23 +32,20 @@ jobs:
           PUSH_BEFORE: ${{ github.event.before }}
         run: python3 scripts/public_release.py plan
 
-  full20:
+  acceptance:
     needs: release_plan
     if: >-
       always() && !cancelled() &&
       (github.event_name != 'push' ||
       (needs.release_plan.result == 'success' && needs.release_plan.outputs.version == ''))
-    name: Full acceptance / ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
+    name: Acceptance / ${{ matrix.arch }} / ${{ matrix.group }}
+    runs-on: ${{ matrix.arch == 'amd64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+        arch: [amd64, arm64]
+        group: [core, security, web, data, compose, runtime-control, runtime-upgrade, runtime-capacity]
     env:
       CI_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       GATEBEAM_TARGET_ARCH: ${{ matrix.arch }}
@@ -69,9 +66,26 @@ jobs:
           fetch-depth: 0
 
       - uses: ./.github/actions/native-acceptance
+        with:
+          group: ${{ matrix.group }}
 
-      - name: Verify complete same-commit acceptance
-        run: python3 scripts/public_release.py verify
+  full20:
+    needs: [release_plan, acceptance]
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name != 'push' ||
+      (needs.release_plan.result == 'success' && needs.release_plan.outputs.version == ''))
+    name: Full acceptance / ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Require all native acceptance jobs
+        env:
+          ACCEPTANCE_RESULT: ${{ needs.acceptance.result }}
+        run: test "$ACCEPTANCE_RESULT" = success
 
   release_amd64:
     name: Release amd64

@@ -8,7 +8,7 @@ import subprocess
 import time
 from acceptance_budget import aggregate
 from ci import validate_software_performance
-from acceptance_phases import DUAL_NODE_STAGE, EXECUTION_GROUPS, MULTINODE_SHARDS, ci_context
+from acceptance_phases import DUAL_NODE_STAGE, EXECUTION_GROUPS, MULTINODE_SHARDS, SHARDS, ci_context
 
 root = pathlib.Path(__file__).resolve().parent.parent
 out = root / '.work' / 'system-acceptance'
@@ -50,11 +50,17 @@ if result['execution'] == 'software-emulated-vm':
     result.update(acceptance_policy='software-functional-v1', performance_certification='not-certified')
 group = env.get('GATEBEAM_ACCEPTANCE_GROUP','full')
 if group != 'full':
-    if group not in EXECUTION_GROUPS or result['execution'] != 'software-emulated-vm':
-        raise ValueError('only explicit software CI test groups are supported')
-    context = ci_context(result['source_commit'],env.get('GATEBEAM_TARGET_ARCH',''))
-    result.update(group=group, group_stages=list(EXECUTION_GROUPS[group]), group_complete=False, ci_context=context, architecture=context['architecture'])
-    stages = [next(stage for stage in stages if stage[0] == name) for name in EXECUTION_GROUPS[group]]
+    if result['execution'] == 'native' and group in SHARDS:
+        # Each isolated host builds its own inputs before image-dependent tests.
+        selected = {'fixed-images', *SHARDS[group]}
+        stages = [stage for stage in stages if stage[0] in selected]
+        result.update(group=group, group_stages=[stage[0] for stage in stages], group_complete=False)
+    elif result['execution'] == 'software-emulated-vm' and group in EXECUTION_GROUPS:
+        context = ci_context(result['source_commit'],env.get('GATEBEAM_TARGET_ARCH',''))
+        result.update(group=group, group_stages=list(EXECUTION_GROUPS[group]), group_complete=False, ci_context=context, architecture=context['architecture'])
+        stages = [next(stage for stage in stages if stage[0] == name) for name in EXECUTION_GROUPS[group]]
+    else:
+        raise ValueError('unknown acceptance execution or group')
     if group in MULTINODE_SHARDS:
         suite = MULTINODE_SHARDS[group]
         result['multinode_suite'] = suite
@@ -94,7 +100,7 @@ for name, budget, command in stages:
         # assertion out of the tail. Keep the selected assertion summary bounded.
         print('\n'.join(summary[:80])[:32768], flush=True)
         print('\n'.join(lines[-200:])[-65536:], flush=True)
-    if code and not keep_going:
+    if code and (not keep_going or (group != 'full' and name == 'fixed-images')):
         raise SystemExit(code)
 success = len(result['stages']) == len(stages) and all(s['exit_code'] == 0 for s in result['stages'])
 result['complete'] = group == 'full' and success

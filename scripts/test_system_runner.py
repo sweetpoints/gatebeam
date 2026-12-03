@@ -9,6 +9,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from collections import Counter
+
+from acceptance_phases import DUAL_NODE_STAGE, MULTINODE_SHARDS, SHARDS
+from ci import STAGES
+
 SCRIPT = Path(__file__).with_name('check-system.py')
 
 
@@ -83,6 +88,24 @@ class SystemRunnerTests(unittest.TestCase):
             self.assertEqual(len(receipt['required_stages']),20)
             self.assertNotIn('fixed-images',[stage['name'] for stage in receipt['stages']])
             self.assertFalse(any('scripts/build-system.sh' in call for call in calls))
+
+    def test_native_matrix_executes_every_required_gate(self):
+        coverage = Counter()
+        for group in SHARDS:
+            with self.subTest(group=group):
+                code, calls, receipt = self.execute(True, None, group=group)
+                self.assertEqual(code, 0)
+                self.assertTrue(receipt['group_complete'])
+                self.assertFalse(receipt['complete'])
+                stages = [r['name'] for r in receipt['stages']]
+                self.assertEqual(stages, receipt['group_stages'])
+                self.assertEqual(set(stages), {'fixed-images', *SHARDS[group]})
+                coverage.update(name for name in stages if name != 'fixed-images' or group == 'core')
+                if group in MULTINODE_SHARDS:
+                    self.assertEqual(calls[-1][-2:], ['--suite', MULTINODE_SHARDS[group]])
+        required = Counter(STAGES)
+        required[DUAL_NODE_STAGE] = len(MULTINODE_SHARDS)
+        self.assertEqual(coverage, required)
 
     def test_normal_failure_still_stops_at_first_failed_stage(self):
         code, calls, receipt = self.execute(False, 2)
