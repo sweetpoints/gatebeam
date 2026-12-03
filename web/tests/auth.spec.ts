@@ -31,10 +31,31 @@ test('真实 PostgreSQL：绑定、登录、刷新、CSRF、恢复、禁用和�
   await page.goto('/enroll')
   await page.getByLabel('一次性绑定资料').fill(JSON.stringify(fixture.enrollment))
   await page.getByRole('button', { name: '读取绑定资料' }).click()
+  await page.getByLabel('设置密码').fill('密'.repeat(350))
+  await page.getByLabel('动态验证码', { exact: true }).fill(code(fixture.enrollment.provisioning_uri))
+  await page.getByRole('button', { name: '完成绑定' }).click()
+  await expect(page.getByRole('alert')).toContainText('UTF-8 字节')
+  const qr = page.getByRole('img', { name: 'TOTP 绑定二维码' })
+  await expect(qr).toBeVisible()
+  expect(await qr.evaluate(node => {
+    const canvas = node as HTMLCanvasElement
+    const context = canvas.getContext('2d')!
+    return context.getImageData(0, 0, 1, 1).data[0] === 255 &&
+      context.getImageData(16, 16, 1, 1).data[0] === 0
+  })).toBe(true)
+  await expect(page.getByTestId('provisioning-uri')).toBeHidden()
   await page.getByLabel('设置密码').fill(fixture.password)
+  const validCodes = new Set([-2, -1, 0, 1, 2].map(offset => code(fixture.enrollment.provisioning_uri, offset)))
+  const wrongCode = ['000000', '000001', '000002', '000003', '000004', '000005'].find(value => !validCodes.has(value))!
+  await page.getByLabel('动态验证码', { exact: true }).fill(wrongCode)
+  await page.getByRole('button', { name: '完成绑定' }).click()
+  await expect(page.getByRole('alert')).toContainText('动态验证码未通过')
+  await expect(page.getByLabel('动态验证码', { exact: true })).toBeEmpty()
+  expect(await page.getByLabel('设置密码').evaluate(input => (input as HTMLInputElement).value.length > 0)).toBe(true)
   await page.getByLabel('动态验证码', { exact: true }).fill(code(fixture.enrollment.provisioning_uri))
   await page.getByRole('button', { name: '完成绑定' }).click()
   await expect(page.getByRole('heading', { name: '保存恢复码' })).toBeVisible()
+  await expect(page.getByRole('img', { name: 'TOTP 绑定二维码' })).toHaveCount(0)
   const recovery = await page.getByTestId('recovery-codes').textContent()
   const recoveryCode = recovery!.trim().split(/\s+/)[0]!
   await page.getByRole('button', { name: '已保存，关闭并登录' }).click()
@@ -80,15 +101,25 @@ test('真实 PostgreSQL：绑定、登录、刷新、CSRF、恢复、禁用和�
 })
 
 test('绑定 fragment 立即清除，刷新丢弃秘密且不写浏览器存储', async ({page}) => {
+  await page.setViewportSize({ width: 360, height: 780 })
   let leaked = false
   const seed = new URL(fixture.enrollment.provisioning_uri).searchParams.get('secret')!
   page.on('request', req => { if(req.url().includes(seed) || req.url().includes(fixture.enrollment.invite_id)) leaked = true })
   await page.goto('/enroll#bundle='+encodeURIComponent(JSON.stringify(fixture.enrollment)))
   await expect(page).toHaveURL(/\/enroll$/)
   expect(await page.getByTestId('provisioning-uri').count()).toBe(1)
+  await expect(page.getByRole('img', { name: 'TOTP 绑定二维码' })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0)
   await page.reload()
   await expect(page.getByLabel('一次性绑定资料')).toBeVisible()
   expect(await page.getByTestId('provisioning-uri').count()).toBe(0)
+  await page.getByLabel('一次性绑定资料').fill('invalid fixture')
+  await page.getByRole('button', { name: '读取绑定资料' }).click()
+  await expect(page.getByRole('alert')).toContainText('请粘贴 Gatebeam 提供的完整一次性绑定资料')
+  await page.getByLabel('一次性绑定资料').fill(JSON.stringify({ ...fixture.enrollment, expires: '2000-01-01T00:00:00Z' }))
+  await page.getByRole('button', { name: '读取绑定资料' }).click()
+  await expect(page.getByRole('alert')).toContainText('绑定资料已过期')
+  await expect(page.getByRole('img', { name: 'TOTP 绑定二维码' })).toHaveCount(0)
   expect(leaked).toBe(false)
 })
