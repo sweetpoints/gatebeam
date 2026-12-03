@@ -317,22 +317,25 @@ func (l *Lab) Activate(t testing.TB) {
 		t.Fatal(e)
 	}
 }
-func Start(t testing.TB) *Lab { return startNodes(t, 2, nil) }
+func Start(t testing.TB) *Lab { return startNodes(t, 2, false, nil) }
 
-func StartSingle(t testing.TB) *Lab { return startNodes(t, 1, nil) }
+// StartWithSharedDatabaseLogin uses the fixture schema owner for all database-using gateway roles.
+func StartWithSharedDatabaseLogin(t testing.TB) *Lab { return startNodes(t, 2, true, nil) }
 
-func StartThree(t testing.TB) *Lab { return startNodes(t, 3, nil) }
+func StartSingle(t testing.TB) *Lab { return startNodes(t, 1, false, nil) }
+
+func StartThree(t testing.TB) *Lab { return startNodes(t, 3, false, nil) }
 
 // StartWithTemporaryNode starts the second declared node after first serving
 // traffic on the original node and verifying its single-node publication.
 func StartWithTemporaryNode(t testing.TB) *Lab {
-	return startNodes(t, 2, func(lab *Lab) {
+	return startNodes(t, 2, false, func(lab *Lab) {
 		lab.Activate(t)
 		lab.Business(t)
 	})
 }
 
-func startNodes(t testing.TB, count int, firstReady func(*Lab)) *Lab {
+func startNodes(t testing.TB, count int, sharedLogin bool, firstReady func(*Lab)) *Lab {
 	t.Helper()
 	validateInputs(t)
 	probe := os.Getenv("GATEBEAM_COMPOSE_PROBE_BINARY")
@@ -480,11 +483,16 @@ func startNodes(t testing.TB, count int, firstReady func(*Lab)) *Lab {
 		}
 		node := &Node{Info: domain.NodeDeployment{Node: domain.NodeRef{ID: []string{"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"}[i], Epoch: 1}, PrivateAddress: vm, PeerAddress: peer, StoragePrefix: name, Instance: "projects/owned/zones/us-west1-c/instances/" + name, InstanceGroup: "projects/owned/zones/us-west1-c/instanceGroups/" + name, PublicBackend: "projects/owned/regions/us-west1/backendServices/entry", PrivateBackend: "projects/owned/regions/us-west1/backendServices/ca", ComposeFile: filepath.Join(dir, "compose.yaml"), EnvironmentFile: filepath.Join(dir, "node.env"), Roles: map[string]domain.RoleDeployment{}}, ComposeFile: filepath.Join(dir, "compose.yaml"), Router: name + "-router", Secrets: map[string]string{}, Configs: map[string]bootstrap.Config{}}
 		lab.Nodes = append(lab.Nodes, node)
-		logins := rolefixture.RuntimeRoles(t, pool, stopConsumers)
-		for _, login := range logins {
-			consumerLogins = append(consumerLogins, login.Name)
+		database := pool.Config().ConnConfig
+		login := rolefixture.Login{Name: database.User, Password: database.Password}
+		var logins map[string]rolefixture.Login
+		if !sharedLogin {
+			logins = rolefixture.RuntimeRoles(t, pool, stopConsumers)
+			for _, login := range logins {
+				consumerLogins = append(consumerLogins, login.Name)
+			}
 		}
-		schema := pool.Config().ConnConfig.RuntimeParams["search_path"]
+		schema := database.RuntimeParams["search_path"]
 		write := func(role, file string, raw []byte) {
 			p := filepath.Join(node.Secrets[role], file)
 			if e := os.WriteFile(p, raw, 0600); e != nil {
@@ -499,7 +507,11 @@ func startNodes(t testing.TB, count int, firstReady func(*Lab)) *Lab {
 			node.Secrets[role] = secret
 			node.Info.Roles[role] = domain.RoleDeployment{Image: "registry.example/gatebeam/" + mode + "@" + images[role], Protocol: 1, ConfigFile: filepath.Join(secret, mode+".json"), HealthPort: HealthPorts[role], ControlVolume: name + "-" + role + "-control"}
 			if role != "log-query" {
-				u := &url.URL{Scheme: "postgres", User: url.UserPassword(logins[mode].Name, logins[mode].Password), Host: mainBase + "4:5432", Path: pool.Config().ConnConfig.Database}
+				runtimeLogin := login
+				if !sharedLogin {
+					runtimeLogin = logins[mode]
+				}
+				u := &url.URL{Scheme: "postgres", User: url.UserPassword(runtimeLogin.Name, runtimeLogin.Password), Host: mainBase + "4:5432", Path: database.Database}
 				u.RawQuery = url.Values{"sslmode": {"disable"}, "search_path": {schema}}.Encode()
 				write(role, "database", []byte(u.String()))
 			}
@@ -766,7 +778,7 @@ func startNodes(t testing.TB, count int, firstReady func(*Lab)) *Lab {
 			bridge[role] = images[role]
 			protocols[role] = 1
 		}
-		registration := nodes.NodeRegistration{Node: node.Info.Node, Principal: logins["edge"].Name, RolePrincipals: map[string]string{"background-jobs": logins["worker"].Name}, EncryptionRecipients: own[i], RuntimeProtocol: 1, BootFormat: 1, BootArtifactID: preview.Artifact, BridgeImages: bridge, RoleProtocols: protocols}
+		registration := nodes.NodeRegistration{Node: node.Info.Node, EncryptionRecipients: own[i], RuntimeProtocol: 1, BootFormat: 1, BootArtifactID: preview.Artifact, BridgeImages: bridge, RoleProtocols: protocols}
 		if e = postgres.NewRunner(pool).Within(t.Context(), func(sc transaction.Scope) error {
 			_, e := deployment.NewNodes().RegisterWithin(sc, registration)
 			return e

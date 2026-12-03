@@ -50,7 +50,7 @@ func TestSchemaMigrationWithoutRoleAdministration(t *testing.T) {
 			(SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = 'certificates_http_challenges'::regclass),
 			(SELECT rolcreaterole FROM pg_roles WHERE rolname = session_user)
 	`).Scan(&version, &enforced, &canCreateRoles)
-	if err != nil || version != 29 || !enforced || canCreateRoles {
+	if err != nil || version != 30 || !enforced || canCreateRoles {
 		t.Fatalf("schema migration: version=%d challenge policy enforced=%t role management=%t err=%v", version, enforced, canCreateRoles, err)
 	}
 }
@@ -78,8 +78,8 @@ func TestSchema27UpgradePreservesDataAndInstallsChallengePolicy(t *testing.T) {
 	if err := postgres.Migrate(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.QueryRow(ctx, schemaStatus).Scan(&version, &hasPolicy); err != nil || version != 29 || !hasPolicy {
-		t.Fatalf("expected schema 29 with challenge policy: version=%d policy=%t err=%v", version, hasPolicy, err)
+	if err := p.QueryRow(ctx, schemaStatus).Scan(&version, &hasPolicy); err != nil || version != 30 || !hasPolicy {
+		t.Fatalf("expected schema 30 with challenge policy: version=%d policy=%t err=%v", version, hasPolicy, err)
 	}
 	var revision int64
 	var state, status string
@@ -91,7 +91,7 @@ func TestSchema27UpgradePreservesDataAndInstallsChallengePolicy(t *testing.T) {
 }
 
 func TestConcurrentMigratorsSerialize(t *testing.T) {
-	p := testkit.PostgresAt(t, 28)
+	p := testkit.PostgresAt(t, 29)
 	const schemaLock int64 = 0x474154454245414d
 	conn, err := p.Acquire(t.Context())
 	if err != nil {
@@ -123,7 +123,7 @@ func TestConcurrentMigratorsSerialize(t *testing.T) {
 		}
 	}
 	var n int
-	if err := p.QueryRow(t.Context(), "SELECT count(*) FROM goose_db_version WHERE version_id=29 AND is_applied").Scan(&n); err != nil || n != 1 {
+	if err := p.QueryRow(t.Context(), "SELECT count(*) FROM goose_db_version WHERE version_id=30 AND is_applied").Scan(&n); err != nil || n != 1 {
 		t.Fatalf("concurrent migration history count=%d err=%v", n, err)
 	}
 }
@@ -159,5 +159,28 @@ func TestSchemaMigrationEnforcesHTTPChallengeAuthorization(t *testing.T) {
 	}
 	if _, err := publisher.Exec(ctx, publish, "approved", "approved.thumbprint"); err != nil {
 		t.Fatal("approved challenge rejected:", err)
+	}
+}
+
+func TestSchema29SharedLoginMigrationKeepsNodeRegistration(t *testing.T) {
+	pool := testkit.PostgresAt(t, 29)
+	ctx := t.Context()
+	const original = "11111111-1111-4111-8111-111111111111"
+	const added = "22222222-2222-4222-8222-222222222222"
+	if _, err := pool.Exec(ctx, `INSERT INTO deployment_nodes(id,epoch,principal,registration,enabled)
+		VALUES ($1,7,'old_node_login','{"Principal":"old_node_login","RolePrincipals":{"background-jobs":"old_worker"},"BootArtifactID":"retained"}',true)`, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var retained bool
+	if err := pool.QueryRow(ctx, `SELECT epoch=7 AND enabled AND registration->>'BootArtifactID'='retained'
+		AND NOT (registration ?| ARRAY['Principal','RolePrincipals'])
+		FROM deployment_nodes WHERE id=$1`, original).Scan(&retained); err != nil || !retained {
+		t.Fatalf("migration lost registration data or retained account requirements: retained=%v err=%v", retained, err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO deployment_nodes(id,epoch,registration) VALUES($1,1,'{}')`, added); err != nil {
+		t.Fatalf("a database login was still required as a node property: %v", err)
 	}
 }

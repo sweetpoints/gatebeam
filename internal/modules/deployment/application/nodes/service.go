@@ -8,11 +8,10 @@ import (
 	"gatebeam/internal/platform/transaction"
 	"regexp"
 	"slices"
-	"strings"
 	"time"
 )
 
-var ErrIdentity = errors.New("node incarnation or connection identity denied")
+var ErrIdentity = errors.New("unregistered or inactive node incarnation")
 var digest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var imageDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 var token = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,128}$`)
@@ -28,7 +27,7 @@ type Service struct {
 func New(repo Repository, now func() time.Time) *Service { return &Service{repo: repo, now: now} }
 func uuid(v string) bool                                 { return (domain.NodeRef{ID: v, Epoch: 1}).Valid() }
 func (s *Service) RegisterWithin(sc transaction.Scope, r NodeRegistration) (domain.NodeRef, error) {
-	if !r.Node.Valid() || len(r.Principal) == 0 || len(r.Principal) > 63 || strings.ContainsAny(r.Principal, "\x00\r\n") || r.RuntimeProtocol != 1 || r.BootFormat != domain.BootFormat || !digest.MatchString(r.BootArtifactID) || len(r.BridgeImages) != len(roles) || len(r.RoleProtocols) != len(roles) {
+	if !r.Node.Valid() || r.RuntimeProtocol != 1 || r.BootFormat != domain.BootFormat || !digest.MatchString(r.BootArtifactID) || len(r.BridgeImages) != len(roles) || len(r.RoleProtocols) != len(roles) {
 		return domain.NodeRef{}, domain.ErrInvalid
 	}
 	for _, role := range roles {

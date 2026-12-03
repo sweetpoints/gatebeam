@@ -292,7 +292,7 @@ func TestBootstrapCreatesConfirmedMinimalBundle(t *testing.T) {
 		images[name] = image
 		protocols[name] = 1
 	}
-	registration := nodes.NodeRegistration{Node: node, Principal: roles["edge"].Name, RuntimeProtocol: 1, BootFormat: 1, BootArtifactID: strings.Repeat("b", 64), BridgeImages: images, RoleProtocols: protocols, EncryptionRecipients: map[string]string{"leaf": leaf.Recipient()}, RolePrincipals: map[string]string{"background-jobs": roles["worker"].Name}}
+	registration := nodes.NodeRegistration{Node: node, RuntimeProtocol: 1, BootFormat: 1, BootArtifactID: strings.Repeat("b", 64), BridgeImages: images, RoleProtocols: protocols, EncryptionRecipients: map[string]string{"leaf": leaf.Recipient()}}
 
 	edgeConfig := configs["edge"]
 	edgeConfig.RuntimeProtocol = 1

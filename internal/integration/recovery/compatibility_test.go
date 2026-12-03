@@ -7,7 +7,7 @@ import (
 
 func TestSchemaContractsAreExplicit(t *testing.T) {
 	seen := map[string]bool{}
-	for _, v := range []int64{22, 23, 24, 25, 26, 27, 28, CurrentSchema} {
+	for _, v := range []int64{22, 23, 24, 25, 26, 27, 28, 29, CurrentSchema} {
 		c, e := SchemaContract(v)
 		if e != nil || c.Version != v || len(c.Digest) != 64 || len(c.Tables) == 0 || seen[c.Digest] {
 			t.Fatal(v, c, e)

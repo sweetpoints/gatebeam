@@ -17,7 +17,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -171,49 +170,6 @@ func TestBackupExportRestoreRowSizeContract(t *testing.T) {
 	var payloadBytes int
 	if e = restored.QueryRow(ctx, `SELECT length(body->>'payload') FROM deployment_candidates`).Scan(&payloadBytes); e != nil || payloadBytes != (8<<20)-4096 {
 		t.Fatal("near-boundary row changed during recovery", payloadBytes, e)
-	}
-}
-
-func TestBackupSnapshotRejectsSetOnlySecurityDefinerExecute(t *testing.T) {
-	s, _, p := fixture(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	var schema string
-	p.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema)
-	login := schema + "_backup"
-	capability := schema + "_definer"
-	function := schema + ".arm_recovery"
-	if _, e := p.Exec(ctx, `CREATE ROLE `+capability+`;GRANT USAGE ON SCHEMA `+schema+` TO `+capability+`;CREATE FUNCTION `+function+`() RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS 'UPDATE `+schema+`.identity_restore_bootstrap SET available=true';REVOKE ALL ON FUNCTION `+function+`() FROM PUBLIC;GRANT EXECUTE ON FUNCTION `+function+`() TO `+capability+`;GRANT `+capability+` TO `+login+` WITH INHERIT FALSE,SET TRUE`); e != nil {
-		t.Fatal(e)
-	}
-	defer p.Exec(context.Background(), `DROP FUNCTION `+function+`();DROP OWNED BY `+capability+`;DROP ROLE `+capability)
-	var direct bool
-	if e := s.DB.QueryRow(ctx, `SELECT has_function_privilege(current_user,$1,'EXECUTE')`, function+"()").Scan(&direct); e != nil || direct {
-		t.Fatal("fixture must have no direct or inherited EXECUTE", e)
-	}
-	conn, e := s.DB.Acquire(ctx)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if _, e = conn.Exec(ctx, `SET ROLE `+capability+`;SELECT `+function+`();RESET ROLE`); e != nil {
-		conn.Release()
-		t.Fatal("fixture did not demonstrate SET-only write capability", e)
-	}
-	conn.Release()
-	var armed bool
-	p.QueryRow(ctx, `SELECT available FROM identity_restore_bootstrap`).Scan(&armed)
-	if !armed {
-		t.Fatal("security definer did not exercise effective write authority")
-	}
-	if e = recovery.CheckSnapshotRole(ctx, s.DB); e == nil {
-		t.Fatal("SET-reachable SECURITY DEFINER EXECUTE passed SELECT-only gate")
-	}
-	if _, e = s.Export(ctx); e == nil {
-		t.Fatal("overprivileged exporter produced artifact")
-	}
-	files, _ := filepath.Glob(filepath.Join(s.Spool, "*.age"))
-	if len(files) != 0 {
-		t.Fatal("overprivileged export wrote ciphertext")
 	}
 }
 

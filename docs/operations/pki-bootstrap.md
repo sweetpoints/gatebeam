@@ -73,13 +73,10 @@ processes. Restrict these files and the destination directory to the CA OS user.
 
 ## CA process configuration
 
-After applying schema migrations, the DBA provisions a separate CA login with
-schema USAGE and the privileges necessary for the CA to operate. The gateway
-API login has no CA enrollment or administrative revocation privileges. Do not use
-an owner/superuser login or grant broad table privileges to runtime processes.
-The CA startup checks read/append privileges and rejects mutable issuer or
-serial authority. The API capability can read public issuer metadata but cannot
-insert certificates, reserve serials, update or delete issuer records.
+After applying schema migrations, provide a CA database login with schema
+access and the privileges needed to serve ACME and certificate status. The
+standalone CA serving process and operator commands can use one CA database
+login. The gateway and standalone CA use separate databases.
 
 Configure the actual internal FQDNs explicitly. The names below are reserved
 examples and must be replaced with the operator's chosen internal names; no DNS
@@ -185,11 +182,8 @@ PostgreSQL fixture and local HTTPS endpoint:
 ```
 
 These tests never register against a public or production CA. They cover account lifecycle and issuance transactions. Native client verification
-is run separately below. Apply the role SQL using the schema owner; runtime never grants itself
-additional privileges. The CA may read enrollment policy, consume bindings,
-maintain account keys/status and manage nonce rows, but cannot create or widen
-principals/grants/EAB. The API cannot manage enrollment authority or
-write ACME account keys, issue certificates, or reserve issuer serials.
+is run separately below. The DBA manages any custom table grants. Runtime
+commands use the PostgreSQL privileges of their configured login.
 
 ## HTTP-01 network policy and durable issuance
 

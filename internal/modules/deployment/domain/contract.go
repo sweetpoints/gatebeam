@@ -18,7 +18,7 @@ type RuntimeContract struct {
 	SchemaMax           int64  `json:"schema_max"`
 }
 
-const RuntimeSchemaVersion int64 = 29
+const RuntimeSchemaVersion int64 = 30
 
 func CurrentRuntimeContract() RuntimeContract {
 	return RuntimeContract{ConfigurationFormat: ConfigurationFormat, RuntimeProtocol: 1, BootFormat: BootFormat, SchemaMin: RuntimeSchemaVersion, SchemaMax: RuntimeSchemaVersion}

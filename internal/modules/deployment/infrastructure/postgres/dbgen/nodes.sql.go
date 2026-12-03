@@ -292,14 +292,13 @@ func (q *Queries) NodeReportAllowed(ctx context.Context, arg NodeReportAllowedPa
 }
 
 const registerNode = `-- name: RegisterNode :exec
-INSERT INTO deployment_nodes(id,epoch,principal,registration,legacy_origin) VALUES($1,$2,$3,$4,$5)
-ON CONFLICT(id) DO UPDATE SET epoch=excluded.epoch,principal=excluded.principal,registration=excluded.registration,legacy_origin=deployment_nodes.legacy_origin OR excluded.legacy_origin,state='active',registered_at=clock_timestamp()
+INSERT INTO deployment_nodes(id,epoch,registration,legacy_origin) VALUES($1,$2,$3,$4)
+ON CONFLICT(id) DO UPDATE SET epoch=excluded.epoch,registration=excluded.registration,legacy_origin=deployment_nodes.legacy_origin OR excluded.legacy_origin,state='active',registered_at=clock_timestamp()
 `
 
 type RegisterNodeParams struct {
 	ID           pgtype.UUID
 	Epoch        int64
-	Principal    string
 	Registration []byte
 	LegacyOrigin bool
 }
@@ -308,7 +307,6 @@ func (q *Queries) RegisterNode(ctx context.Context, arg RegisterNodeParams) erro
 	_, err := q.db.Exec(ctx, registerNode,
 		arg.ID,
 		arg.Epoch,
-		arg.Principal,
 		arg.Registration,
 		arg.LegacyOrigin,
 	)
@@ -316,13 +314,12 @@ func (q *Queries) RegisterNode(ctx context.Context, arg RegisterNodeParams) erro
 }
 
 const registeredNode = `-- name: RegisteredNode :one
-SELECT id,epoch,principal::text,state,enabled,legacy_origin,registration FROM deployment_nodes WHERE id=$1
+SELECT id,epoch,state,enabled,legacy_origin,registration FROM deployment_nodes WHERE id=$1
 `
 
 type RegisteredNodeRow struct {
 	ID           pgtype.UUID
 	Epoch        int64
-	Principal    string
 	State        string
 	Enabled      bool
 	LegacyOrigin bool
@@ -335,7 +332,6 @@ func (q *Queries) RegisteredNode(ctx context.Context, id pgtype.UUID) (Registere
 	err := row.Scan(
 		&i.ID,
 		&i.Epoch,
-		&i.Principal,
 		&i.State,
 		&i.Enabled,
 		&i.LegacyOrigin,

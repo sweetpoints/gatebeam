@@ -1,7 +1,7 @@
 # First deployment
 
 Gatebeam production runs on two gateway VMs in the same GCP zone. Each VM
-runs one independent Compose project with the five Gatebeam roles. Both
+runs one independent Compose project with four gateway roles. The CA runs separately. Both
 nodes use external PostgreSQL on Cloud SQL. The two management replicas
 serve one console with shared account and session state.
 
@@ -37,16 +37,14 @@ disposable development database in a separate Compose project.
    storage. The dual-node runbook specifies the health endpoints and port
    bindings. Keep role health ports and the management HTTPS listener on the private network. Use the management DNS name and port 8445 through the approved private access path. Verify that the public business VIP refuses the management SNI.
 2. Run the schema migrations explicitly against the shared database
-   using the protected migration configuration. Use separate limited database
-   identities for each node and role. The runtime services load their own
-   credentials. The query role has no database login.
-3. Prepare each node's identities, render its five role configurations and
+   using the protected migration configuration. The gateway services may share a login to the Gatebeam database. The CA uses its own database. The query role has no database login.
+3. Prepare each node's identities, render its four role configurations and
    environment, and provision and verify its retained storage. Set up the
    management TLS material and private trust, and follow the
    [offline CA ceremony](pki-bootstrap.md) for the internal CA. Keep the
    root private key offline.
 4. Register each node, initialize edge with `--initialize-edge`, and confirm
-   the local boot artifact. Start the five services using the node's Compose
+   the local boot artifact. Start the four gateway services using the node's Compose
    environment and `--no-build`. Once both nodes are ready, run
    `gatebeam-admin --operation activate-nodes` using the node-admin
    configuration and the two registered manifests.
@@ -58,5 +56,4 @@ disposable development database in a separate Compose project.
 
 Use the rolling upgrade procedure in the dual-node runbook for an existing
 deployment. Use the [isolated recovery procedure](backup-restore.md) for
-backup restore. Keep deployment, upgrade and recovery credentials separate
-from the running roles.
+backup restore. Keep the recovery private identity offline.

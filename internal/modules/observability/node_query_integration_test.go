@@ -184,7 +184,7 @@ func TestLocalQueryPartsCannotBeClaimedByPeer(t *testing.T) {
 	}
 }
 
-func TestLocalQueryRoleCannotImpersonatePeer(t *testing.T) {
+func TestSharedQueryLoginUsesActiveNodeEpoch(t *testing.T) {
 	p := testkit.Postgres(t)
 	ctx := t.Context()
 	var schema string
@@ -198,8 +198,7 @@ func TestLocalQueryRoleCannotImpersonatePeer(t *testing.T) {
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { _, _ = p.Exec(context.Background(), `DROP OWNED BY `+quoted+`;DROP ROLE `+quoted) })
-	body, _ := json.Marshal(map[string]any{"RolePrincipals": map[string]string{"background-jobs": principal}})
-	if _, e := p.Exec(ctx, `INSERT INTO deployment_nodes(id,epoch,principal,registration) VALUES($1,1,$2,$3)`, b, principal+"_edge", body); e != nil {
+	if _, e := p.Exec(ctx, `INSERT INTO deployment_nodes(id,epoch,registration) VALUES($1,1,'{}'),($2,1,'{}')`, a, b); e != nil {
 		t.Fatal(e)
 	}
 	id := uuid.NewString()
@@ -219,10 +218,10 @@ func TestLocalQueryRoleCannotImpersonatePeer(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer peer.Close()
-	// A self-reported node id, even in direct SQL, cannot override session_user.
+	// The shared database login can update current parts for both registered nodes.
 	changed, e := peer.Exec(ctx, `UPDATE observability_query_parts SET state='running' WHERE node_id=$1`, a)
-	if e != nil || changed.RowsAffected() != 0 {
-		t.Fatal("peer wrote A", changed, e)
+	if e != nil || changed.RowsAffected() != 1 {
+		t.Fatal("active node A was denied", changed, e)
 	}
 	changed, e = peer.Exec(ctx, `UPDATE observability_query_parts SET state='running' WHERE node_id=$1`, b)
 	if e != nil || changed.RowsAffected() != 1 {

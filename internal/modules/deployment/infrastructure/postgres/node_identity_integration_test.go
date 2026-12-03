@@ -3,7 +3,6 @@
 package postgres_test
 
 import (
-	"context"
 	"gatebeam/internal/modules/deployment/application/nodes"
 	"gatebeam/internal/modules/deployment/domain"
 	dep "gatebeam/internal/modules/deployment/infrastructure/postgres"
@@ -11,7 +10,6 @@ import (
 	"gatebeam/internal/platform/secrets"
 	"gatebeam/internal/platform/testkit"
 	"gatebeam/internal/platform/transaction"
-	"github.com/jackc/pgx/v5"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,7 +20,6 @@ func TestRegistrationRejectsCopiedEncryptionIdentity(t *testing.T) {
 	p := testkit.Postgres(t)
 	ctx := t.Context()
 	owner := nodes.New(dep.New(), time.Now)
-	schema := p.Config().ConnConfig.RuntimeParams["search_path"]
 	pub := func(label string) string {
 		file := filepath.Join(t.TempDir(), label)
 		if e := secrets.EnsureIdentity(file); e != nil {
@@ -42,14 +39,8 @@ func TestRegistrationRejectsCopiedEncryptionIdentity(t *testing.T) {
 		protocols[role] = 1
 	}
 	regs := []nodes.NodeRegistration{}
-	for i, id := range []string{"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"} {
-		principal := schema + string(rune('a'+i))
-		q := pgx.Identifier{principal}.Sanitize()
-		if _, e := p.Exec(ctx, `CREATE ROLE `+q+` LOGIN`); e != nil {
-			t.Fatal(e)
-		}
-		t.Cleanup(func() { _, _ = p.Exec(context.Background(), `DROP ROLE `+q) })
-		regs = append(regs, nodes.NodeRegistration{Node: domain.NodeRef{ID: id, Epoch: 1}, Principal: principal, EncryptionRecipients: map[string]string{"leaf": shared}, RuntimeProtocol: 1, BootFormat: 1, BootArtifactID: strings.Repeat("b", 64), BridgeImages: images, RoleProtocols: protocols})
+	for _, id := range []string{"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"} {
+		regs = append(regs, nodes.NodeRegistration{Node: domain.NodeRef{ID: id, Epoch: 1}, EncryptionRecipients: map[string]string{"leaf": shared}, RuntimeProtocol: 1, BootFormat: 1, BootArtifactID: strings.Repeat("b", 64), BridgeImages: images, RoleProtocols: protocols})
 	}
 	register := func(r nodes.NodeRegistration) error {
 		return postgres.NewRunner(p).Within(ctx, func(sc transaction.Scope) error { _, e := owner.RegisterWithin(sc, r); return e })
@@ -85,16 +76,6 @@ func TestRegistrationRejectsCopiedEncryptionIdentity(t *testing.T) {
 		t.Fatal("replacement reused old incarnation age identity")
 	}
 	regs[1].EncryptionRecipients = map[string]string{"leaf": pub("replacement")}
-	if e := register(regs[1]); e == nil {
-		t.Fatal("replacement reused old DB principal")
-	}
-	principal := regs[1].Principal + "_next"
-	q := pgx.Identifier{principal}.Sanitize()
-	if _, e := p.Exec(ctx, `CREATE ROLE `+q+` LOGIN`); e != nil {
-		t.Fatal(e)
-	}
-	t.Cleanup(func() { _, _ = p.Exec(context.Background(), `DROP ROLE `+q) })
-	regs[1].Principal = principal
 	if e := register(regs[1]); e != nil {
 		t.Fatal(e)
 	}
