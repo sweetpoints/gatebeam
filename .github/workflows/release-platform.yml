@@ -1,8 +1,14 @@
-name: Verify the native release platform
+name: Build or stage a native release platform
 
 on:
   workflow_call:
     inputs:
+      mode:
+        required: true
+        type: string
+      reference:
+        required: false
+        type: string
       architecture:
         required: true
         type: string
@@ -16,22 +22,26 @@ on:
         required: true
         type: string
     outputs:
+      identity:
+        value: ${{ jobs.stage.outputs.identity }}
       images:
         value: ${{ jobs.stage.outputs.images }}
 
 jobs:
   stage:
-    name: Verify and stage
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: ${{ inputs.mode == 'reference' && 'Build image identity' || 'Stage verified images' }}
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      ((github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request') && inputs.mode == 'reference')
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 180
     outputs:
+      identity: ${{ steps.identity.outputs.identity }}
       images: ${{ steps.stage.outputs.images }}
     env:
-      CI_COMMIT_SHA: ${{ github.sha }}
+      CI_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       GATEBEAM_TARGET_ARCH: ${{ inputs.architecture }}
       GATEBEAM_ACCEPTANCE_EXECUTION: native
-      GATEBEAM_ACCEPTANCE_KEEP_GOING: '1'
       GATEBEAM_BROWSER_CHANNEL: chromium
       GATEBEAM_TEST_OPENSSL: /usr/bin/openssl
       GOTOOLCHAIN: local
@@ -41,19 +51,27 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
       RELEASE_VERSION: ${{ inputs.version }}
       RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_REFERENCE: ${{ inputs.reference }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: ${{ env.CI_COMMIT_SHA }}
           persist-credentials: false
       - uses: ./.github/actions/native-acceptance
-      - name: Verify complete same-commit acceptance
-        run: python3 scripts/public_release.py verify
+        with:
+          group: images
+      - id: identity
+        if: inputs.mode == 'reference'
+        name: Record the five locally built image digests
+        run: python3 scripts/public_release.py identity
       - id: stage
+        if: inputs.mode == 'stage'
         name: Upload the tested platform images by digest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if ! command -v skopeo >/dev/null; then
+            sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends skopeo
           fi
           export DOCKER_CONFIG

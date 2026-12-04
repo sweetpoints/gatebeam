@@ -93,11 +93,16 @@ type publicEdge struct {
 
 func nativeCommand(t *testing.T, args ...string) string {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	budget := 15 * time.Second
+	if args[0] == "start" {
+		// Container provisioning is outside the certificate operation budget.
+		budget = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	out, e := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
 	if e != nil {
-		t.Fatalf("owned native fixture command %s: %v\n%s", args[0], e, out)
+		t.Fatalf("owned native fixture command %s (budget %s, context %v): %v\n%s", args[0], budget, ctx.Err(), e, out)
 	}
 	return strings.TrimSpace(string(out))
 }

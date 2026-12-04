@@ -42,8 +42,14 @@ case "$suite" in
  all) cases="$runtime $control $upgrade $capacity $inventory";;
  *) echo 'unknown suite' >&2;exit 2;;
 esac
+test_binary=$GATEBEAM_COMPOSE_PROBE_BINARY
+if [ "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" != "linux/$arch" ]; then
+ test_binary="$PWD/.work/build/multinode-host-tests"
+ python3 scripts/aggregate-command.py 90 env GOOS="$(go env GOHOSTOS)" GOARCH="$(go env GOHOSTARCH)" CGO_ENABLED=0 go test -c -p 2 -tags integration -o "$test_binary" ./tests/integration/multinode
+fi
+available=$("$test_binary" -test.list '^Test')
 for test in $cases; do
  # A missing scenario must never turn into a successful "no tests to run".
- go test -tags integration -list "^$test$" ./tests/integration/multinode | rg -Fx "$test" >/dev/null
- sh scripts/check-db.sh ./tests/integration/multinode -run "^$test$" -v
+ printf '%s\n' "$available" | rg -Fx "$test" >/dev/null
 done
+sh scripts/check-db.sh --multinode-binary "$test_binary" $cases

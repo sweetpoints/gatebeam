@@ -16,7 +16,7 @@ concurrency:
 jobs:
   release_plan:
     name: Check the declared release version
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -24,20 +24,53 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 0
       - id: version
         env:
-          CI_COMMIT_SHA: ${{ github.sha }}
+          CI_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
-        run: python3 scripts/public_release.py plan
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            python3 scripts/public_release.py plan
+          else
+            python3 scripts/public_release.py plan-verification
+          fi
+
+  release_candidate_amd64:
+    name: Build release identity amd64
+    needs: release_plan
+    if: needs.release_plan.outputs.version != ''
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      mode: reference
+      architecture: amd64
+      runner: ubuntu-24.04
+      version: ${{ needs.release_plan.outputs.version }}
+      tag: ${{ needs.release_plan.outputs.tag }}
+
+  release_candidate_arm64:
+    name: Build release identity arm64
+    needs: release_plan
+    if: needs.release_plan.outputs.version != ''
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      mode: reference
+      architecture: arm64
+      runner: ubuntu-24.04-arm
+      version: ${{ needs.release_plan.outputs.version }}
+      tag: ${{ needs.release_plan.outputs.tag }}
 
   acceptance:
-    needs: release_plan
+    needs: [release_plan, release_candidate_amd64, release_candidate_arm64]
     if: >-
       always() && !cancelled() &&
-      (github.event_name != 'push' ||
-      (needs.release_plan.result == 'success' && needs.release_plan.outputs.version == ''))
+      needs.release_plan.result == 'success' &&
+      (needs.release_plan.outputs.version == '' ||
+      (needs.release_candidate_amd64.result == 'success' &&
+      needs.release_candidate_arm64.result == 'success'))
     name: Acceptance / ${{ matrix.arch }} / ${{ matrix.group }}
     runs-on: ${{ matrix.arch == 'amd64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 180
@@ -69,12 +102,20 @@ jobs:
         with:
           group: ${{ matrix.group }}
 
+      - name: Bind acceptance to the release image digests
+        if: needs.release_plan.outputs.version != ''
+        env:
+          RELEASE_VERSION: ${{ needs.release_plan.outputs.version }}
+          RELEASE_TAG: ${{ needs.release_plan.outputs.tag }}
+          RELEASE_REFERENCE: ${{ matrix.arch == 'amd64' && needs.release_candidate_amd64.outputs.identity || needs.release_candidate_arm64.outputs.identity }}
+          ACCEPTANCE_GROUP: ${{ matrix.group }}
+        run: python3 scripts/public_release.py verify-shard
+
   full20:
     needs: [release_plan, acceptance]
     if: >-
       always() && !cancelled() &&
-      (github.event_name != 'push' ||
-      (needs.release_plan.result == 'success' && needs.release_plan.outputs.version == ''))
+      (github.event_name != 'push' || needs.release_plan.result == 'success')
     name: Full acceptance / ${{ matrix.arch }}
     runs-on: ubuntu-24.04
     strategy:
@@ -89,14 +130,15 @@ jobs:
 
   release_amd64:
     name: Release amd64
-    needs: release_plan
-    if: needs.release_plan.outputs.version != ''
+    needs: [release_plan, release_candidate_amd64, full20]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release_plan.outputs.version != ''
     uses: ./.github/workflows/release-platform.yml
     permissions:
-      actions: read
       contents: read
       packages: write
     with:
+      mode: stage
+      reference: ${{ needs.release_candidate_amd64.outputs.identity }}
       architecture: amd64
       runner: ubuntu-24.04
       version: ${{ needs.release_plan.outputs.version }}
@@ -104,14 +146,15 @@ jobs:
 
   release_arm64:
     name: Release arm64
-    needs: release_plan
-    if: needs.release_plan.outputs.version != ''
+    needs: [release_plan, release_candidate_arm64, full20]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release_plan.outputs.version != ''
     uses: ./.github/workflows/release-platform.yml
     permissions:
-      actions: read
       contents: read
       packages: write
     with:
+      mode: stage
+      reference: ${{ needs.release_candidate_arm64.outputs.identity }}
       architecture: arm64
       runner: ubuntu-24.04-arm
       version: ${{ needs.release_plan.outputs.version }}
