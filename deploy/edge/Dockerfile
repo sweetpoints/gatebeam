@@ -49,10 +49,10 @@ CMD ["--config", "/run/gatebeam/api.json"]
 
 FROM scratch AS worker
 COPY --from=edge --chown=101:101 --chmod=0700 /var/lib/gatebeam/capsules/worker /var/lib/gatebeam/capsules/worker
-COPY --from=edge --chown=101:101 /var/lib/gatebeam/backups /var/lib/gatebeam/backups
+COPY --from=edge --chown=101:101 --chmod=0700 /var/lib/gatebeam/backups /var/lib/gatebeam/backups
 COPY --from=edge --chown=101:101 /var/lib/gatebeam/logs /var/lib/gatebeam/logs
-COPY --from=edge --chown=101:101 /var/lib/gatebeam/logs /var/lib/gatebeam/spool
-COPY --from=edge --chown=101:101 /var/lib/gatebeam/logs /run/query
+COPY --from=edge --chown=101:101 --chmod=0700 /var/lib/gatebeam/logs /var/lib/gatebeam/spool
+COPY --from=edge --chown=101:101 --chmod=0700 /var/lib/gatebeam/logs /run/query
 COPY --from=edge --chown=101:101 /var/lib/gatebeam/acme /var/lib/gatebeam/acme
 COPY --from=edge /usr/local/bin/gatebeam /usr/local/bin/gatebeam
 COPY --from=edge /usr/local/bin/gatebeam-admin /usr/local/bin/gatebeam-admin

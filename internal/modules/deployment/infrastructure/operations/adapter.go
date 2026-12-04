@@ -126,6 +126,21 @@ func (a *Adapter) CheckBeforeStep(ctx context.Context, s upgrade.Step) error {
 		return err
 	}
 	switch s.Kind {
+	case "precheck":
+		if !s.EmptyIngress {
+			if err := a.Cloud.CheckCapacity(ctx, s.Targets, s.Capacity); err != nil {
+				return err
+			}
+		}
+		if a.Cloud.CheckInventory(ctx, s.Targets) != nil {
+			return ErrOperation
+		}
+		for _, n := range s.Targets {
+			if !a.backendsHealthy(ctx, n) {
+				return ErrOperation
+			}
+		}
+		return a.Host.Precheck(ctx, s)
 	case "update", "approve-images":
 		for _, planned := range a.Plan.Steps {
 			if planned.ID == s.ID {
@@ -208,20 +223,7 @@ func (a *Adapter) apply(ctx context.Context, s upgrade.Step) (upgrade.OperationR
 	}
 	switch s.Kind {
 	case "precheck":
-		if !s.EmptyIngress {
-			if e := a.Cloud.CheckCapacity(ctx, s.Targets, s.Capacity); e != nil {
-				return upgrade.OperationRef{}, e
-			}
-		}
-		if a.Cloud.CheckInventory(ctx, s.Targets) != nil {
-			return upgrade.OperationRef{}, ErrOperation
-		}
-		for _, n := range s.Targets {
-			if !a.backendsHealthy(ctx, n) {
-				return upgrade.OperationRef{}, ErrOperation
-			}
-		}
-		return a.Host.Start(ctx, s)
+		return upgrade.OperationRef{StepID: s.ID, HostCommandID: s.ID}, nil
 	case "public-remove", "public-add", "private-remove", "private-add", "host-stop", "host-start":
 		return a.Cloud.Mutate(ctx, s, n)
 	case "compatibility":
@@ -254,6 +256,10 @@ func (a *Adapter) Wait(ctx context.Context, op upgrade.OperationRef) error {
 	n, e := a.node(s)
 	if e != nil {
 		return e
+	}
+	if s.Kind == "precheck" && op.HostCommandID == s.ID && op.CloudOperation == "" {
+		// The synchronous, retryable host checks run before persisting a pending operation.
+		return nil
 	}
 	if s.Kind == "compatibility" {
 		if a.CheckCompatibility == nil {

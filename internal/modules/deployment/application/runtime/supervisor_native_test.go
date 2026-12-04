@@ -163,10 +163,37 @@ func TestNativeLostDatabaseDoesNotExitNginx(t *testing.T) {
 }
 func TestNativeDurableLogRotationReopens(t *testing.T) {
 	s, _, _, _, c := realHarness(t)
+	logs := filepath.Join(c.root, "logs")
+	errorLog := filepath.Join(logs, "error.log")
+	if e := os.WriteFile(errorLog, []byte("native diagnostic\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
 	route(t)
 	if e := s.RotateLogs(context.Background()); e != nil {
 		t.Fatal(e)
 	}
+	diagnostics := filepath.Join(logs, ".nginx-errors")
+	segments, e := filepath.Glob(filepath.Join(diagnostics, "error.*.log"))
+	if e != nil || len(segments) != 1 {
+		t.Fatalf("expected one native diagnostic segment outside access logs: %v, %v", segments, e)
+	}
+	if data, e := os.ReadFile(segments[0]); e != nil || string(data) != "native diagnostic\n" {
+		t.Fatalf("native diagnostic was not preserved: %v", e)
+	}
+	if marker, e := os.Stat(segments[0] + ".closed"); e != nil || marker.Size() != 0 {
+		t.Fatalf("native diagnostic close marker missing: %v", e)
+	}
+	if e := os.Truncate(errorLog, 0); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.RotateLogs(context.Background()); e != nil {
+		t.Fatal(e)
+	}
+	afterEmpty, e := os.ReadDir(diagnostics)
+	if e != nil || len(afterEmpty) != 2 {
+		t.Fatalf("an empty error log produced a rotation segment: %v, %v", afterEmpty, e)
+	}
+
 	route(t)
 	deadline := time.Now().Add(time.Second)
 	for {

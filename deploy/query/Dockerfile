@@ -17,7 +17,7 @@ COPY --from=tools /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifica
 COPY --from=tools /opt/duckdb/duckdb /usr/local/bin/duckdb
 COPY --from=tools /opt/duckdb/httpfs.duckdb_extension /opt/duckdb/httpfs.duckdb_extension
 COPY .work/build/gatebeam /usr/local/bin/gatebeam
-RUN mkdir -p /run/query && chown 101:101 /run/query
+RUN install -d -m 0700 -o 101 -g 101 /run/query
 USER 101:101
 ENTRYPOINT ["/usr/local/bin/gatebeam"]
 CMD ["--config", "/run/gatebeam/query.json"]

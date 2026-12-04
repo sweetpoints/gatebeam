@@ -26,6 +26,7 @@ type OperationRef struct {
 	HostCommandID  string `json:"host_command_id,omitempty"`
 }
 type RecoveryProof struct {
+	AbortPrecheck    bool           `json:"abort_precheck,omitempty"`
 	BatchID          string         `json:"batch_id"`
 	PreviousExecutor string         `json:"previous_executor"`
 	Revision         uint64         `json:"revision"`
