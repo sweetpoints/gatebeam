@@ -33,6 +33,7 @@ type MembershipRetirement interface {
 
 type Adapter struct {
 	Retirement         MembershipRetirement
+	LocalFence         bool
 	Plan               upgrade.Plan
 	Cloud              Cloud
 	Host               SSHHost
@@ -87,8 +88,13 @@ func (a *Adapter) Observe(ctx context.Context, id string) (upgrade.NodeState, er
 	return upgrade.NodeState{}, ErrOperation
 }
 
+func (a *Adapter) backendsHealthy(ctx context.Context, n domain.NodeDeployment) bool {
+	return a.Cloud.BackendHealthy(ctx, n, false) == nil &&
+		(n.PrivateBackend == "" || a.Cloud.BackendHealthy(ctx, n, true) == nil)
+}
+
 // checkRemainingCapacity counts only healthy survivors that are still serving
-// in both entry backends with their observed image set.
+// on their configured entry backends with their observed image set.
 func (a *Adapter) checkRemainingCapacity(ctx context.Context, s upgrade.Step) error {
 	survivors := make(map[domain.NodeRef]map[string]string, len(s.Targets))
 	healthy := make([]domain.NodeDeployment, 0, len(s.Targets))
@@ -98,11 +104,14 @@ func (a *Adapter) checkRemainingCapacity(ctx context.Context, s upgrade.Step) er
 		}
 		state, err := a.Host.Observe(ctx, other)
 		if err != nil || !state.Ready || !state.ControlReady ||
-			a.Cloud.BackendHealthy(ctx, other, false) != nil || a.Cloud.BackendHealthy(ctx, other, true) != nil {
+			!a.backendsHealthy(ctx, other) {
 			continue
 		}
 		survivors[other.Node] = state.Images
 		healthy = append(healthy, other)
+	}
+	if s.EmptyIngress && len(healthy) > 0 {
+		return nil
 	}
 	if !upgrade.QualifiesRemainingCapacity(s.Capacity, survivors) {
 		return upgrade.ErrCapacity
@@ -130,7 +139,7 @@ func (a *Adapter) CheckBeforeStep(ctx context.Context, s upgrade.Step) error {
 		}
 		if s.Kind == "retire-membership" {
 			target, err := a.node(s)
-			if err != nil || a.Cloud.VerifyMembership(ctx, target, false, false) != nil || a.Cloud.VerifyMembership(ctx, target, true, false) != nil {
+			if err != nil || a.Cloud.VerifyMembership(ctx, target, false, false) != nil || (target.PrivateBackend != "" && a.Cloud.VerifyMembership(ctx, target, true, false) != nil) {
 				return ErrOperation
 			}
 		}
@@ -199,14 +208,16 @@ func (a *Adapter) apply(ctx context.Context, s upgrade.Step) (upgrade.OperationR
 	}
 	switch s.Kind {
 	case "precheck":
-		if e := a.Cloud.CheckCapacity(ctx, s.Targets, s.Capacity); e != nil {
-			return upgrade.OperationRef{}, e
+		if !s.EmptyIngress {
+			if e := a.Cloud.CheckCapacity(ctx, s.Targets, s.Capacity); e != nil {
+				return upgrade.OperationRef{}, e
+			}
 		}
 		if a.Cloud.CheckInventory(ctx, s.Targets) != nil {
 			return upgrade.OperationRef{}, ErrOperation
 		}
 		for _, n := range s.Targets {
-			if a.Cloud.BackendHealthy(ctx, n, false) != nil || a.Cloud.BackendHealthy(ctx, n, true) != nil {
+			if !a.backendsHealthy(ctx, n) {
 				return upgrade.OperationRef{}, ErrOperation
 			}
 		}
@@ -319,7 +330,11 @@ func (a *Adapter) VerifyRecovery(ctx context.Context, p upgrade.RecoveryProof) e
 			return ErrOperation
 		}
 	}
-	if a.Cloud.InstanceStopped(ctx, p.PreviousExecutor) != nil {
+	if domain.IsLocalExecutor(p.PreviousExecutor) {
+		if !a.LocalFence {
+			return ErrOperation
+		}
+	} else if a.Cloud.InstanceStopped(ctx, p.PreviousExecutor) != nil {
 		return ErrOperation
 	}
 	for _, op := range p.Operations {

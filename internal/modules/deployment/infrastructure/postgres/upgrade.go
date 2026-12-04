@@ -7,20 +7,60 @@ import (
 	"gatebeam/internal/modules/deployment/domain"
 	"gatebeam/internal/modules/deployment/infrastructure/postgres/dbgen"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"strings"
+	"time"
 )
 
 // UpgradeStore is used only by the separate controlled deployment identity.
-// Runtime role grants cannot write the journal. There is no expiry takeover.
-type UpgradeStore struct{ Pool *pgxpool.Pool }
+// The journal uses revision checks. There is no expiry takeover.
+type UpgradeStore struct {
+	Pool    *pgxpool.Pool
+	journal *pgx.Conn
+}
+
+type upgradeJournal interface {
+	dbgen.DBTX
+	Begin(context.Context) (pgx.Tx, error)
+}
+
+func (s UpgradeStore) journalDB() upgradeJournal {
+	if s.journal != nil {
+		return s.journal
+	}
+	return s.Pool
+}
+
+// LockLocalJournal binds writes and recovery fencing to the same session.
+// A lost session cannot reconnect, record new pending writes, or dispatch them.
+func (s UpgradeStore) LockLocalJournal(ctx context.Context) (UpgradeStore, func(), error) {
+	acquired, err := s.Pool.Acquire(ctx)
+	if err != nil {
+		return s, nil, err
+	}
+	conn := acquired.Hijack()
+	closeJournal := func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = conn.Close(closeCtx)
+	}
+	const key int64 = 0x476174656265616d
+	var locked bool
+	if err = conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", key).Scan(&locked); err != nil || !locked {
+		closeJournal()
+		return s, nil, upgrade.ErrConflict
+	}
+	s.journal = conn
+	return s, closeJournal, nil
+}
 
 func (s UpgradeStore) Create(ctx context.Context, r upgrade.Run) error {
 	b, e := json.Marshal(r)
 	if e != nil {
 		return e
 	}
-	tx, e := s.Pool.Begin(ctx)
+	tx, e := s.journalDB().Begin(ctx)
 	if e != nil {
 		return e
 	}
@@ -39,6 +79,50 @@ func (s UpgradeStore) Create(ctx context.Context, r upgrade.Run) error {
 		return upgrade.ErrConflict
 	}
 	return tx.Commit(ctx)
+}
+
+// LockEmptyIngress holds publication writes out even on older API replicas.
+// Keep the lock on its own transaction so journal writes commit independently.
+func (s UpgradeStore) LockEmptyIngress(ctx context.Context) (check func(context.Context) error, release func(), err error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	release = func() {
+		done, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = tx.Rollback(done)
+	}
+	if _, err = tx.Exec(ctx, "LOCK TABLE deployment_releases IN SHARE MODE NOWAIT"); err != nil {
+		release()
+		return nil, nil, upgrade.ErrConflict
+	}
+	check = func(ctx context.Context) error { return checkEmptyIngress(ctx, tx) }
+	if err = check(ctx); err != nil {
+		release()
+		return nil, nil, err
+	}
+	return check, release, nil
+}
+
+func checkEmptyIngress(ctx context.Context, db dbgen.DBTX) error {
+	var busy bool
+	err := db.QueryRow(ctx, `
+      SELECT EXISTS (
+        SELECT 1 FROM deployment_releases
+        WHERE state IN ('queued','preparing','validated','applying','verifying','restoring','restore_failed')
+      ) OR EXISTS (
+        SELECT 1 FROM deployment_runtime r LEFT JOIN deployment_candidates c ON c.id=r.release_id
+        WHERE COALESCE(jsonb_typeof(c.body->'snapshot'->'sites'),'null') <> 'array'
+      ) OR EXISTS (
+        SELECT 1 FROM deployment_runtime r JOIN deployment_candidates c ON c.id=r.release_id
+        CROSS JOIN LATERAL jsonb_array_elements(c.body->'snapshot'->'sites') site
+        WHERE COALESCE((site->'config'->>'enabled')::boolean,true)
+      )`).Scan(&busy)
+	if err != nil || busy {
+		return upgrade.ErrCapacity
+	}
+	return nil
 }
 
 func (s UpgradeStore) CheckMembers(ctx context.Context, inventory []domain.NodeDeployment) error {
@@ -70,7 +154,7 @@ func (s UpgradeStore) Load(ctx context.Context, id string) (upgrade.Run, error) 
 	var b []byte
 	var rev uint64
 	var owner, state string
-	e := s.Pool.QueryRow(ctx, `SELECT document,revision,owner_instance,state FROM deployment_upgrade_runs WHERE id=$1`, id).Scan(&b, &rev, &owner, &state)
+	e := s.journalDB().QueryRow(ctx, `SELECT document,revision,owner_instance,state FROM deployment_upgrade_runs WHERE id=$1`, id).Scan(&b, &rev, &owner, &state)
 	if e != nil || json.Unmarshal(b, &r) != nil || r.Revision != rev || r.Owner != owner || r.State != state {
 		return r, upgrade.ErrConflict
 	}
@@ -84,7 +168,7 @@ func (s UpgradeStore) Save(ctx context.Context, r upgrade.Run, previous uint64) 
 	if e != nil {
 		return e
 	}
-	tag, e := s.Pool.Exec(ctx, `UPDATE deployment_upgrade_runs SET revision=$1,owner_instance=$2,state=$3,document=$4,updated_at=clock_timestamp() WHERE id=$5 AND revision=$6 AND state IN('running','paused')`, r.Revision, r.Owner, r.State, b, r.Plan.ID, previous)
+	tag, e := s.journalDB().Exec(ctx, `UPDATE deployment_upgrade_runs SET revision=$1,owner_instance=$2,state=$3,document=$4,updated_at=clock_timestamp() WHERE id=$5 AND revision=$6 AND state IN('running','paused')`, r.Revision, r.Owner, r.State, b, r.Plan.ID, previous)
 	if e != nil || tag.RowsAffected() != 1 {
 		return upgrade.ErrConflict
 	}

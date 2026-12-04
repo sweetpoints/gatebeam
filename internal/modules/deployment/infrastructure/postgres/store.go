@@ -13,6 +13,7 @@ import (
 	platformpg "gatebeam/internal/platform/postgres"
 	"gatebeam/internal/platform/transaction"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -57,8 +58,33 @@ func (*Store) Read(sc transaction.Scope, v string) (out release.Candidate, err e
 	return
 }
 func (*Store) Queue(sc transaction.Scope, v string) (result string, created bool, err error) {
-	err = use(sc, func(ctx context.Context, q *dbgen.Queries) error {
+	err = platformpg.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
+		// Take the publication lock before inspecting the journal. A rollout
+		// can start only after existing publication transactions finish.
+		if _, e := tx.Exec(ctx, "LOCK TABLE deployment_releases IN ROW EXCLUSIVE MODE NOWAIT"); e != nil {
+			var lockError *pgconn.PgError
+			if errors.As(e, &lockError) && lockError.Code == "55P03" {
+				return domain.ErrConflict
+			}
+			return e
+		}
+		var blocked bool
+		if e := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM deployment_upgrade_runs
+				WHERE state IN ('running', 'paused')
+				  AND document #>> '{plan,request,empty_ingress}' = 'true'
+			)`).Scan(&blocked); e != nil {
+			return e
+		}
+		if blocked {
+			return domain.ErrConflict
+		}
+		q := dbgen.New(tx)
 		if _, e := q.LockCandidate(ctx, id(v)); e != nil {
+			if errors.Is(e, pgx.ErrNoRows) {
+				return domain.ErrNotFound
+			}
 			return e
 		}
 		n, e := q.QueueRelease(ctx, id(v))

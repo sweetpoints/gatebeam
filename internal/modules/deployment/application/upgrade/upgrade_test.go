@@ -387,3 +387,58 @@ func TestRestrictionAtDispatchPausesWithoutUncertainOperation(t *testing.T) {
 		t.Fatalf("blocked dispatch left an uncertain operation: %+v", run)
 	}
 }
+
+func TestPublicOnlyRolloutRetainsManagementAndPrivateCAProbes(t *testing.T) {
+	request, inventory := fixture()
+	for i := range inventory.Nodes {
+		inventory.Nodes[i].PrivateBackend = ""
+	}
+	plan, err := BuildPlan(request, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var firstDrain string
+	seen := map[string]int{}
+	for _, step := range plan.Steps {
+		seen[step.Kind]++
+		if step.Kind == "drain" && firstDrain == "" {
+			firstDrain = step.ID
+		}
+	}
+	for _, kind := range []string{"management-remove", "public-remove", "drain", "verify-api", "verify-private", "verify-public", "public-add", "observe"} {
+		if seen[kind] != 2 {
+			t.Fatalf("wanted one %s for each node, found %d", kind, seen[kind])
+		}
+	}
+	if seen["private-remove"] != 0 || seen["private-add"] != 0 {
+		t.Fatal("rollout included unconfigured private backend")
+	}
+	steps, err := DrainRestoration(plan, firstDrain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, step := range steps {
+		got = append(got, step.Kind)
+	}
+	want := []string{"verify-api", "management-restore", "verify-public", "public-add", "observe"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("restore plan = %v, want %v", got, want)
+	}
+
+	recovery, err := Compensation(plan, inventory.Nodes[0].Node.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen = map[string]int{}
+	for _, step := range recovery {
+		seen[step.Kind]++
+	}
+	if seen["verify-private"] != 1 || seen["private-add"] != 0 || seen["public-add"] != 1 {
+		t.Fatal("compensation changed the unconfigured backend or skipped an existing probe")
+	}
+	inventory.Nodes[0].PrivateBackend = "projects/owned/regions/us-west1/backendServices/private"
+	if _, err := BuildPlan(request, inventory); err == nil {
+		t.Fatal("conflicting per-node private backend declarations accepted")
+	}
+}

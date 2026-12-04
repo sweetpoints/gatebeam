@@ -5,10 +5,14 @@ package postgres_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"gatebeam/internal/modules/deployment/application/upgrade"
 	"gatebeam/internal/modules/deployment/domain"
 	repo "gatebeam/internal/modules/deployment/infrastructure/postgres"
+	"gatebeam/internal/platform/postgres"
 	"gatebeam/internal/platform/testkit"
+	"gatebeam/internal/platform/transaction"
+	"github.com/jackc/pgx/v5/pgconn"
 	"strings"
 	"testing"
 )
@@ -84,5 +88,152 @@ func TestUpgradeImageApprovalRequiresRecordedPreviousPolicy(t *testing.T) {
 	}
 	if e := p.QueryRow(ctx, `SELECT registration FROM deployment_nodes WHERE id=$1`, id).Scan(&after); e != nil || !bytes.Equal(before, after) {
 		t.Fatal("verification mutated policy", e)
+	}
+}
+
+func TestLocalUpgradeJournalFencesWorkstationProcesses(t *testing.T) {
+	base := repo.UpgradeStore{Pool: testkit.Postgres(t)}
+	ctx := t.Context()
+	first, releaseFirst, err := base.LockLocalJournal(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseFirst()
+	if _, releaseUnexpected, err := base.LockLocalJournal(ctx); err == nil {
+		releaseUnexpected()
+		t.Fatal("second process obtained the local upgrade journal")
+	}
+	run := upgrade.Run{
+		Plan:  upgrade.Plan{ID: "33333333-3333-4333-8333-333333333333"},
+		Owner: "local/11111111-1111-4111-8111-111111111111", Revision: 1, State: "running",
+	}
+	if err = first.Create(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	releaseFirst()
+	second, releaseSecond, err := base.LockLocalJournal(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseSecond()
+	run.Revision = 2
+	if err = first.Save(ctx, run, 1); err == nil {
+		t.Fatal("old process reconnected and wrote after fencing")
+	}
+	run.Owner = "local/22222222-2222-4222-8222-222222222222"
+	if err = second.Save(ctx, run, 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEmptyIngressRejectsActiveOrUnknownRelease(t *testing.T) {
+	pool := testkit.Postgres(t)
+	store := repo.UpgradeStore{Pool: pool}
+	ctx := t.Context()
+	setRelease := func(id, state, snapshot string) {
+		t.Helper()
+		_, err := pool.Exec(ctx, `WITH c AS (
+          INSERT INTO deployment_candidates(id, body, input_digest) VALUES($1, $2::jsonb, repeat('a',64)) RETURNING id
+        ) INSERT INTO deployment_releases(id,state) SELECT id,$3 FROM c`, id, snapshot, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state == "succeeded" {
+			_, err = pool.Exec(ctx, `INSERT INTO deployment_runtime(id,release_id,artifact_id,version)
+              VALUES(true,$1,repeat('a',64),'v') ON CONFLICT(id) DO UPDATE SET release_id=excluded.release_id`, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	check := func() error {
+		_, release, err := store.LockEmptyIngress(ctx)
+		if err == nil {
+			release()
+		}
+		return err
+	}
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	setRelease("11111111-1111-4111-8111-111111111111", "succeeded", `{"snapshot":{"sites":[{"config":{"enabled":false}}]}}`)
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	setRelease("22222222-2222-4222-8222-222222222222", "succeeded", `{"snapshot":{"sites":[{"config":{"enabled":true}}]}}`)
+	if err := check(); err == nil {
+		t.Fatal("enabled published site bypassed the empty ingress guard")
+	}
+	setRelease("33333333-3333-4333-8333-333333333333", "succeeded", `{"snapshot":{"sites":[]}}`)
+	setRelease("44444444-4444-4444-8444-444444444444", "queued", `{"snapshot":{"sites":[]}}`)
+	if err := check(); err == nil {
+		t.Fatal("in-flight publication bypassed the empty ingress guard")
+	}
+}
+
+func TestEmptyIngressFencesPublicationDuringAndAfterExecutorSession(t *testing.T) {
+	pool := testkit.Postgres(t)
+	ctx := t.Context()
+	store := repo.UpgradeStore{Pool: pool}
+	candidate := "11111111-1111-4111-8111-111111111111"
+	if _, err := pool.Exec(ctx, `INSERT INTO deployment_candidates(id,body,input_digest) VALUES($1,'{}',repeat('a',64))`, candidate); err != nil {
+		t.Fatal(err)
+	}
+	check, release, err := store.LockEmptyIngress(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	// A legacy API can still read, but its original insert must contend
+	// with the rollout even if it has no knowledge of the journal.
+	var count int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM deployment_releases").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Rollback(ctx)
+	_, err = legacy.Exec(ctx, "LOCK TABLE deployment_releases IN ROW EXCLUSIVE MODE NOWAIT")
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+		t.Fatalf("legacy release writers did not contend: %v", err)
+	}
+	queue := func() error {
+		return postgres.NewRunner(pool).Within(ctx, func(sc transaction.Scope) error {
+			_, _, err := repo.New().Queue(sc, candidate)
+			return err
+		})
+	}
+	if err := queue(); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("running empty rollout must block queue: %v", err)
+	}
+	run := upgrade.Run{
+		Plan: upgrade.Plan{
+			ID:      "33333333-3333-4333-8333-333333333333",
+			Request: upgrade.Request{EmptyIngress: true},
+		},
+		Owner: "local/11111111-1111-4111-8111-111111111111", Revision: 1, State: "running",
+	}
+	if err := store.Create(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := check(ctx); err == nil {
+		t.Fatal("the lost guard still passed its safety check")
+	}
+	if err := queue(); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("persisted rollout must block queue after session release: %v", err)
+	}
+	run.Revision, run.State = 2, "completed"
+	if err := store.Save(ctx, run, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue(); err != nil {
+		t.Fatalf("completed rollout must permit queue: %v", err)
 	}
 }

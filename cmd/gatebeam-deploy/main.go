@@ -17,7 +17,7 @@ func main() {
 	intent := flag.String("intent", "", "protected request and explicit inventory JSON")
 	dry := flag.Bool("dry-run", false, "pure plan to stdout; no DB, client, locks, caches or logs")
 	config := flag.String("config", "", "dedicated deployment DB configuration")
-	executor := flag.String("executor-instance", "", "current dedicated GCE execution VM resource")
+	executor := flag.String("executor-instance", "", "executor identity: defaults to intent for a new batch, required for resume")
 	resume := flag.String("resume", "", "paused batch UUID")
 	proofFile := flag.String("proof", "", "protected fencing and completed-operation proof JSON")
 	flag.Parse()
@@ -36,6 +36,9 @@ func main() {
 			proof, e = composition.ReadDeploymentProof(*proofFile)
 		}
 		if e == nil {
+			if *executor == "" && *resume == "" {
+				*executor = p.ExecutorInstance
+			}
 			e = composition.ExecuteDeployment(ctx, p, *config, *executor, *resume, proof)
 		}
 	}

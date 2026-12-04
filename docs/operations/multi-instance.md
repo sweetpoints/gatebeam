@@ -89,19 +89,19 @@ Cloudflare DNS 仍由管理员手工切换，可保留两条入口记录，让�
 
 启用业务 mTLS 之前，需在 edge、管理和 worker 的受控配置中提供 `certificate_status_profiles_file`。该文件绑定实际 CA 的标准 OCSP/CRL 地址和可信发行者；不能把示例域名直接当成已配置的证书状态服务。首次空配置仅提供管理入口，不代表业务 mTLS 或 Cloudflare 凭据已完成接入。
 
-升级工具使用 `sh scripts/build-deploy.sh` 单独构建 `gatebeam-deploy` 和 `gatebeam-deploy-host`。前者运行在专用执行 VM；该 VM 不能是两台网关之一。后者仅作为网关宿主 root 拥有的一次性命令安装到 `/usr/local/bin/gatebeam-deploy-host`，不安装常驻服务，不接触业务服务器。在两台网关分别准备 root 只读受控 `/etc/gatebeam/host.json`，字段为 `node`（本机完整 NodeDeployment）和 `storage_root`（provision-node 的同一根目录），并创建 root 拥有的 0700 `/var/lib/gatebeam-upgrades`。使用 GCP OS Login/IAM、私网 SSH 和已核对的主机密钥；工具强制严格主机密钥检查。
+升级工具使用 `sh scripts/build-deploy.sh` 单独构建 `gatebeam-deploy` 和 `gatebeam-deploy-host`。前者可在运维电脑上通过 IAP 执行，intent 中的 `executor_instance` 使用 `local/<UUID>`。也可使用独立的执行 VM。后者仅作为网关宿主 root 拥有的一次性命令安装到 `/usr/local/bin/gatebeam-deploy-host`，不安装常驻服务，不接触业务服务器。在两台网关分别准备 root 只读受控 `/etc/gatebeam/host.json`，字段为 `node`（本机完整 NodeDeployment）和 `storage_root`（provision-node 的同一根目录），并创建 root 拥有的 0700 `/var/lib/gatebeam-upgrades`。使用 GCP OS Login/IAM 及已核对的主机密钥。运维电脑使用 IAP SSH，执行 VM 使用私网 SSH，两者都强制严格主机密钥检查。
 
-先用独立迁移身份执行现有 goose 命令，将 schema 扩展到 29。升级批次自身依赖该日志表，不能先开始未记录的操作再创建日志。部署身份需读取 goose 版本记录并具有受控节点管理能力；普通运行角色不具有升级日志写权限。恢复到隔离数据库时，历史升级批次会被隔离，不能直接继续原批次。
+开始前，用现有 goose 迁移命令将数据库更新到发布版本要求的 schema。部署工具在每个批次中记录变更，使用具备数据库和节点管理权限的现有账号。恢复到隔离数据库时，历史升级批次会被隔离，不能直接继续原批次。
 
-`gatebeam-deploy --dry-run --intent /path/intent.json` 只读取显式输入并向 stdout 输出计划。intent 包含 `request` 和 `inventory`；request 提供 `batch_id`、专用 `executor_instance`、`scope`（node、role 或 host）、role 模式下的 `role`，以及变更角色的固定 `images`。inventory 提供两台完整 `nodes`、`schema:30`、已审阅桥接兼容性的 `compatible:true`。缺输入或错误拓扑会失败；该标记仍需实际执行的 schema 版本、原镜像和健康检查佐证。dry-run 不读取 DB 密钥，不调用 gcloud，不创建锁、日志、缓存或临时文件。
+`gatebeam-deploy --dry-run --intent /path/intent.json` 只读取显式输入并向 stdout 输出计划。intent 包含 `request` 和 `inventory`；request 提供 `batch_id`、`executor_instance`、`scope`（node、role 或 host）、role 模式下的 `role`，以及变更角色的固定 `images`。inventory 提供两台完整 `nodes`、`schema:30`、已审阅桥接兼容性的 `compatible:true`。缺输入或错误拓扑会失败；该标记仍需实际执行的 schema 版本、原镜像和健康检查佐证。dry-run 不读取 DB 密钥，不调用 gcloud，不创建锁、日志、缓存或临时文件。
 
-确认输出后，实际运行命令为 `gatebeam-deploy --intent /path/intent.json --config /path/deployment-db.json --executor-instance projects/PROJECT/zones/ZONE/instances/EXECUTOR`。默认每节点排空 60 秒、重新加入后观察 120 秒，显式 drain_seconds/observe_seconds 可在受控范围调整。仅替换 digest 变化的角色；不执行 Compose build/down，不删除 runtime、日志或 spool。镜像先在两边预拉取，外层和私网成员均摘除后等待有限排空；冻结本节点有限的日志偏移，等待实际持久化游标；配置了归档时还必须取得对应批次已提交的归档凭据。worker 在维护模式下停止全局领任务，保留本地收尾，完成后再进入排空。任何缺失凭据都会暂停，不能把 fsync 视为已归档。
+确认输出后，实际运行命令为 `gatebeam-deploy --intent /path/intent.json --config /path/deployment-db.json`。默认每节点排空 60 秒、重新加入后观察 120 秒，显式 drain_seconds/observe_seconds 可在受控范围调整。仅替换 digest 变化的角色；不执行 Compose build/down，不删除 runtime、日志或 spool。镜像先在两边预拉取，在已配置的 LB 中摘除目标成员后等待有限排空；冻结本节点有限的日志偏移，等待实际持久化游标；配置了归档时还必须取得对应批次已提交的归档凭据。worker 在维护模式下停止全局领任务，保留本地收尾，完成后再进入排空。任何缺失凭据都会暂停，不能把 fsync 视为已归档。
 
-计划先从两台 Nginx 的管理上游移除目标 API，并分别等到本机已确认配置的 digest；随后执行外层与私网成员变更、排空、日志同步、受批次约束的镜像批准和目标角色更新。API、私网 CA、公网原生 TLS 分别验证，再分别恢复管理上游和 LB 成员，等待云端健康检查与观察窗口。A 全部通过之前不开始 B。宿主维护使用分别记录的 GCE stop/start，启动继续依赖保留磁盘和本地已生效基线。
+计划先从两台 Nginx 的管理上游移除目标 API，并分别等到本机已确认配置的 digest；随后执行已配置的 LB 成员变更、排空、日志同步、受批次约束的镜像批准和目标角色更新。API、私网 CA、公网原生 TLS 分别验证，再分别恢复管理上游和 LB 成员，等待云端健康检查与观察窗口。A 全部通过之前不开始 B。宿主维护使用分别记录的 GCE stop/start，启动继续依赖保留磁盘和本地已生效基线。
 
-当前云适配器接受同项目、同可用区的两台 VM、各含一台 VM 的专用实例组，外部 EXTERNAL TCP 与内部 INTERNAL TCP 的区域透传 backend。成员使用 CONNECTION 模式且无自定义容量/故障转移字段；非此受控基线拒绝自动更新，避免加入时丢失原策略。云写操作使用标准 Compute Engine REST `requestId`、backend fingerprint 和 operation，认证使用 gcloud；不会把代理型 LB 当成透传入口。[Compute Engine backend PATCH](https://cloud.google.com/compute/docs/reference/rest/v1/regionBackendServices/patch) 提供请求标识及操作资源。
+当前云适配器接受同项目、同可用区的两台 VM、各含一台 VM 的专用实例组，外部 EXTERNAL TCP 区域透传 backend，可选内部 INTERNAL TCP 区域透传 backend。只使用外部入口时，从各节点清单省略 `private_backend`。成员使用 CONNECTION 模式且无自定义容量/故障转移字段；非此受控基线拒绝自动更新，避免加入时丢失原策略。云写操作使用标准 Compute Engine REST `requestId`、backend fingerprint 和 operation，认证使用 gcloud；不会把代理型 LB 当成透传入口。[Compute Engine backend PATCH](https://cloud.google.com/compute/docs/reference/rest/v1/regionBackendServices/patch) 提供请求标识及操作资源。
 
-操作失败或结果未知时批次暂停，并保留唯一活动批次及 pending step。重复运行相同批次不会重发命令，也不按 TTL 自动接管。恢复使用新的专用执行 VM，提供 `--resume <batch UUID> --proof /path/proof.json --executor-instance <新 VM>`；proof 包含 batch_id、previous_executor、日志的 revision，以及在途 step_id 对应的 cloud_operation 或 host_command_id。实际适配器必须确认旧执行 VM 已 TERMINATED，云操作的 clientOperationId 对应原步骤且目标和最终成员状态正确，或原宿主记录已成功且意图摘要相同。只有非空字符串、未知/失败的宿主记录或仍运行的旧执行端都不能恢复。找不到完成证据时保留暂停状态，不能猜测未执行后重试。
+操作失败或结果未知时批次暂停，并保留唯一活动批次及 pending step。重复运行相同批次不会重发命令，也不按 TTL 自动接管。恢复使用新的执行端标识，提供 `--resume <batch UUID> --proof /path/proof.json --executor-instance <新标识>`；proof 包含 batch_id、previous_executor、日志的 revision，以及在途 step_id 对应的 cloud_operation 或 host_command_id。旧执行 VM 必须已 TERMINATED。旧执行端为运维电脑时，新执行端必须取得专用 PG 会话锁。云操作的 clientOperationId 对应原步骤且目标和最终成员状态正确，或原宿主记录已成功且意图摘要相同。只有非空字符串、未知/失败的宿主记录或仍运行的旧执行端都不能恢复。找不到完成证据时保留暂停状态，不能猜测未执行后重试。
 
 本文命令、IAM、宿主 systemd 和真实 LB 路径仍需在明确授权的云环境验收；本次开发只操作隔离测试资源。
 
@@ -109,7 +109,9 @@ Cloudflare DNS 仍由管理员手工切换，可保留两条入口记录，让�
 
 实际预检还会在无网络、只读文件系统、无秘密/持久卷、cap-drop-ALL 的一次性容器中调用当前与候选固定镜像的 `gatebeam --runtime-contract`。输出必须声明支持 schema 30、runtime protocol 1、boot format 1 和 configuration format 3；不能仅凭 inventory 的兼容性确认绕过。该命令在读取任何配置之前返回编译清单。缺少该命令或不满足契约的镜像会被预检拒绝。
 
-实际云端执行还必须提供容量资格记录。可在 intent 增加 `capacity_report_file` 指向受保护 JSON；其内容为 `kind:production`、真实 `required_peak_rps` 和 `trials`。每份 trial 绑定 `node{id,epoch}`、完整 GCP `machine_type` 资源名、四个角色的精确 `images`、每角色 `limits{memory_bytes,nano_cpus,pids}`、`duration_seconds`、`requests`、`errors`、`p95_millis` 和实际 `workload` 描述。各节点的当前及候选镜像组合均须覆盖，相同组合可复用同一 trial。每份至少 10 秒且零错误。每次摘流后由已测的单机或已测的组合承担声明峰值。工具固化规范化内容摘要，并在云端重新核对 VM 类型、宿主实际容器资源限制和固定镜像。该记录必须来自可信的实际测量及人工核对，工具不会凭一个“兼容”确认推断真实业务峰值。没有记录时仍可查看 dry-run 计划，但实际执行会在读取 DB 配置/进行云操作之前被拒绝。
+已有启用站点的实际云端执行必须提供容量资格记录。可在 intent 增加 `capacity_report_file` 指向受保护 JSON；其内容为 `kind:production`、真实 `required_peak_rps` 和 `trials`。每份 trial 绑定 `node{id,epoch}`、完整 GCP `machine_type` 资源名、四个角色的精确 `images`、每角色 `limits{memory_bytes,nano_cpus,pids}`、`duration_seconds`、`requests`、`errors`、`p95_millis` 和实际 `workload` 描述。各节点的当前及候选镜像组合均须覆盖，相同组合可复用同一 trial。每份至少 10 秒且零错误。每次摘流后由已测的单机或已测的组合承担声明峰值。工具固化规范化内容摘要，并在云端重新核对 VM 类型、宿主实际容器资源限制和固定镜像。该记录必须来自可信的实际测量及人工核对，工具不会凭一个“兼容”确认推断真实业务峰值。没有记录时仍可查看 dry-run 计划，但实际执行会在读取 DB 配置/进行云操作之前被拒绝。
+
+入口尚未启用站点时，可以在 `scope: "node"` 的 intent 中设置 `empty_ingress: true`。工具核对数据库中已生效快照和待执行发布，发现启用站点或发布尚未完成即停止。该模式在执行期间锁定站点发布，仍逐台摘流并要求至少一个健康同伴。验证包括管理 TLS 和未登录响应、worker 能力、独立 CA 和 OCSP，以及 80/443 对未配置域名的默认拒绝行为。这个批次可用运维电脑通过 IAP 完成，执行时无需登录后台或准备测试站点。
 
 本地完整双节点关卡为：`sh scripts/check-multinode.sh --manifest .work/artifacts/manifest.json --nodes tests/fixtures/multinode/config.json --budget tests/fixtures/multinode/budget.json`。先执行 `sh scripts/build-system.sh` 取得五个固定预构建镜像及 manifest；关卡核对真实镜像 ID、二进制摘要、离线契约和不变资源预算，不用替换二进制绕过最终镜像。可用 `--suite runtime|control|upgrade|capacity|inventory` 单独运行；每个场景拥有独立外部测试 PG，使用统一数据库批次的300秒整包累计保护（命令315秒），由完整验收执行器运行时，原双节点场景和新增清单场景共享900秒阶段保护；这些是 CI 总钟，明确的请求、故障、续期及查询功能期限和角色资源预算保留，缺场景不能以“无测试”通过。节点输入仅接受维护中的隔离双 Compose 模板，不接受生产主机。辅助 S3 使用固定 RustFS 测试镜像及一次性凭据，不代表已验收 Cloudflare IAM。
 

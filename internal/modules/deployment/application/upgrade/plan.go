@@ -30,8 +30,7 @@ func BuildPlan(r Request, i Inventory) (Plan, error) {
 	if !(domain.NodeRef{ID: r.BatchID, Epoch: 1}).Valid() || domain.ValidateNodeInventory(i.Nodes) != nil || !domain.CurrentRuntimeContract().SupportsSchema(i.Schema) || !i.Compatible || !slices.Contains([]string{"node", "role", "host", "retire"}, r.Scope) {
 		return p, ErrInvalid
 	}
-	executor := strings.Split(r.ExecutorInstance, "/")
-	if len(executor) != 6 || executor[0] != "projects" || executor[2] != "zones" || executor[4] != "instances" || !domain.ValidInstanceReference(r.ExecutorInstance) {
+	if !domain.ValidExecutor(r.ExecutorInstance) {
 		return p, ErrInvalid
 	}
 	if r.Scope == "role" && !slices.Contains(domain.NodeRoleNames(), r.Role) || r.Scope != "role" && r.Role != "" {
@@ -39,6 +38,9 @@ func BuildPlan(r Request, i Inventory) (Plan, error) {
 	}
 	retiring := r.Scope == "retire"
 	if retiring && r.Target == nil || r.Target != nil && !slices.ContainsFunc(i.Nodes, func(n domain.NodeDeployment) bool { return n.Node == *r.Target }) {
+		return p, ErrInvalid
+	}
+	if r.EmptyIngress && (i.Capacity != nil || r.Scope != "node") {
 		return p, ErrInvalid
 	}
 	if len(i.Nodes) == 1 {
@@ -63,7 +65,7 @@ func BuildPlan(r Request, i Inventory) (Plan, error) {
 			return p, ErrInvalid
 		}
 		region := instance[3][:split]
-		if strings.Join(group[:4], "/") != z || pub[1] != instance[1] || priv[1] != instance[1] || pub[3] != region || priv[3] != region || n.Instance == r.ExecutorInstance {
+		if strings.Join(group[:4], "/") != z || pub[1] != instance[1] || pub[3] != region || (n.PrivateBackend != "" && (priv[1] != instance[1] || priv[3] != region)) || n.Instance == r.ExecutorInstance {
 			return p, ErrInvalid
 		}
 	}
@@ -96,7 +98,7 @@ func BuildPlan(r Request, i Inventory) (Plan, error) {
 		return p, ErrInvalid
 	}
 	add := func(kind string, n domain.NodeDeployment, images map[string]string, seconds int) {
-		p.Steps = append(p.Steps, Step{Capacity: i.Capacity, ID: fmt.Sprintf("%s-%03d", r.BatchID, len(p.Steps)), Kind: kind, Node: n.Node, Targets: i.Nodes, Images: images, Seconds: seconds})
+		p.Steps = append(p.Steps, Step{EmptyIngress: r.EmptyIngress, Capacity: i.Capacity, ID: fmt.Sprintf("%s-%03d", r.BatchID, len(p.Steps)), Kind: kind, Node: n.Node, Targets: i.Nodes, Images: images, Seconds: seconds})
 	}
 	add("precheck", first, r.Images, 0)
 	add("compatibility", first, nil, 0)
@@ -115,7 +117,9 @@ func BuildPlan(r Request, i Inventory) (Plan, error) {
 		}
 		add("management-remove", n, nil, 0)
 		add("public-remove", n, nil, 0)
-		add("private-remove", n, nil, 0)
+		if n.PrivateBackend != "" {
+			add("private-remove", n, nil, 0)
+		}
 		add("drain", n, changed, r.DrainSeconds)
 		add("log-flush", n, changed, 0)
 		if retiring {
@@ -132,7 +136,9 @@ func BuildPlan(r Request, i Inventory) (Plan, error) {
 		add("verify-api", n, changed, 0)
 		add("management-restore", n, nil, 0)
 		add("verify-private", n, changed, 0)
-		add("private-add", n, nil, 0)
+		if n.PrivateBackend != "" {
+			add("private-add", n, nil, 0)
+		}
 		add("verify-public", n, changed, 0)
 		add("public-add", n, nil, 0)
 		add("observe", n, changed, r.ObserveSeconds)

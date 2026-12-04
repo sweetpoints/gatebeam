@@ -47,10 +47,10 @@ func PlanDeployment(path string) (upgrade.Plan, error) {
 // ExecuteDeployment is deliberately separate from PlanDeployment: the dry-run
 // call graph never constructs adapters, loads a DB secret or opens a journal.
 func ExecuteDeployment(ctx context.Context, plan upgrade.Plan, config, executor, resume string, proof upgrade.RecoveryProof) error {
-	if !domain.ValidInstanceReference(executor) {
+	if !domain.ValidExecutor(executor) {
 		return upgrade.ErrInvalid
 	}
-	if resume == "" {
+	if resume == "" && !plan.Request.EmptyIngress {
 		if e := deploymentCapacity(plan); e != nil {
 			return e
 		}
@@ -65,15 +65,35 @@ func ExecuteDeployment(ctx context.Context, plan upgrade.Plan, config, executor,
 	}
 	defer p.Close()
 	store := repo.UpgradeStore{Pool: p}
+	local := domain.IsLocalExecutor(executor)
+	if local {
+		var release func()
+		store, release, e = store.LockLocalJournal(ctx)
+		if e != nil {
+			return e
+		}
+		defer release()
+	}
 	if resume != "" {
 		r, e := store.Load(ctx, resume)
 		if e != nil {
 			return e
 		}
 		plan = r.Plan
-		if e = verifyDeploymentCapacity(plan, upgrade.ValidateRecoveryCapacity); e != nil {
+		if !plan.Request.EmptyIngress {
+			if e = verifyDeploymentCapacity(plan, upgrade.ValidateRecoveryCapacity); e != nil {
+				return e
+			}
+		}
+	}
+	checkIngress := func(context.Context) error { return nil }
+	if plan.Request.EmptyIngress {
+		var release func()
+		checkIngress, release, e = store.LockEmptyIngress(ctx)
+		if e != nil {
 			return e
 		}
+		defer release()
 	}
 	check := func(ctx context.Context) error {
 		var schema int64
@@ -86,8 +106,11 @@ func ExecuteDeployment(ctx context.Context, plan upgrade.Plan, config, executor,
 	if e = check(ctx); e != nil {
 		return e
 	}
-	adapter := &operations.Adapter{Plan: plan, Cloud: operations.Cloud{Token: operations.GcloudToken}, Host: operations.SSHHost{}, Approver: store, Retirement: store, CheckCompatibility: check, AdmitImages: store.WithImageAdmission}
+	adapter := &operations.Adapter{Plan: plan, Cloud: operations.Cloud{Token: operations.GcloudToken}, Host: operations.SSHHost{ThroughIAP: local}, Approver: store, Retirement: store, LocalFence: local, CheckCompatibility: check, AdmitImages: store.WithImageAdmission}
 	checkStep := func(ctx context.Context, step upgrade.Step) error {
+		if err := checkIngress(ctx); err != nil {
+			return err
+		}
 		if err := store.CheckMembers(ctx, step.Targets); err != nil {
 			return err
 		}
