@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-func TestDisabledSiteColdRestartKeepsConfirmedArtifactRecord(t *testing.T) {
+func TestDisabledSiteColdRestartStagesDistinctOfflineArtifact(t *testing.T) {
 	snapshot, rt, _, _ := revocationFixture(t)
 	snapshot.Sites[0].Config.Enabled = false
 	snapshot.Targets = nil
@@ -57,8 +57,27 @@ func TestDisabledSiteColdRestartKeepsConfirmedArtifactRecord(t *testing.T) {
 	if err := store.StageConfirmed(ctx, prepared); err != nil {
 		t.Fatalf("unchanged Nginx bytes conflict with their confirmed record: %v", err)
 	}
-	if prepared.Manifest.ArtifactID != artifact.ID || len(prepared.Plan.Snapshot.Sites) != 1 {
-		t.Fatal("cold start did not retain the original confirmed artifact and metadata")
+	if prepared.Manifest.ArtifactID == artifact.ID || prepared.Manifest.AuthorizationID != manifest.AuthorizationID ||
+		len(prepared.Plan.Snapshot.Sites) != 0 || prepared.SourcePlan == nil || len(prepared.SourcePlan.Snapshot.Sites) != 1 {
+		t.Fatal("normalization did not preserve authorization and original evidence on a separate artifact")
+	}
+	if err := store.Confirm(ctx, edge.BootEvidence{Node: node, ArtifactID: prepared.Manifest.ArtifactID,
+		Version: prepared.Manifest.Version, Generation: prepared.Manifest.Generation, VerifiedAt: rt.Now.Add(time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	nextBoot, err := store.LoadConfirmed(ctx, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextBoot, err = (nginx.BootPolicy{}).Prepare(ctx, nextBoot, rt.Now.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nextBoot.Manifest.ArtifactID != prepared.Manifest.ArtifactID {
+		t.Fatal("later restart generated a different artifact for the same offline plan")
+	}
+	if err := store.StageConfirmed(ctx, nextBoot); err != nil {
+		t.Fatalf("previously confirmed offline artifact cannot be restaged: %v", err)
 	}
 }
 
