@@ -15,7 +15,7 @@ import (
 
 func main() {
 	values := map[string]*string{}
-	for _, name := range []string{"status", "receipt", "dispatch", "execute"} {
+	for _, name := range []string{"status", "receipt", "precheck", "dispatch", "execute"} {
 		values[name] = flag.String(name, "", "controlled local operation")
 	}
 	flag.Parse()

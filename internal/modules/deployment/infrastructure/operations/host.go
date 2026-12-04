@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"gatebeam/internal/modules/deployment/application/upgrade"
 	"gatebeam/internal/modules/deployment/domain"
 	"os/exec"
@@ -14,10 +15,13 @@ import (
 type CommandRunner interface {
 	Run(context.Context, string, ...string) ([]byte, error)
 }
-type ExecRunner struct{}
+type ExecRunner struct{ Timeout time.Duration }
 
-func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+func (r ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if r.Timeout == 0 {
+		r.Timeout = 25 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.Timeout)
 	defer cancel()
 	b, e := exec.CommandContext(ctx, name, args...).Output()
 	if e != nil || len(b) > 1<<20 {
@@ -38,7 +42,11 @@ func (h SSHHost) call(ctx context.Context, n domain.NodeDeployment, flag, value 
 	parts := strings.Split(n.Instance, "/")
 	runner := h.Runner
 	if runner == nil {
-		runner = ExecRunner{}
+		builtin := ExecRunner{}
+		if flag == "--precheck" {
+			builtin.Timeout = OperationObservationTimeout
+		}
+		runner = builtin
 	}
 	command := "sudo -n /usr/local/bin/gatebeam-deploy-host " + flag + " " + value
 	route := "--internal-ip"
@@ -67,6 +75,20 @@ func hostTargets(s upgrade.Step) []domain.NodeDeployment {
 	}
 	return nil
 }
+func (h SSHHost) Precheck(ctx context.Context, s upgrade.Step) error {
+	raw, err := json.Marshal(s)
+	if err != nil || s.Kind != "precheck" || !stepID.MatchString(s.ID) || len(s.Targets) == 0 {
+		return ErrOperation
+	}
+	for _, n := range s.Targets {
+		var result struct{ Ready bool }
+		if h.call(ctx, n, "--precheck", base64.RawURLEncoding.EncodeToString(raw), &result) != nil || !result.Ready {
+			return fmt.Errorf("host precheck failed for %s: %w", n.Instance, ErrOperation)
+		}
+	}
+	return nil
+}
+
 func (h SSHHost) Start(ctx context.Context, s upgrade.Step) (upgrade.OperationRef, error) {
 	op := upgrade.OperationRef{StepID: s.ID, HostCommandID: s.ID}
 	raw, e := json.Marshal(s)

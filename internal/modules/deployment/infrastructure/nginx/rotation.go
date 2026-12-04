@@ -13,6 +13,8 @@ import (
 	"time"
 )
 
+const nativeErrorLogDirectory = ".nginx-errors"
+
 func (p *Process) RotateLogs(ctx context.Context) error {
 	if e := ctx.Err(); e != nil {
 		return e
@@ -23,10 +25,11 @@ func (p *Process) RotateLogs(ctx context.Context) error {
 		return edge.ErrNotRunning
 	}
 	dir := filepath.Join(p.root, "logs")
-	rotated := []string{}
+	var rotated []string
+	var errorDirectory string
 	suffix := time.Now().UTC().Format("20060102T150405.000000000")
-	for _, name := range []string{"access", "error"} {
-		path := filepath.Join(dir, name+".log")
+	for _, kind := range []string{"access", "error"} {
+		path := filepath.Join(dir, kind+".log")
 		f, e := os.OpenFile(path, os.O_RDWR, 0600)
 		if errors.Is(e, os.ErrNotExist) {
 			continue
@@ -34,35 +37,50 @@ func (p *Process) RotateLogs(ctx context.Context) error {
 		if e != nil {
 			return e
 		}
-		e = f.Sync()
-		f.Close()
-		if e != nil {
+		info, e := f.Stat()
+		if e == nil && info.Size() != 0 {
+			e = f.Sync()
+		}
+		closeErr := f.Close()
+		if e = errors.Join(e, closeErr); e != nil {
 			return e
 		}
-		if e = os.Rename(path, filepath.Join(dir, fmt.Sprintf("%s.%s.log", name, suffix))); e != nil {
+		if info.Size() == 0 {
+			continue
+		}
+		segment := fmt.Sprintf("%s.%s.log", kind, suffix)
+		if kind == "error" {
+			// Error diagnostics stay local and outside the directory
+			// scanned by the access log ingestor.
+			errorDirectory = filepath.Join(dir, nativeErrorLogDirectory)
+			if e = os.Mkdir(errorDirectory, 0700); e != nil && !errors.Is(e, os.ErrExist) {
+				return e
+			}
+			entry, e := os.Lstat(errorDirectory)
+			if e != nil || !entry.IsDir() {
+				return errors.New("invalid native error log directory")
+			}
+			segment = filepath.Join(nativeErrorLogDirectory, segment)
+		}
+		if e = os.Rename(path, filepath.Join(dir, segment)); e != nil {
 			return e
 		}
-		rotated = append(rotated, fmt.Sprintf("%s.%s.log", name, suffix))
+		rotated = append(rotated, segment)
 		f, e = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if e != nil {
 			return e
 		}
-		e = f.Sync()
-		f.Close()
-		if e != nil {
+		if e = errors.Join(f.Sync(), f.Close()); e != nil {
 			return e
 		}
 	}
-	d, e := os.Open(dir)
-	if e != nil {
+	if len(rotated) == 0 {
+		return nil
+	}
+	if e := syncLogDirectories(dir, errorDirectory); e != nil {
 		return e
 	}
-	e = d.Sync()
-	d.Close()
-	if e != nil {
-		return e
-	}
-	if e = p.cmd.Process.Signal(syscall.SIGUSR1); e != nil {
+	if e := p.cmd.Process.Signal(syscall.SIGUSR1); e != nil {
 		return e
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -122,16 +140,7 @@ func (p *Process) RotateLogs(ctx context.Context) error {
 					return e
 				}
 			}
-			directory, e := os.Open(dir)
-			if e != nil {
-				return e
-			}
-			e = directory.Sync()
-			directory.Close()
-			if e != nil {
-				return e
-			}
-			return nil
+			return syncLogDirectories(dir, errorDirectory)
 		}
 		select {
 		case <-ctx.Done():
@@ -139,4 +148,20 @@ func (p *Process) RotateLogs(ctx context.Context) error {
 		case <-tick.C:
 		}
 	}
+}
+
+func syncLogDirectories(root, diagnostics string) error {
+	for _, path := range []string{diagnostics, root} {
+		if path == "" {
+			continue
+		}
+		directory, e := os.Open(path)
+		if e != nil {
+			return e
+		}
+		if e = errors.Join(directory.Sync(), directory.Close()); e != nil {
+			return e
+		}
+	}
+	return nil
 }

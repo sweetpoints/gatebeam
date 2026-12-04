@@ -123,6 +123,10 @@ func (x *Executor) Resume(ctx context.Context, id string, proof RecoveryProof) e
 	if (r.State != "paused" && r.State != "running") || r.Owner == x.ExecutorInstance || proof.PreviousExecutor != r.Owner || proof.Revision != r.Revision || proof.BatchID != id {
 		return ErrConflict
 	}
+	if proof.AbortPrecheck && (r.State != "paused" || r.Next != 0 || len(r.RecoverySteps) != 0 ||
+		r.Pending != nil && r.Pending.Kind != "precheck") {
+		return ErrInvalid
+	}
 	if r.Pending == nil && len(proof.Operations) != 0 || r.Pending != nil && len(proof.Operations) != 1 {
 		return ErrInvalid
 	}
@@ -141,8 +145,8 @@ func (x *Executor) Resume(ctx context.Context, id string, proof RecoveryProof) e
 			return ErrInvalid
 		}
 	}
-	// The adapter verifies the old execution VM is TERMINATED and all referenced
-	// provider/host operations have actually completed. No time-based takeover.
+	// The adapter fences the previous executor and reconciles its operations.
+	// Prechecks can be repeated because they only probe and cache images.
 	if e = x.Operations.VerifyRecovery(ctx, proof); e != nil {
 		if errors.Is(e, ErrFailed) && r.Pending != nil && r.Pending.Kind == "verify-api" && len(r.RecoverySteps) == 0 {
 			r.Owner = x.ExecutorInstance
@@ -154,11 +158,19 @@ func (x *Executor) Resume(ctx context.Context, id string, proof RecoveryProof) e
 		}
 		return errors.Join(ErrPaused, e)
 	}
+	if proof.AbortPrecheck {
+		r.Owner = x.ExecutorInstance
+		r.State = "rolled_back"
+		r.Pending, r.Operation = nil, nil
+		return x.save(ctx, &r)
+	}
 	if r.Pending != nil {
-		if e = x.Operations.Wait(ctx, proof.Operations[0]); e != nil {
-			return errors.Join(ErrPaused, e)
+		if r.Pending.Kind != "precheck" {
+			if e = x.Operations.Wait(ctx, proof.Operations[0]); e != nil {
+				return errors.Join(ErrPaused, e)
+			}
+			r.Next++
 		}
-		r.Next++
 		r.Pending = nil
 		r.Operation = nil
 	}

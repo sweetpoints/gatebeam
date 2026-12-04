@@ -80,14 +80,14 @@ func ExecuteDeployment(ctx context.Context, plan upgrade.Plan, config, executor,
 			return e
 		}
 		plan = r.Plan
-		if !plan.Request.EmptyIngress {
+		if !plan.Request.EmptyIngress && !proof.AbortPrecheck {
 			if e = verifyDeploymentCapacity(plan, upgrade.ValidateRecoveryCapacity); e != nil {
 				return e
 			}
 		}
 	}
 	checkIngress := func(context.Context) error { return nil }
-	if plan.Request.EmptyIngress {
+	if plan.Request.EmptyIngress && !proof.AbortPrecheck {
 		var release func()
 		checkIngress, release, e = store.LockEmptyIngress(ctx)
 		if e != nil {
@@ -157,7 +157,7 @@ func RunDeploymentHost(ctx context.Context, mode, value string) (any, error) {
 		return h.Status(ctx)
 	case "receipt":
 		return j.Receipt(value)
-	case "dispatch":
+	case "precheck", "dispatch":
 		raw, e := base64.RawURLEncoding.DecodeString(value)
 		if e != nil || len(raw) > 256<<10 {
 			return nil, upgrade.ErrInvalid
@@ -165,6 +165,17 @@ func RunDeploymentHost(ctx context.Context, mode, value string) (any, error) {
 		var s upgrade.Step
 		if json.Unmarshal(raw, &s) != nil {
 			return nil, upgrade.ErrInvalid
+		}
+		if mode == "precheck" {
+			if s.Kind != "precheck" {
+				return nil, upgrade.ErrInvalid
+			}
+			ctx, cancel := context.WithTimeout(ctx, operations.OperationObservationTimeout)
+			defer cancel()
+			if e = h.Execute(ctx, s); e != nil {
+				return nil, e
+			}
+			return map[string]bool{"Ready": true}, nil
 		}
 		if e = j.Dispatch(ctx, s); e != nil {
 			return nil, e

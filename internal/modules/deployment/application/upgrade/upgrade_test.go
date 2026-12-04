@@ -172,6 +172,59 @@ func TestPausedExecutorRequiresFencingProof(t *testing.T) {
 	}
 }
 
+func TestFailedPrecheckCanBeRetriedOrAbortedAfterFencing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		abort bool
+		state string
+	}{
+		{"retry", false, "completed"},
+		{"abort", true, "rolled_back"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request, inventory := fixture()
+			plan, err := BuildPlan(request, inventory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := NewMemoryStore()
+			operations := &fakeOps{fail: "precheck"}
+			previous := Executor{Store: store, Operations: operations, ExecutorInstance: request.ExecutorInstance}
+			if err := previous.Run(t.Context(), plan); !errors.Is(err, ErrPaused) {
+				t.Fatalf("expected an older journal with a pending precheck: %v", err)
+			}
+			run, err := store.Load(t.Context(), plan.ID)
+			if err != nil || run.Pending == nil || run.Pending.Kind != "precheck" {
+				t.Fatalf("missing precheck record: %v", err)
+			}
+			proof := RecoveryProof{
+				BatchID: plan.ID, PreviousExecutor: run.Owner, Revision: run.Revision, AbortPrecheck: tc.abort,
+				Operations: []OperationRef{{StepID: run.Pending.ID, HostCommandID: run.Pending.ID}},
+			}
+			next := Executor{Store: store, Operations: operations, ExecutorInstance: "projects/owned/zones/us-west1-c/instances/operator-next"}
+			operations.recoveryErr = errors.New("old executor not fenced")
+			if err := next.Resume(t.Context(), plan.ID, proof); err == nil || len(operations.calls) != 1 {
+				t.Fatalf("unfenced precheck recovery: %v", err)
+			}
+			operations.recoveryErr = nil
+			operations.fail = ""
+			if err := next.Resume(t.Context(), plan.ID, proof); err != nil {
+				t.Fatal(err)
+			}
+			run, err = store.Load(t.Context(), plan.ID)
+			if err != nil || run.State != tc.state || run.Pending != nil {
+				t.Fatalf("unexpected terminal state %q: %v", run.State, err)
+			}
+			if tc.abort && len(operations.calls) != 1 {
+				t.Fatal("aborted precheck emitted additional operations")
+			}
+			if !tc.abort && (len(operations.calls) < 2 || operations.calls[1].Kind != "precheck") {
+				t.Fatal("recovered precheck was skipped")
+			}
+		})
+	}
+}
+
 type memoryStore struct{ runs map[string]Run }
 
 func NewMemoryStore() *memoryStore { return &memoryStore{runs: map[string]Run{}} }
