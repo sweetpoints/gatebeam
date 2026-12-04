@@ -49,7 +49,13 @@ func (h LocalHost) command(ctx context.Context, args ...string) ([]byte, error) 
 }
 func (h LocalHost) compose(ctx context.Context, args ...string) ([]byte, error) {
 	n := h.Configuration.Node
-	return h.command(ctx, append([]string{"compose", "--env-file", n.EnvironmentFile, "-p", n.StoragePrefix, "-f", n.ComposeFile}, args...)...)
+	command := append([]string{"compose", "--env-file", n.EnvironmentFile, "-p", n.StoragePrefix, "-f", n.ComposeFile}, args...)
+	if h.Runner == nil && len(args) > 0 && args[0] == "up" {
+		// Recreate can legitimately take longer than the 25-second probe
+		// budget while old containers observe their configured stop grace.
+		return (ExecRunner{Timeout: OperationObservationTimeout - 30*time.Second}).Run(ctx, "docker", command...)
+	}
+	return h.command(ctx, command...)
 }
 func (h LocalHost) snapshot(ctx context.Context, role string) (lifecycle.Snapshot, error) {
 	var out lifecycle.Snapshot

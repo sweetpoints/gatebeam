@@ -20,6 +20,48 @@ import (
 	"time"
 )
 
+func TestDisabledSiteColdRestartKeepsConfirmedArtifactRecord(t *testing.T) {
+	snapshot, rt, _, _ := revocationFixture(t)
+	snapshot.Sites[0].Config.Enabled = false
+	snapshot.Targets = nil
+	rt.Materials = nil
+	artifact, err := (nginx.Compiler{}).Compile(snapshot, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := domain.NodeRef{ID: "11111111-1111-4111-8111-111111111111", Epoch: 1}
+	manifest := domain.BootManifest{Format: 1, Node: node, ArtifactID: artifact.ID,
+		Version: snapshot.Version + "/" + rt.Generation, Generation: rt.Generation,
+		AuthorizationID: snapshot.Version, CreatedAt: rt.Now}
+	bundle := edge.BootBundle{Manifest: manifest, Plan: edge.Plan{Snapshot: snapshot, Runtime: rt}, Files: artifact.Files}
+	store, err := storefs.New(filepath.Join(t.TempDir(), "runtime"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if err := store.StageConfirmed(ctx, bundle); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Confirm(ctx, edge.BootEvidence{Node: node, ArtifactID: artifact.ID, Version: manifest.Version,
+		Generation: manifest.Generation, VerifiedAt: rt.Now}); err != nil {
+		t.Fatal(err)
+	}
+	confirmed, err := store.LoadConfirmed(ctx, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := (nginx.BootPolicy{}).Prepare(ctx, confirmed, rt.Now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StageConfirmed(ctx, prepared); err != nil {
+		t.Fatalf("unchanged Nginx bytes conflict with their confirmed record: %v", err)
+	}
+	if prepared.Manifest.ArtifactID != artifact.ID || len(prepared.Plan.Snapshot.Sites) != 1 {
+		t.Fatal("cold start did not retain the original confirmed artifact and metadata")
+	}
+}
+
 func TestBootClockAndMaterialExpiry(t *testing.T) {
 	s, r, ca, key := revocationFixture(t)
 	leaf := func(name string, serial int64, until time.Time) edge.Material {
