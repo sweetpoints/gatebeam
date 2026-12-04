@@ -26,7 +26,10 @@ func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 	return b, nil
 }
 
-type SSHHost struct{ Runner CommandRunner }
+type SSHHost struct {
+	Runner     CommandRunner
+	ThroughIAP bool
+}
 
 func (h SSHHost) call(ctx context.Context, n domain.NodeDeployment, flag, value string, out any) error {
 	if n.Validate() != nil || !strings.HasPrefix(flag, "--") {
@@ -38,7 +41,11 @@ func (h SSHHost) call(ctx context.Context, n domain.NodeDeployment, flag, value 
 		runner = ExecRunner{}
 	}
 	command := "sudo -n /usr/local/bin/gatebeam-deploy-host " + flag + " " + value
-	raw, e := runner.Run(ctx, "gcloud", "compute", "ssh", parts[5], "--project="+parts[1], "--zone="+parts[3], "--internal-ip", "--strict-host-key-checking=yes", "--quiet", "--command="+command)
+	route := "--internal-ip"
+	if h.ThroughIAP {
+		route = "--tunnel-through-iap"
+	}
+	raw, e := runner.Run(ctx, "gcloud", "compute", "ssh", parts[5], "--project="+parts[1], "--zone="+parts[3], route, "--strict-host-key-checking=yes", "--quiet", "--command="+command)
 	if e != nil || json.Unmarshal(raw, out) != nil {
 		return ErrOperation
 	}

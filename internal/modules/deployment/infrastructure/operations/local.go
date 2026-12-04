@@ -253,7 +253,7 @@ func (h LocalHost) verifyTLS(ctx context.Context, kind string) error {
 	}
 	return nil
 }
-func (h LocalHost) verify(ctx context.Context, kind string, images map[string]string, id string) error {
+func (h LocalHost) verify(ctx context.Context, kind string, images map[string]string, id string, emptyIngress bool) error {
 	ctx, cancel := context.WithTimeout(ctx, VerificationTimeout)
 	defer cancel()
 	for {
@@ -274,6 +274,9 @@ func (h LocalHost) verify(ctx context.Context, kind string, images map[string]st
 				if e != nil || strings.TrimSpace(string(actual)) != want {
 					return ErrOperation
 				}
+			}
+			if emptyIngress {
+				return h.emptyIngressCanary(ctx, kind)
 			}
 			return h.functionalCanary(ctx, kind, id)
 		}
@@ -343,11 +346,13 @@ func (h LocalHost) Execute(ctx context.Context, s upgrade.Step) error {
 	}
 	switch s.Kind {
 	case "precheck", "recovery-check":
-		if _, e := h.canarySpec(); e != nil {
-			return e
-		}
-		if e := h.checkCapacityLimits(ctx, s.Capacity); e != nil {
-			return e
+		if !s.EmptyIngress {
+			if _, e := h.canarySpec(); e != nil {
+				return e
+			}
+			if e := h.checkCapacityLimits(ctx, s.Capacity); e != nil {
+				return e
+			}
 		}
 		plan, e := provisioning.BuildVolumes(h.Configuration.Node, h.Configuration.StorageRoot)
 		if e != nil {
@@ -383,7 +388,15 @@ func (h LocalHost) Execute(ctx context.Context, s upgrade.Step) error {
 			}
 		}
 		if s.Kind == "precheck" {
-			if e = h.functionalCanary(ctx, "verify-public", s.ID); e != nil {
+			if s.EmptyIngress {
+				if e = h.verifyTLS(ctx, "verify-public"); e != nil {
+					return e
+				}
+				e = h.emptyIngressCanary(ctx, "verify-public")
+			} else {
+				e = h.functionalCanary(ctx, "verify-public", s.ID)
+			}
+			if e != nil {
 				return e
 			}
 			if e = h.statusCanary(ctx); e != nil {
@@ -490,11 +503,11 @@ func (h LocalHost) Execute(ctx context.Context, s upgrade.Step) error {
 	case "update":
 		return h.update(ctx, s)
 	case "verify-api", "verify-private", "verify-public":
-		return h.verify(ctx, s.Kind, s.Images, s.ID)
+		return h.verify(ctx, s.Kind, s.Images, s.ID, s.EmptyIngress)
 	case "observe":
 		end := time.Now().Add(time.Duration(s.Seconds) * time.Second)
 		for time.Now().Before(end) {
-			if e := h.verify(ctx, "verify-public", s.Images, s.ID); e != nil {
+			if e := h.verify(ctx, "verify-public", s.Images, s.ID, s.EmptyIngress); e != nil {
 				return e
 			}
 			select {

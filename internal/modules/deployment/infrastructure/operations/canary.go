@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"gatebeam/internal/modules/deployment/domain"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ocsp"
@@ -125,6 +126,41 @@ func (h LocalHost) canaryClient(host, port string, roots []byte, pair *tls.Certi
 		return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, network, address)
 	}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, nil
 }
+func (h LocalHost) emptyIngressCanary(ctx context.Context, kind string) error {
+	switch kind {
+	case "verify-api":
+		return h.control(ctx, "background-jobs", "/capabilities/verify", struct{}{}, nil)
+	case "verify-private":
+		return h.statusCanary(ctx)
+	case "verify-public":
+		dialer := &net.Dialer{Timeout: time.Second}
+		client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}}
+		addr := h.Configuration.Node.PrivateAddress
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(addr, "80")+"/", nil)
+		if err != nil {
+			return ErrOperation
+		}
+		result, err := client.Do(request)
+		if result != nil {
+			result.Body.Close()
+		}
+		if !errors.Is(err, io.EOF) {
+			return ErrOperation
+		}
+		conn, err := (&tls.Dialer{NetDialer: dialer, Config: &tls.Config{ServerName: "gatebeam-unassigned.invalid", MinVersion: tls.VersionTLS12}}).DialContext(ctx, "tcp", net.JoinHostPort(addr, "443"))
+		if conn != nil {
+			conn.Close()
+		}
+		var remote *net.OpError
+		if !errors.As(err, &remote) || remote.Op != "remote error" || remote.Err.Error() != "tls: unrecognized name" {
+			return ErrOperation
+		}
+		return nil
+	default:
+		return ErrOperation
+	}
+}
+
 func (h LocalHost) functionalCanary(ctx context.Context, kind, id string) error {
 	spec, e := h.canarySpec()
 	if e != nil {

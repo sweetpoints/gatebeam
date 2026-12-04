@@ -253,6 +253,9 @@ func (c Cloud) CheckInventory(ctx context.Context, nodes []domain.NodeDeployment
 		return ErrOperation
 	}
 	for _, entry := range []struct{ path, scheme string }{{nodes[0].PublicBackend, "EXTERNAL"}, {nodes[0].PrivateBackend, "INTERNAL"}} {
+		if entry.path == "" {
+			continue
+		}
 		var v struct {
 			Protocol, LoadBalancingScheme string
 			Backends                      []map[string]any

@@ -49,7 +49,7 @@ func Compensation(p Plan, nodeID string) ([]Step, error) {
 	n := nodes[index]
 	steps := []Step{}
 	add := func(kind string, images map[string]string, seconds int) {
-		steps = append(steps, Step{Capacity: p.Inventory.Capacity, ID: fmt.Sprintf("%s-%03d", p.ID, 500+index*100+len(steps)), Kind: kind, Node: n.Node, Targets: nodes, Images: images, Seconds: seconds})
+		steps = append(steps, Step{EmptyIngress: p.Request.EmptyIngress, Capacity: p.Inventory.Capacity, ID: fmt.Sprintf("%s-%03d", p.ID, 500+index*100+len(steps)), Kind: kind, Node: n.Node, Targets: nodes, Images: images, Seconds: seconds})
 	}
 	add("recovery-check", old, 0)
 	add("approve-images", old, 0)
@@ -57,7 +57,9 @@ func Compensation(p Plan, nodeID string) ([]Step, error) {
 	add("verify-api", old, 0)
 	add("management-restore", nil, 0)
 	add("verify-private", old, 0)
-	add("private-add", nil, 0)
+	if n.PrivateBackend != "" {
+		add("private-add", nil, 0)
+	}
 	add("verify-public", old, 0)
 	add("public-add", nil, 0)
 	observe := p.Request.ObserveSeconds
@@ -81,7 +83,13 @@ func DrainRestoration(p Plan, blockedID string) ([]Step, error) {
 		case "private-remove":
 			public = true
 		case "drain":
-			public, private = true, true
+			public = true
+			for _, node := range blocked.Targets {
+				if node.Node == blocked.Node {
+					private = node.PrivateBackend != ""
+					break
+				}
+			}
 		default:
 			return nil, ErrInvalid
 		}
@@ -96,7 +104,8 @@ func DrainRestoration(p Plan, blockedID string) ([]Step, error) {
 		steps := make([]Step, 0, len(kinds))
 		for i, kind := range kinds {
 			steps = append(steps, Step{
-				ID: fmt.Sprintf("%s-%04d", p.ID, 4000+index*10+i), Kind: kind,
+				EmptyIngress: p.Request.EmptyIngress,
+				ID:           fmt.Sprintf("%s-%04d", p.ID, 4000+index*10+i), Kind: kind,
 				Node: blocked.Node, Targets: blocked.Targets,
 			})
 		}

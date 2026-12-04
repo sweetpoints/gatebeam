@@ -171,3 +171,18 @@ func TestImageRestrictionAppliesToRollbackAndObservedRejoin(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalRecoveryRequiresHeldJournalFence(t *testing.T) {
+	plan := upgrade.Plan{ID: "33333333-3333-4333-8333-333333333333"}
+	proof := upgrade.RecoveryProof{
+		BatchID: plan.ID, PreviousExecutor: "local/11111111-1111-4111-8111-111111111111",
+	}
+	a := Adapter{Plan: plan}
+	if err := a.VerifyRecovery(t.Context(), proof); err == nil {
+		t.Fatal("local owner was considered fenced without owning the journal")
+	}
+	a.LocalFence = true
+	if err := a.VerifyRecovery(t.Context(), proof); err != nil {
+		t.Fatal(err)
+	}
+}

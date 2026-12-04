@@ -50,7 +50,7 @@ func (n NodeDeployment) Validate() error {
 	}
 	own, e := netip.ParseAddr(n.PrivateAddress)
 	peer, pe := netip.ParseAddr(n.PeerAddress)
-	if !n.Node.Valid() || e != nil || !own.IsPrivate() || n.PeerAddress != "" && (pe != nil || !peer.IsPrivate() || own == peer) || !instanceRef.MatchString(n.Instance) || !groupRef.MatchString(n.InstanceGroup) || !backendRef.MatchString(n.PublicBackend) || !backendRef.MatchString(n.PrivateBackend) || !operatorFile(n.ComposeFile) || !operatorFile(n.EnvironmentFile) || !storageName.MatchString(n.StoragePrefix) || len(n.Roles) != len(NodeRoleNames()) {
+	if !n.Node.Valid() || e != nil || !own.IsPrivate() || n.PeerAddress != "" && (pe != nil || !peer.IsPrivate() || own == peer) || !instanceRef.MatchString(n.Instance) || !groupRef.MatchString(n.InstanceGroup) || !backendRef.MatchString(n.PublicBackend) || (n.PrivateBackend != "" && !backendRef.MatchString(n.PrivateBackend)) || !operatorFile(n.ComposeFile) || !operatorFile(n.EnvironmentFile) || !storageName.MatchString(n.StoragePrefix) || len(n.Roles) != len(NodeRoleNames()) {
 		return ErrInvalid
 	}
 	ports := map[int]bool{}
