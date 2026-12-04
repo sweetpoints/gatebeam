@@ -35,6 +35,7 @@ export interface SiteConfig {
         mode: string;
         trusted_proxy_networks: string[];
         require_origin_pull: boolean;
+        origin_pull_common_name?: string;
     };
     entry_certificate?: MaterialRef;
     client_verification: {

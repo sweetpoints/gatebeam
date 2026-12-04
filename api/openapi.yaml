@@ -1924,7 +1924,7 @@ components:
           properties:
             mode:
               type: "string"
-              enum: ["off", "proxied"]
+              enum: ["off", "proxied", "proxied_identity"]
             trusted_proxy_networks:
               type: "array"
               items:
@@ -1932,6 +1932,11 @@ components:
               maxItems: 1000
             require_origin_pull:
               type: "boolean"
+            origin_pull_common_name:
+              type: "string"
+              minLength: 1
+              maxLength: 64
+              description: Exact common name in a CN-only certificate subject. Required in proxied_identity mode.
         entry_certificate:
           "$ref": "#/components/schemas/IngressMaterialRef"
         client_verification:

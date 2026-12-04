@@ -32,6 +32,11 @@ async function save() {
     value.access.deny = value.access.deny.map(v => v.trim()).filter(Boolean);
     value.access.deny_paths = value.access.deny_paths.map(v => v.trim()).filter(Boolean);
     value.cloudflare.trusted_proxy_networks = value.cloudflare.trusted_proxy_networks.map(v => v.trim()).filter(Boolean);
+    if (value.cloudflare.mode === 'proxied_identity') {
+        value.cloudflare.require_origin_pull = true;
+    } else {
+        delete value.cloudflare.origin_pull_common_name;
+    }
     let ownedID = siteID;
     const owns = () => generation === editGeneration && id.value === ownedID;
     await perform(async () => {
@@ -197,9 +202,12 @@ onMounted(() => void perform(load));
 <label>Cloudflare 模式<select v-model="config.cloudflare.mode">
 <option value="off">off</option>
 <option value="proxied">proxied</option>
+<option value="proxied_identity">代理并校验业务回源证书身份</option>
 </select>
 </label>
-<label class="check">
+<label v-if="config.cloudflare.mode === 'proxied_identity'">回源客户端证书 CN<input v-model.trim="config.cloudflare.origin_pull_common_name" maxlength="64" required>
+</label>
+<label v-else class="check">
 <input v-model="config.cloudflare.require_origin_pull" type="checkbox">要求 Authenticated Origin Pull</label>
 <label>可信代理网络<textarea :value="config.cloudflare.trusted_proxy_networks.join('\n')" @input="config.cloudflare.trusted_proxy_networks=lines(($event.target as HTMLTextAreaElement).value)"/>
 </label>

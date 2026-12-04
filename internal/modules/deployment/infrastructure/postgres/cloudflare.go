@@ -52,7 +52,7 @@ func (r *Runtime) SaveCloudflare(ctx context.Context, v edge.CloudflareSet) erro
 func (r *Runtime) BindCloudflareWithin(sc transaction.Scope, s app.Snapshot, state edge.RuntimeState) (edge.RuntimeState, error) {
 	needed := false
 	for _, site := range s.Sites {
-		if site.Config.Enabled && site.Config.Cloudflare.Mode == "proxied" {
+		if site.Config.Enabled && site.Config.Cloudflare.Proxied() {
 			needed = true
 		}
 	}

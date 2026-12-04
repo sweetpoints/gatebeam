@@ -68,7 +68,7 @@ func (s *Source) ReadWithin(sc transaction.Scope, snapshot app.Snapshot) (edge.R
 		return edge.RuntimeState{}, domain.ErrUnavailable
 	}
 	for _, site := range snapshot.Sites {
-		if s.Cloudflare == nil && site.Config.Cloudflare.Mode == "proxied" {
+		if s.Cloudflare == nil && site.Config.Cloudflare.Proxied() {
 			return edge.RuntimeState{}, domain.ErrUnavailable
 		}
 	}

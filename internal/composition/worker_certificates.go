@@ -63,7 +63,7 @@ func runMaterialWorker(ctx context.Context, cfg bootstrap.Config, p *pgxpool.Poo
 			needed := false
 			if e == nil {
 				for _, site := range snapshot.Sites {
-					if site.Config.Enabled && site.Config.Cloudflare.Mode == "proxied" {
+					if site.Config.Enabled && site.Config.Cloudflare.Proxied() {
 						needed = true
 					}
 				}
