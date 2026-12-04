@@ -23,6 +23,7 @@ type config struct {
 	RootFile                string   `json:"root_file"`
 	SignerFile              string   `json:"signer_file"`
 	IdentityFile            string   `json:"identity_file"`
+	ContinuityFile          string   `json:"revocation_continuity_file"`
 	RootCRLFile             string   `json:"root_crl_file"`
 	RootOCSPCertificateFile string   `json:"root_ocsp_certificate_file"`
 	RootOCSPSignerFile      string   `json:"root_ocsp_signer_file"`

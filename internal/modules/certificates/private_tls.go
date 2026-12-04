@@ -23,9 +23,10 @@ import (
 type PrivateHTTPChallenges = acmeclient.HTTPChallenges
 
 type PrivateTLSRequest struct {
-	Origin, Email, KeyID, HMAC, Purpose string
-	Names                               []string
-	PrivateKey, TransportTrust          []byte
+	Origin, Email, KeyID, HMAC, Purpose     string
+	Names                                   []string
+	PrivateKey, TransportTrust, IssuedTrust []byte
+	IncludeCommonName                       bool
 }
 type privateTLSCredentials struct {
 	label string
@@ -92,7 +93,7 @@ func ObtainPrivateTLS(ctx context.Context, r PrivateTLSRequest, challenges acmec
 	transport := hc.Transport.(*http.Transport).Clone()
 	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
 	hc.Transport = transport
-	client := &acmeclient.Client{Secrets: credentials, HTTPChallenges: challenges, InternalOrigin: r.Origin, InternalHTTPClient: hc, PrivateKey: signer}
+	client := &acmeclient.Client{Secrets: credentials, HTTPChallenges: challenges, InternalOrigin: r.Origin, InternalHTTPClient: hc, PrivateKey: signer, IncludeCommonName: r.IncludeCommonName}
 	stage = "acme"
 	issued, e := client.Obtain(ctx, app.Work{Spec: app.Record{Resource: app.Resource{ID: uuid.NewString(), Kind: "spec", Revision: 1, Body: spec}}, Account: app.Record{Resource: app.Resource{ID: id, Kind: "account", Revision: 1, Body: account}}, Token: uuid.NewString()})
 	if e != nil {
@@ -119,6 +120,12 @@ func ObtainPrivateTLS(ctx context.Context, r PrivateTLSRequest, challenges acmec
 	stage = "issued-chain"
 	for _, name := range r.Names {
 		if leaf.VerifyHostname(name) != nil {
+			return nil, acmeclient.ErrACME
+		}
+	}
+	if len(r.IssuedTrust) != 0 {
+		roots = x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(r.IssuedTrust) {
 			return nil, acmeclient.ErrACME
 		}
 	}

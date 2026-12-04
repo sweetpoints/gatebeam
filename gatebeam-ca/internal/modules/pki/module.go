@@ -22,6 +22,7 @@ import (
 	platformpg "gatebeam-ca/internal/platform/postgres"
 	"gatebeam-ca/internal/platform/secrets"
 	"gatebeam-ca/internal/platform/transaction"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"net/http"
 	"net/url"
@@ -35,7 +36,7 @@ type Config struct {
 	ValidationNetworks, ValidationDenyNetworks  []string
 	Origin, IdentityFile                        string
 	RootOCSPCertificateFile, RootOCSPSignerFile string
-	StatusOrigin, RootCRLFile                   string
+	StatusOrigin, RootCRLFile, ContinuityFile   string
 }
 type Server struct {
 	handler     http.Handler
@@ -74,6 +75,12 @@ func NewServer(cfg Config, db *pgxpool.Pool, issuer pkicrypto.Issuer) (*Server, 
 	issuer.StatusOrigin = cfg.StatusOrigin
 	tx := platformpg.NewRunner(db)
 	repo := pkipg.New()
+	if cfg.ContinuityFile != "" {
+		repo, e = pkipg.NewWithContinuity(cfg.ContinuityFile)
+		if e != nil {
+			return nil, e
+		}
+	}
 	validator, e := http01.New(cfg.ValidationNetworks, cfg.ValidationDenyNetworks)
 	if e != nil {
 		return nil, e
@@ -145,8 +152,46 @@ func issuerPolicies(cfg Config) map[domain.Usage]domain.Policy {
 }
 
 // NewRevocations composes only authoritative management state and audit.
-func NewRevocations(db *pgxpool.Pool, security application.SecurityAction) *statusapp.Management {
-	return statusapp.NewManagement(security, pkipg.New(), audit.New(), pkicrypto.Random{}, nil)
+func NewRevocations(security application.SecurityAction, continuityFile string) (*statusapp.Management, error) {
+	repo, err := pkipg.NewWithContinuity(continuityFile)
+	if err != nil {
+		return nil, err
+	}
+	return statusapp.NewManagement(security, repo, audit.New(), pkicrypto.Random{}, nil), nil
+}
+
+func CheckContinuity(ctx context.Context, db *pgxpool.Pool, path string) error {
+	repo, err := pkipg.NewWithContinuity(path)
+	if err != nil {
+		return err
+	}
+	return platformpg.NewRunner(db).Within(ctx, repo.CheckContinuity)
+}
+
+func InitializeContinuity(ctx context.Context, db *pgxpool.Pool, path string) error {
+	repo, err := pkipg.NewWithContinuity(path)
+	if err != nil {
+		return err
+	}
+	return platformpg.NewRunner(db).Within(ctx, repo.InitializeContinuity)
+}
+
+func QuarantineRecovery(ctx context.Context, db *pgxpool.Pool, name string) error {
+	return platformpg.NewRunner(db).Within(ctx, func(sc transaction.Scope) error {
+		if err := platformpg.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
+			var database string
+			if err := tx.QueryRow(ctx, "SELECT current_database()").Scan(&database); err != nil {
+				return err
+			}
+			if name == "" || database != name {
+				return errors.New("recovery target database does not match")
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return application.RecoverWithin(sc, pkipg.New())
+	})
 }
 
 // RegisterStatus records only offline-authorized public root/delegate/issuer

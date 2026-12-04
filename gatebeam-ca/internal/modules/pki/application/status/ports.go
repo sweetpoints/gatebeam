@@ -28,6 +28,7 @@ type Owner struct {
 	Names                                      []string
 }
 type Repository interface {
+	CheckContinuity(transaction.Scope) error
 	Owner(transaction.Scope, domain.IssuerID, domain.Serial) (Owner, error)
 	Principal(transaction.Scope, string) (domain.Principal, error)
 	Account(transaction.Scope, string, string) (domain.Account, error)
@@ -74,6 +75,9 @@ func (s *Service) OCSP(ctx context.Context, id CertID) ([]byte, error) {
 	}
 	var out []byte
 	e = s.tx.Within(ctx, func(sc transaction.Scope) error {
+		if err := s.repo.CheckContinuity(sc); err != nil {
+			return err
+		}
 		r, e := s.repo.Status(sc, issuer, id.Serial)
 		if e != nil {
 			return e

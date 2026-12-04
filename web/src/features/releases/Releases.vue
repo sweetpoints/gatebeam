@@ -12,14 +12,14 @@ const busy = computed(() => actionBusy.value || pendingLists.value > 0);
 let requestOwner = 0, listOwner = 0, disposed = false, polling = false;
 let timer: ReturnType<typeof setInterval> | undefined;
 const activeStates = ['queued', 'preparing', 'validated', 'applying', 'verifying', 'restoring'];
-const stateText: Record<string, string> = { prepared: '候选已准备，尚未排队', queued: '已排队，尚未确认生效', preparing: '正在准备', validated: '原生配置校验通过', applying: '正在切换入口', verifying: '正在实测', succeeded: '已验证成功', failed: '发布失败，恢复未获确认', restoring: '正在恢复，尚未确认', restored: '发布失败，已验证恢复', restore_failed: '发布失败，恢复失败' };
+const stateText: Record<string, string> = { prepared: '候选已准备，尚未排队', queued: '已排队，尚未确认生效', preparing: '正在准备', validated: '原生配置校验通过', applying: '正在切换入口', verifying: '正在实测', succeeded: '配置加载已确认', failed: '发布失败，恢复未获确认', restoring: '正在恢复，尚未确认', restored: '发布失败，已验证恢复', restore_failed: '发布失败，恢复失败' };
 const nodeIdentityText: Record<string,string> = {active:'有效',quarantined:'已隔离',revoked:'已撤销',stale:'旧代次',disabled:'已移出入口'};
-const nodeResultText: Record<string,string> = {waiting:'等待实际结果',succeeded:'已验证成功',failed:'执行失败',restored:'执行失败，已恢复',restore_failed:'执行失败，恢复失败',restricted:'已按本地安全状态收紧，等待对账'};
+const nodeResultText: Record<string,string> = {waiting:'等待实际结果',succeeded:'配置加载已确认',failed:'执行失败',restored:'执行失败，已恢复',restore_failed:'执行失败，恢复失败',restricted:'已按本地安全状态收紧，等待对账'};
 function releaseState(value: Candidate) {
     const progress=value.node_progress;
     if (!progress) return stateText[value.state]||'未知状态：'+value.state;
     if (progress.degraded) return '节点状态已降级，不能确认全部入口生效';
-    if (progress.complete) return '全部目标节点已验证成功';
+    if (progress.complete) return '全部目标节点已确认配置加载';
     if (progress.state==='partial_success') return '部分成功，仍有入口未确认生效';
     if (progress.state==='failed') return '所有目标节点执行失败';
     return '等待目标节点逐一确认';
@@ -181,6 +181,9 @@ onUnmounted(() => { disposed = true; requestOwner++; acknowledgment.value = unde
 </table>
 </div>
 <p data-testid="release-state" role="status">{{releaseState(candidate)}}。{{candidate.effective?'此发布是当前数据库确认的版本；实时可达性需独立探测。':'此发布不是当前数据库确认的版本；历史执行结果见发布状态，实时可达性需独立探测。'}}<span v-if="['failed','restore_failed','restored'].includes(candidate.state)&&(!candidate.execution||candidate.execution.cause==='unavailable')"> 失败原因不可用，服务端未提供可核验的具体原因。</span>
+</p>
+<p v-if="candidate.state==='succeeded'||candidate.node_progress?.complete" data-testid="business-verification">
+{{!candidate.node_progress&&candidate.execution?.route_verification?.business_verified?'所列业务路由已验证':'未确认全部业务路由，请核对实际入口。'}}
 </p>
 <section v-if="candidate.node_progress" data-testid="node-release-progress">
 <p>节点确认：{{candidate.node_progress.succeeded}} / {{candidate.node_progress.expected}}；执行失败 {{candidate.node_progress.failed}}。<span v-if="candidate.node_progress.degraded">存在已隔离、撤销或代次不匹配的节点，不能据此确认全部入口。</span></p>

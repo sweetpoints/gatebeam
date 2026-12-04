@@ -59,6 +59,9 @@ func serve(ctx context.Context, c config) error {
 	if err := pki.CheckCARole(startup, db); err != nil {
 		return err
 	}
+	if err := pki.CheckContinuity(startup, db, c.ContinuityFile); err != nil {
+		return err
+	}
 	deny := append([]string(nil), c.ValidationDenyNetworks...)
 	for _, bind := range []netip.AddrPort{addr, statusAddr} {
 		ip := bind.Addr().Unmap()
@@ -67,7 +70,7 @@ func serve(ctx context.Context, c config) error {
 	ca, err := pki.NewServer(pki.Config{
 		Recipients: c.Recipients, ServerNames: c.ServerNames, ClientNames: c.ClientNames,
 		Origin: c.Origin, IdentityFile: c.IdentityFile, StatusOrigin: c.StatusOrigin,
-		RootCRLFile: c.RootCRLFile, RootOCSPCertificateFile: c.RootOCSPCertificateFile,
+		RootCRLFile: c.RootCRLFile, ContinuityFile: c.ContinuityFile, RootOCSPCertificateFile: c.RootOCSPCertificateFile,
 		RootOCSPSignerFile: c.RootOCSPSignerFile,
 		ValidationNetworks: c.ValidationNetworks, ValidationDenyNetworks: deny,
 	}, db, issuer)
@@ -97,7 +100,7 @@ func serve(ctx context.Context, c config) error {
 	defer statusListener.Close()
 
 	acme := newHTTPServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if rootStatus.CheckIssuer(r.Context(), issuer.Certificate) != nil {
+		if rootStatus.CheckIssuer(r.Context(), issuer.Certificate) != nil || pki.CheckContinuity(r.Context(), db, c.ContinuityFile) != nil {
 			http.Error(w, "issuer unavailable", http.StatusServiceUnavailable)
 			return
 		}

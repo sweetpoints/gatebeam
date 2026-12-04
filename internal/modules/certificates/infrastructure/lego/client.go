@@ -28,6 +28,7 @@ var ErrACME = errors.New("configured ACME issuer operation failed")
 
 type Client struct {
 	PrivateKey         crypto.Signer
+	IncludeCommonName  bool
 	HTTPChallenges     HTTPChallenges
 	Journal            app.ChallengeJournal
 	Secrets            app.Secrets
@@ -165,7 +166,7 @@ func (c *Client) Obtain(ctx context.Context, w app.Work) (app.Issuance, error) {
 	if e != nil {
 		return app.Issuance{}, ErrACME
 	}
-	v, e := client.Certificate.Obtain(ctx, certificate.ObtainRequest{PrivateKey: c.PrivateKey, Domains: spec.Names, KeyType: certcrypto.EC256, Bundle: true})
+	v, e := client.Certificate.Obtain(ctx, certificate.ObtainRequest{PrivateKey: c.PrivateKey, Domains: spec.Names, KeyType: certcrypto.EC256, Bundle: true, EnableCommonName: c.IncludeCommonName})
 	if e != nil {
 		return app.Issuance{}, ErrACME
 	}

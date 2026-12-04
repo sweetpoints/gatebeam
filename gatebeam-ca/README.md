@@ -69,6 +69,40 @@ host. Install the prebuilt CA binary or run the separately published
 `gatebeam-ca` image with the same configuration and CA-owned database.
 Grant the gateway only network access to the private protocol listeners.
 
+## Preserve revocation continuity
+
+Put `revocation_continuity_file` in a private 0700 state directory outside
+PostgreSQL backup and restore storage. The systemd example creates
+`/var/lib/gatebeam-ca`; when running the image, mount that directory separately
+as writable state owned by the CA service user. Keep the checkpoint through
+container replacements. Set the same path for serving and operator revocation.
+Run initialization once as the CA OS user after migrations, against the fresh
+or independently validated current CA database:
+
+```sh
+gatebeam-ca initialize-continuity -database-file /secure/ca-runtime.dsn \
+  -continuity-file /var/lib/gatebeam-ca/revocations
+```
+
+A missing, mismatched or rolled-back checkpoint prevents online status signing
+and issuance. Initialization cannot replace an existing checkpoint. The
+checkpoint is durably advanced before committing a revocation. An interrupted
+write or unconfirmed commit must be investigated before the CA is restarted.
+
+Restore copied database data into an isolated database without pointing the
+live CA at it. If authoritative revocation continuity cannot be established,
+quarantine the restore before activating any replacement authority:
+
+```sh
+gatebeam-ca quarantine-restore -database-file /secure/isolated-recovery.dsn \
+  -restored-database ca_recovery
+```
+
+Quarantine permanently disables restored enrollment and issuer authority.
+Establish fresh authority and fresh continuity state before activation. The
+Gatebeam control-plane backup excludes the separate CA database and cannot
+restore this state.
+
 ## Enroll and revoke
 
 Set up [the administrator configuration](examples/admin.json) with the public

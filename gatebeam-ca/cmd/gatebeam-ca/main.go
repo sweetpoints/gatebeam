@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"gatebeam-ca/internal/modules/pki"
 	"gatebeam-ca/internal/modules/pki/application"
@@ -29,7 +30,7 @@ func main() {
 
 func run(ctx context.Context, args []string, output io.Writer) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(output, "usage: gatebeam-ca <serve|migrate|bootstrap|import|authorize|issue-eab|inspect|disable|revoke> [flags]")
+		fmt.Fprintln(output, "usage: gatebeam-ca <serve|migrate|bootstrap|import|initialize-continuity|quarantine-restore|authorize|issue-eab|inspect|disable|revoke> [flags]")
 		return nil
 	}
 	command := args[0]
@@ -68,6 +69,31 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		}
 		defer db.Close()
 		return postgres.Migrate(ctx, db)
+	case "initialize-continuity", "quarantine-restore":
+		file := flags.String("database-file", "", "file containing the CA database DSN")
+		var continuity, restoredDatabase *string
+		if command == "initialize-continuity" {
+			continuity = flags.String("continuity-file", "", "new checkpoint file outside database backup storage")
+		} else {
+			restoredDatabase = flags.String("restored-database", "", "exact name of the isolated restored database to permanently quarantine")
+		}
+		if err := parse(flags, args[1:]); err != nil {
+			return err
+		}
+		if restoredDatabase != nil && *restoredDatabase == "" {
+			return errors.New("isolated restored database name is required")
+		}
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		db, err := postgres.Open(ctx, *file)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		if restoredDatabase != nil {
+			return pki.QuarantineRecovery(ctx, db, *restoredDatabase)
+		}
+		return pki.InitializeContinuity(ctx, db, *continuity)
 	case "serve":
 		path := flags.String("config", "", "server JSON configuration")
 		if err := parse(flags, args[1:]); err != nil {

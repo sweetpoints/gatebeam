@@ -41,6 +41,8 @@ func runMaterialWorker(ctx context.Context, cfg bootstrap.Config, p *pgxpool.Poo
 		}
 		lifecycle = &certificatematerials.Worker{Published: repo, Certificates: service}
 	}
+	stopOriginPull := startOriginPullRenewal(ctx, cfg, p)
+	defer stopOriginPull()
 	workerComponentReady(ctx, true)
 	nextRanges := time.Time{}
 	tick := time.NewTicker(30 * time.Second)

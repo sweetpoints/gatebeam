@@ -52,6 +52,11 @@ func testStandaloneCA(t *testing.T, sharedLogin bool) {
 	base.RawQuery = params.Encode()
 
 	dir := t.TempDir()
+	continuityDir := filepath.Join(dir, "continuity")
+	if err := os.Mkdir(continuityDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	continuity := filepath.Join(continuityDir, "revocations")
 	write := func(name string, data []byte) string {
 		t.Helper()
 		path := filepath.Join(dir, name)
@@ -76,6 +81,12 @@ func testStandaloneCA(t *testing.T, sharedLogin bool) {
 		return write(suffix+".dsn", []byte(u.String()))
 	}
 	ownerDSN := write("owner.dsn", []byte(base.String()))
+	if err := run(ctx, []string{"initialize-continuity", "-database-file", ownerDSN, "-continuity-file", continuity}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(ctx, []string{"initialize-continuity", "-database-file", ownerDSN, "-continuity-file", continuity}, io.Discard); err == nil {
+		t.Fatal("initialization replaced the continuity checkpoint")
+	}
 	runtimeDSN, operatorDSN, operatorID := ownerDSN, ownerDSN, base.User.Username()
 	if !sharedLogin {
 		operatorID = schema + "_admin"
@@ -98,8 +109,8 @@ func testStandaloneCA(t *testing.T, sharedLogin bool) {
 		statusAddr = unusedAddress(t)
 	}
 	c := config{
-		DatabaseFile: runtimeDSN,
-		Listen:       addr, Origin: "https://" + addr,
+		DatabaseFile: runtimeDSN, ContinuityFile: continuity,
+		Listen: addr, Origin: "https://" + addr,
 		StatusListen: statusAddr, StatusOrigin: "http://" + statusAddr,
 		ServerNames: []string{"fixture.internal.test"}, ClientNames: []string{"client.internal.test"},
 		ValidationNetworks: []string{"10.23.3.0/24"},
@@ -162,7 +173,7 @@ func testStandaloneCA(t *testing.T, sharedLogin bool) {
 		t.Fatal(err)
 	}
 	admin := config{
-		DatabaseFile: operatorDSN, Origin: c.Origin,
+		DatabaseFile: operatorDSN, ContinuityFile: continuity, Origin: c.Origin,
 		Recipient: strings.TrimSpace(string(recipient)), ServerNames: c.ServerNames, ClientNames: c.ClientNames,
 	}
 	adminPath := encodeConfig("admin.json", admin)
