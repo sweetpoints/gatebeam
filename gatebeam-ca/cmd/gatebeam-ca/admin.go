@@ -92,7 +92,11 @@ func administer(ctx context.Context, flags *flag.FlagSet, args []string, output 
 		}
 		return json.NewEncoder(output).Encode(data)
 	case "revoke":
-		return pki.NewRevocations(db, security).Revoke(ctx, actor, issuer, serial, reason)
+		revocations, err := pki.NewRevocations(security, c.ContinuityFile)
+		if err != nil {
+			return err
+		}
+		return revocations.Revoke(ctx, actor, issuer, serial, reason)
 	}
 	grants, err := pki.NewGrants(db, security, c.Recipient, pki.GrantConfig{
 		ServerNames: c.ServerNames, ClientNames: c.ClientNames, Recipients: c.Recipients,

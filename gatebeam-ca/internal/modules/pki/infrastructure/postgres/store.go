@@ -18,7 +18,7 @@ import (
 
 var ErrImmutableIssuer = errors.New("issuer registration conflicts with immutable metadata")
 
-type Store struct{}
+type Store struct{ continuity string }
 
 func New() *Store { return &Store{} }
 func (*Store) Register(sc transaction.Scope, i domain.Issuer, der []byte) error {

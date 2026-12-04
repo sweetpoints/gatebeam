@@ -9,6 +9,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
 	"gatebeam-ca/internal/modules/pki/domain"
@@ -209,6 +210,12 @@ func (i Issuer) SignCSR(der []byte, p domain.Policy, orderNames []string, serial
 		from = i.Certificate.NotBefore
 	}
 	tmpl := &x509.Certificate{SerialNumber: serial, DNSNames: names, NotBefore: from, NotAfter: until, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{usage}}
+	// A shared AOP trust policy can bind the client identity by subject CN.
+	// It is derived from the one name already authorized by the ACME order.
+	// Requester-supplied subjects and unrelated attributes are never copied.
+	if usage == x509.ExtKeyUsageClientAuth && len(names) == 1 && len(names[0]) <= 64 && csr.Subject.CommonName == names[0] {
+		tmpl.Subject = pkix.Name{CommonName: names[0]}
+	}
 	if i.StatusOrigin != "" {
 		u, e := url.Parse(i.StatusOrigin)
 		if e != nil || u.Scheme != "http" || u.Host == "" || u.Path != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {

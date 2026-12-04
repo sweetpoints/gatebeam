@@ -127,6 +127,44 @@ only to the matching business. Rotated certificates can keep the same subject.
 Deploy the supporting version to every gateway before publishing a site in this
 mode. Older compilers reject the mode.
 
+### Cloudflare origin pull renewal
+
+The worker can renew an operator-enrolled ACME client identity and then rotate
+its existing Cloudflare per-hostname AOP associations. Configure the worker
+with an explicit `origin_pull_renewals` array. Each entry applies one client
+identity and certificate to the listed hostnames in one zone:
+
+```json
+{
+  "zone_id": "00000000000000000000000000000000",
+  "identity": "origin-pull.internal.example",
+  "hostnames": ["www.example.com", "api.example.com"],
+  "email": "pki@example.com",
+  "eab_file": "/run/gatebeam/aop/eab.json",
+  "token_file": "/run/gatebeam/aop/cloudflare-token",
+  "certificate_file": "/var/lib/gatebeam/capsules/worker/aop/leaf.pem",
+  "private_key_file": "/run/gatebeam/aop/key.pem",
+  "trust_file": "/run/gatebeam/aop/issuer-trust.pem"
+}
+```
+
+Use a dedicated PKCS#8 key and standard client-directory EAB grant for the exact
+identity. The existing cluster HTTP-01 coordinator must be reachable under that
+identity. Enable AOP with the first certificate only after both origins trust
+the issuer. Associate it with the listed hostnames. Give this worker only the
+zone's Cloudflare SSL and Certificates Write token, in a private file separate
+from DNS credentials. Keep the certificate in a writable private 0700 directory
+on retained storage. A PostgreSQL lock serializes zone rotation across workers.
+Keep private keys and all configuration secrets outside source control.
+
+The worker obtains replacement material before expiry and only switches a
+currently active association whose previous leaf has the same approved identity
+and signing key. Confirmation requires active readback on every hostname.
+With the old association still active, upload failures leave it intact, and an
+ambiguous receipt is retried by exact certificate bytes. Initial associations,
+issuer changes and retired-certificate cleanup remain operator actions. No DNS
+record or zone-default AOP setting is written by this process.
+
 Run `scripts/check-pki.sh public-client` for the owned standard CA, stub Cloudflare
 API/status DNS, and real cached Nginx fixtures. It builds a fresh Linux edge
 binary. No real Cloudflare mutations or public certificate requests are made by

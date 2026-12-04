@@ -198,7 +198,7 @@ test('真实入口：草稿隔离、共享权限、选站发布、恢复结果�
     async function prepare(siteIDs: string[], targetIDs: string[] = []) { await page.getByRole('link', { name: '发布审阅', exact: true }).click(); for (const id of siteIDs)
         await page.getByTestId('select-site-' + id).check(); for (const id of targetIDs)
         await page.getByTestId('select-target-' + id).check(); await page.getByRole('button', { name: '生成候选并校验' }).click(); await expect(page.getByRole('heading', { name: '候选差异' })).toBeVisible(); }
-    async function publish() { await page.getByRole('checkbox', { name: '我已审阅共享影响及修订差异' }).check(); await page.getByRole('button', { name: '发布此候选', exact: true }).click(); await expect(page.getByTestId('release-state')).toContainText('已验证成功', { timeout: 18000 }); }
+    async function publish() { await page.getByRole('checkbox', { name: '我已审阅共享影响及修订差异' }).check(); await page.getByRole('button', { name: '发布此候选', exact: true }).click(); await expect(page.getByTestId('release-state')).toContainText('配置加载已确认', { timeout: 18000 }); }
     await prepare([alpha.id, beta.id], [target.id]);
     await expect(page.getByTestId('candidate-changes')).toContainText('target');
     await publish();
@@ -268,7 +268,8 @@ test('真实入口：草稿隔离、共享权限、选站发布、恢复结果�
     await prepare([alpha.id]);
     await page.getByRole('checkbox', { name: '我已审阅共享影响及修订差异' }).check();
     await page.getByRole('button', { name: '发布此候选', exact: true }).click();
-    await expect(page.getByTestId('release-state')).toContainText('已验证成功', { timeout: 18000 });
+    await expect(page.getByTestId('release-state')).toContainText('配置加载已确认', { timeout: 18000 });
+    await expect(page.getByTestId('business-verification')).toContainText('未确认全部业务路由');
     expect((await entry('alpha.test')).status).toBe(403);
     expect((await entry('alpha.test')).body).not.toContain('alpha-maintenance');
     // Restore the prior manual maintenance policy through a normal publication

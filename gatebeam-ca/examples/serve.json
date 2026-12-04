@@ -1,4 +1,5 @@
 {
+  "revocation_continuity_file": "/var/lib/gatebeam-ca/revocations",
   "database_file": "/etc/gatebeam-ca/runtime.dsn",
   "listen": "10.20.0.2:8444",
   "origin": "https://ca.internal.example:8444",

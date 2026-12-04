@@ -357,3 +357,41 @@ func TestLeafValidityBackdateIsBoundedByIssuerAndDoesNotExtendExpiry(t *testing.
 		}
 	}
 }
+
+func TestClientSubjectDerivesOnlyFromItsAuthorizedSingleDNSIdentity(t *testing.T) {
+	cfg, _, _ := fixture(t, nil, false)
+	issuer, err := LoadIssuer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "origin.identity.test"
+	for _, tc := range []struct {
+		subject, want string
+		usage         domain.Usage
+	}{
+		{name, name, domain.ClientAuth},
+		{"another.identity.test", "", domain.ClientAuth},
+		{"", "", domain.ClientAuth},
+		{name, "", domain.ServerAuth},
+	} {
+		policy, err := domain.NewPolicy([]string{name}, tc.usage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+			Subject:  pkix.Name{CommonName: tc.subject, Organization: []string{"untrusted"}},
+			DNSNames: []string{name},
+		}, key(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		der, err := issuer.SignCSR(csr, policy, []string{name}, big.NewInt(20), time.Now(), time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(der)
+		if err != nil || leaf.Subject.CommonName != tc.want || len(leaf.Subject.Organization) != 0 {
+			t.Fatalf("unexpected issued subject for %s %q: %v", tc.usage, tc.subject, err)
+		}
+	}
+}

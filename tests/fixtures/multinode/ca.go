@@ -45,6 +45,10 @@ func (l *Lab) startCA(t testing.TB, project, root string, cert, key []byte, clie
 		l.caFile(t, file, raw)
 	}
 	l.caCommand(t, "migrate", "-database-file", "/ca/owner.dsn")
+	if err := os.Mkdir(filepath.Join(root, "continuity"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	l.caCommand(t, "initialize-continuity", "-database-file", "/ca/owner.dsn", "-continuity-file", "/ca/continuity/revocations")
 	// The test acts as DBA for its disposable CA database.
 	grants, err := os.ReadFile(filepath.Join(project, "gatebeam-ca", "internal", "platform", "testkit", "ca-privileges.sql"))
 	if err != nil {
@@ -69,8 +73,9 @@ func (l *Lab) startCA(t testing.TB, project, root string, cert, key []byte, clie
 		"issuer_file": "/ca/online/issuer.pem", "root_file": "/ca/online/root.pem",
 		"signer_file": "/ca/online/issuer.age", "identity_file": "/ca/online/identity.agekey",
 		"root_crl_file": "/ca/online/root.crl.der", "root_ocsp_certificate_file": "/ca/online/root-ocsp.pem",
-		"root_ocsp_signer_file": "/ca/online/root-ocsp.age",
-		"server_names":          servers, "client_names": clients, "validation_networks": []string{"10.254.248.0/24"},
+		"root_ocsp_signer_file":      "/ca/online/root-ocsp.age",
+		"revocation_continuity_file": "/continuity/revocations",
+		"server_names":               servers, "client_names": clients, "validation_networks": []string{"10.254.248.0/24"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -78,7 +83,8 @@ func (l *Lab) startCA(t testing.TB, project, root string, cert, key []byte, clie
 	l.caFile(t, "serve.json", raw)
 	raw, err = json.Marshal(map[string]any{
 		"database_file": "/ca/admin.dsn", "origin": caOrigin, "recipient": strings.TrimSpace(string(recipient)),
-		"server_names": servers, "client_names": clients,
+		"revocation_continuity_file": "/ca/continuity/revocations",
+		"server_names":               servers, "client_names": clients,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +92,8 @@ func (l *Lab) startCA(t testing.TB, project, root string, cert, key []byte, clie
 	l.caFile(t, "admin.json", raw)
 	prepareDocker(t, "run", "-d", "--name", l.CAContainer, "--network", l.Network, "--network-alias", "ca.dual.test",
 		"--ip", "10.254.248.15", "-p", "127.0.0.1::8444", "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-		"--mount", "type=bind,src="+root+",dst=/ca,readonly", "gatebeam-ca:local", "serve", "-config", "/ca/serve.json")
+		"--mount", "type=bind,src="+root+",dst=/ca,readonly",
+		"--mount", "type=bind,src="+filepath.Join(root, "continuity")+",dst=/continuity", "gatebeam-ca:local", "serve", "-config", "/ca/serve.json")
 	t.Cleanup(func() { CleanupDocker(t, "rm", "-fv", l.CAContainer) })
 	l.CAAddress = prepareDocker(t, "port", l.CAContainer, "8444/tcp")
 }

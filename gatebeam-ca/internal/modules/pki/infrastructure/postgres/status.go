@@ -8,6 +8,7 @@ import (
 	"gatebeam-ca/internal/modules/pki/application/status"
 	"gatebeam-ca/internal/modules/pki/domain"
 	"gatebeam-ca/internal/modules/pki/infrastructure/postgres/dbgen"
+	platform "gatebeam-ca/internal/platform/postgres"
 	"gatebeam-ca/internal/platform/transaction"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -42,19 +43,40 @@ func (*Store) Status(sc transaction.Scope, issuer domain.IssuerID, serial domain
 	}
 	return out, e
 }
-func (*Store) Revoke(sc transaction.Scope, issuer domain.IssuerID, r domain.Revocation) error {
+func (s *Store) Revoke(sc transaction.Scope, issuer domain.IssuerID, r domain.Revocation) error {
 	if err := leafFence(sc, true); err != nil {
 		return err
 	}
-	return use(sc, func(c context.Context, q *dbgen.Queries) error {
+	return platform.Use(sc, func(c context.Context, tx pgx.Tx) error {
+		if err := s.checkContinuity(c, tx); err != nil {
+			return err
+		}
+		q := dbgen.New(tx)
 		n, e := q.InsertRevocation(c, dbgen.InsertRevocationParams{IssuerID: string(issuer), Serial: string(r.Serial), Reason: int32(r.Reason), RevokedAt: pgtype.Timestamptz{Time: r.At, Valid: true}})
-		if e == nil && n != 1 {
+		if e != nil {
+			return e
+		}
+		if n != 1 {
 			return domain.ErrAlreadyRevoked
 		}
-		return e
+		if s.continuity == "" {
+			return nil
+		}
+		marker, err := continuityMarker(c, tx)
+		if err != nil {
+			return err
+		}
+		// Persist before commit. Any failure after this write leaves a mismatch
+		// and stops status signing instead of resurrecting a revoked certificate.
+		return s.persistContinuity(marker, true)
 	})
 }
-func (*Store) CRLSnapshot(sc transaction.Scope, issuer domain.IssuerID) (int64, []domain.Revocation, error) {
+func (s *Store) CRLSnapshot(sc transaction.Scope, issuer domain.IssuerID) (int64, []domain.Revocation, error) {
+	if s.continuity != "" {
+		if err := s.CheckContinuity(sc); err != nil {
+			return 0, nil, err
+		}
+	}
 	var number int64
 	var out []domain.Revocation
 	e := use(sc, func(c context.Context, q *dbgen.Queries) error {

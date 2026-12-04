@@ -152,7 +152,7 @@ func FromContext(ctx context.Context) *State { s, _ := ctx.Value(stateKey{}).(*S
 
 func (s *State) SetDetail(key, value string) {
 	switch key {
-	case "management_config_digest", "artifact_id", "generation", "tls_renewal", "tls_renewal_stage":
+	case "management_config_digest", "artifact_id", "generation", "tls_renewal", "tls_renewal_stage", "origin_pull_renewal":
 	default:
 		return
 	}

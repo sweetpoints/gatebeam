@@ -21,7 +21,20 @@ type PrivateTLSRenewal struct {
 	CheckSeconds       int    `json:"check_seconds,omitempty"`
 	RenewBeforeSeconds int    `json:"renew_before_seconds,omitempty"`
 }
+type OriginPullRenewal struct {
+	ZoneID          string   `json:"zone_id"`
+	Identity        string   `json:"identity"`
+	Hostnames       []string `json:"hostnames"`
+	Email           string   `json:"email"`
+	EABFile         string   `json:"eab_file"`
+	TokenFile       string   `json:"token_file"`
+	CertificateFile string   `json:"certificate_file"`
+	PrivateKeyFile  string   `json:"private_key_file"`
+	TrustFile       string   `json:"trust_file"`
+}
+
 type Config struct {
+	OriginPullRenewals                 []OriginPullRenewal          `json:"origin_pull_renewals,omitempty"`
 	PrivateTLSRenewal                  *PrivateTLSRenewal           `json:"private_tls_renewal,omitempty"`
 	LogRotateBytes                     int64                        `json:"log_rotate_bytes,omitempty"`
 	LogMaxBytes                        int64                        `json:"log_max_bytes,omitempty"`
@@ -190,6 +203,36 @@ func Load(path string) (Config, error) {
 
 // ValidateCapabilities is checked both on file load and by process assembly.
 func ValidateCapabilities(mode string, cfg Config) error {
+	if len(cfg.OriginPullRenewals) > 0 {
+		if mode != "worker" || cfg.RuntimeProtocol != 1 || cfg.CAOrigin == "" || cfg.CertificateACMETransportTrustFile == "" || len(cfg.OriginPullRenewals) > 32 {
+			return errors.New("origin pull renewal requires the cluster certificate worker and its configured CA")
+		}
+		zones, files, identities, hosts := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+		for _, policy := range cfg.OriginPullRenewals {
+			if len(policy.ZoneID) != 32 || zones[policy.ZoneID] || policy.Identity == "" || identities[policy.Identity] ||
+				policy.Email == "" || len(policy.Hostnames) == 0 || len(policy.Hostnames) > 100 {
+				return errors.New("invalid or overlapping origin pull renewal policy")
+			}
+			zones[policy.ZoneID], identities[policy.Identity] = true, true
+			for _, host := range policy.Hostnames {
+				if host == "" || hosts[host] {
+					return errors.New("duplicate or empty origin pull hostname")
+				}
+				hosts[host] = true
+			}
+			for _, path := range []string{policy.CertificateFile, policy.PrivateKeyFile, policy.EABFile, policy.TokenFile, policy.TrustFile} {
+				if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+					return errors.New("origin pull renewal requires absolute material paths")
+				}
+			}
+			for _, path := range []string{policy.CertificateFile, policy.PrivateKeyFile} {
+				if files[path] || path == policy.EABFile || path == policy.TokenFile || path == policy.TrustFile {
+					return errors.New("origin pull renewal requires distinct material paths")
+				}
+				files[path] = true
+			}
+		}
+	}
 	if v := cfg.PrivateTLSRenewal; v != nil {
 		if (mode != "api" && mode != "ca" && mode != "edge") || v.Origin == "" || v.Email == "" || v.EABFile == "" || v.TrustFile == "" || v.CheckSeconds < 0 || v.CheckSeconds > 3600 || v.RenewBeforeSeconds < 0 || v.RenewBeforeSeconds > 31*86400 {
 			return errors.New("invalid private role renewal policy")
