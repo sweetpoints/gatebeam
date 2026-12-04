@@ -39,6 +39,24 @@ export GATEBEAM_TEST_DATABASE_URL="postgres://postgres:test-only@127.0.0.1:$port
 export GATEBEAM_CA_TEST_DATABASE_URL="$GATEBEAM_TEST_DATABASE_URL"
 python3 scripts/aggregate-command.py 5 docker exec "$name" psql -U postgres -d gatebeam -Atc 'show server_version'
 if [ "$#" = 0 ]; then set -- ./internal/platform/jobs/... ./internal/platform/audit/...; fi
+if [ "${1:-}" = --multinode-binary ]; then
+ [ "$#" -ge 3 ] || exit 2
+ binary=$2
+ shift 2
+ workdir=$PWD
+ (
+  cd tests/integration/multinode
+  for scenario in "$@"; do
+   if [ "${GATEBEAM_GO_TRACE:-0}" = 1 ]; then
+    set -- go tool test2json -t "$binary" -test.v=test2json
+   else
+    set -- "$binary" -test.v
+   fi
+   python3 "$workdir/scripts/aggregate-command.py" 315 "$@" -test.timeout=300s -test.run "^$scenario$"
+  done
+ )
+ exit 0
+fi
 # Every call is a real database integration batch. Whole-package time includes
 # fresh migrations, durable fixture IO and multiple independently bounded cases.
 # Keep one finite batch policy rather than selecting budgets by package names.

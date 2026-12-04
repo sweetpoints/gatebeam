@@ -25,15 +25,17 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('sh scripts/check-system.sh full', action)
         self.assertNotIn('packages: write', normal)
 
-    def test_release_jobs_require_an_explicit_main_version_and_share_native_acceptance(self):
+    def test_release_staging_depends_on_both_architectures_and_shards(self):
         workflow = (ROOT / '.github/workflows/acceptance.yml').read_text()
         platform = (ROOT / '.github/workflows/release-platform.yml').read_text()
-        self.assertIn("if: github.event_name == 'push' && github.ref == 'refs/heads/main'", workflow)
-        self.assertIn("if: github.event_name == 'push' && github.ref == 'refs/heads/main'", platform)
-        self.assertEqual(workflow.count("if: needs.release_plan.outputs.version != ''"), 2)
+        self.assertEqual(workflow.count("if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release_plan.outputs.version != ''"), 2)
         self.assertIn('needs: [release_plan, release_amd64, release_arm64]', workflow)
         self.assertIn('uses: ./.github/actions/native-acceptance', platform)
-        self.assertLess(platform.index('scripts/public_release.py verify'), platform.index('scripts/public_release.py stage'))
+        self.assertIn('scripts/public_release.py verify-shard', workflow)
+        for arch in ('amd64', 'arm64'):
+            self.assertIn(f'needs: [release_plan, release_candidate_{arch}, full20]', workflow)
+        self.assertIn("github.event_name == 'pull_request') && inputs.mode == 'reference'", platform)
+        self.assertIn("if: inputs.mode == 'stage'", platform)
         for unwanted in ('pull_request_target:', 'upload-artifact', 'download-artifact'):
             self.assertNotIn(unwanted, workflow + platform)
 

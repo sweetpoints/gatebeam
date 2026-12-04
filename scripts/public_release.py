@@ -7,15 +7,12 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
-import urllib.request
 
-from acceptance_phases import snapshot_images
-from ci import ARCHES, DIGEST, ROLES, ROOT, head, load, validate_receipt
+from acceptance_phases import SHARDS, MULTINODE_SHARDS, snapshot_images
+from ci import ARCHES, DIGEST, ROLES, ROOT, STAGES, head, load
 from ci_oci import inspect_oci
 from product_version import read_version, SEMVER
 
-VERIFY_STEP = 'Verify complete same-commit acceptance'
 VERSION_LABEL = 'org.opencontainers.image.version'
 REVISION_LABEL = 'org.opencontainers.image.revision'
 SOURCE_LABEL = 'org.opencontainers.image.source'
@@ -67,61 +64,89 @@ def plan():
         output(version=version, tag=registry_tag(version))
 
 
-def verified_images():
+def plan_verification():
+    event = os.environ.get('GITHUB_EVENT_NAME')
     sha = head()
-    arch = os.environ['GATEBEAM_TARGET_ARCH']
+    if event == 'pull_request':
+        base = os.environ.get('PR_BASE', '')
+        if not re.fullmatch(r'[a-f0-9]{40}', base):
+            raise ValueError('expected the pull request base commit')
+        files = command('git', 'diff', '--name-only', '-z', base + '...' + sha).decode().split('\0')
+        prefixes = ('.github/actions/native-acceptance/', '.github/workflows/acceptance.yml',
+                    '.github/workflows/release-platform.yml', 'scripts/build-', 'scripts/public_release.py',
+                    'scripts/install-', 'deploy/edge/', 'deploy/query/')
+        if not any(name.startswith(prefixes) for name in files):
+            return
+    elif event != 'workflow_dispatch':
+        raise ValueError('pull request or manual native release verification required')
     version = read_version()
-    result = load(ROOT / '.work/system-acceptance/results.json')
-    manifest = load(ROOT / '.work/artifacts/manifest.json')
-    if result.get('execution') != 'native' or manifest.get('product_version') != version:
-        raise ValueError('native acceptance and exact product version required')
-    validate_receipt(result, manifest, sha, arch)
-    tested = {}
-    for image in snapshot_images():
-        tag = f"gatebeam-{image['role']}:local"
-        built = next(row for row in manifest['artifacts'] if tag in row['RepoTags'])
-        if image['Id'] != built['Id']:
-            raise ValueError(f'acceptance image changed: {tag}')
-        tested[image['role']] = image['Id']
-    return tested
+    output(version=version, tag=registry_tag(version))
 
 
-def verification_state(jobs):
-    verified = 0
-    for arch in ARCHES:
-        matching = [job for job in jobs if job['name'] == f'Release {arch} / Verify and stage']
-        if len(matching) > 1:
-            raise ValueError(f'ambiguous release job for {arch}')
-        if not matching:
-            continue
-        job = matching[0]
-        checks = [step for step in job.get('steps', []) if step['name'] == VERIFY_STEP]
-        if job['status'] == 'completed' and job.get('conclusion') != 'success':
-            raise ValueError(f'{arch} release acceptance failed')
-        if len(checks) != 1 or checks[0]['status'] != 'completed':
-            continue
-        if checks[0]['conclusion'] != 'success':
-            raise ValueError(f'{arch} failed to verify complete acceptance')
-        verified += 1
-    return verified == len(ARCHES)
+def build_identity(version, sha, arch):
+    if arch not in ARCHES:
+        raise ValueError('a native Linux architecture is required')
+    folder = ROOT / '.work/artifacts'
+    manifest = load(folder / 'manifest.json')
+    if (manifest.get('source_commit') != sha or manifest.get('product_version') != version
+            or manifest.get('source_dirty') is not False or len(manifest.get('artifacts', [])) != len(ROLES)):
+        raise ValueError('image manifest does not match the clean release source')
+    images = {}
+    for role, actual in zip(ROLES, snapshot_images(), strict=True):
+        tag = f'gatebeam-{role}:local'
+        matches = [entry for entry in manifest['artifacts'] if tag in entry.get('RepoTags', [])]
+        if (len(matches) != 1 or actual['Id'] != matches[0].get('Id')
+                or tag not in actual['RepoTags'] or actual['Os'] != 'linux' or actual['Architecture'] != arch
+                or not DIGEST.fullmatch(actual['Id'])):
+            raise ValueError(f'build manifest does not describe the locally loaded {role} image')
+        images[role] = actual['Id']
+    return images
 
 
-def await_full_acceptance(repository):
+def candidate_identity(version, sha, arch):
     run, attempt = (os.environ[name] for name in ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT'))
     if not all(re.fullmatch(r'[1-9][0-9]*', part) for part in (run, attempt)):
         raise ValueError('expected a GitHub run and attempt')
-    url = f'https://api.github.com/repos/{repository}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100'
-    request = urllib.request.Request(url, headers={
-        'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
-        'Accept': 'application/vnd.github+json',
-    })
-    cutoff = time.monotonic() + 3600
-    while time.monotonic() < cutoff:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            if verification_state(json.load(response)['jobs']):
-                return
-        time.sleep(15)
-    raise TimeoutError('both native acceptance jobs must verify in the same attempt')
+    return dict(version=version, commit=sha, architecture=arch, run=run, attempt=attempt,
+                images=build_identity(version, sha, arch))
+
+
+def record_identity():
+    _, version, sha = release_context(allow_manual=True)
+    identity = candidate_identity(version, sha, os.environ['GATEBEAM_TARGET_ARCH'])
+    output(identity=json.dumps(identity, separators=(',', ':')))
+
+
+def require_identity(version, sha, arch):
+    reference = json.loads(os.environ.get('RELEASE_REFERENCE', '{}'))
+    identity = candidate_identity(version, sha, arch)
+    if identity != reference:
+        raise ValueError(f'{arch} built image identity differs from the same-attempt release reference')
+    return identity['images']
+
+
+def validate_shard(result, group, sha):
+    if group not in SHARDS:
+        raise ValueError('unexpected release acceptance group')
+    expected = [name for name in STAGES if name == 'fixed-images' or name in SHARDS[group]]
+    stages = result.get('stages', [])
+    if (result.get('source_commit') != sha or result.get('source_dirty') is not False
+            or result.get('execution') != 'native' or result.get('acceptance_policy') != 'native-full20'
+            or result.get('performance_certification') != 'route-budget-verified'
+            or result.get('group') != group or result.get('group_complete') is not True
+            or result.get('complete') is not False or result.get('required_stages') != list(STAGES)
+            or result.get('group_stages') != expected or [stage.get('name') for stage in stages] != expected
+            or result.get('multinode_suite') != MULTINODE_SHARDS.get(group)
+            or any(type(stage.get('exit_code')) is not int or stage['exit_code'] != 0 for stage in stages)):
+        raise ValueError(f'{group} did not run every required native release scenario')
+
+
+def verify_shard():
+    _, version, sha = release_context(allow_manual=True)
+    group = os.environ['ACCEPTANCE_GROUP']
+    validate_shard(load(ROOT / '.work/system-acceptance/results.json'), group, sha)
+    require_identity(version, sha, os.environ['GATEBEAM_TARGET_ARCH'])
+    print(f'{group} passed on the exact release images')
 
 
 def output(**values):
@@ -130,10 +155,12 @@ def output(**values):
             stream.write(f'{name}={value}\n')
 
 
-def release_context():
+def release_context(*, allow_manual=False):
     repository = os.environ['GITHUB_REPOSITORY']
     version = os.environ['RELEASE_VERSION']
-    if (os.environ.get('GITHUB_EVENT_NAME') != 'push' or os.environ.get('GITHUB_REF') != 'refs/heads/main'
+    event = os.environ.get('GITHUB_EVENT_NAME')
+    main_push = event == 'push' and os.environ.get('GITHUB_REF') == 'refs/heads/main'
+    if (not (main_push or allow_manual and event in ('workflow_dispatch', 'pull_request'))
             or not re.fullmatch(r'[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+', repository)
             or read_version() != version or registry_tag(version) != os.environ.get('RELEASE_TAG')):
         raise ValueError('expected the declared release on a push to main')
@@ -150,17 +177,16 @@ def image_labels(repository, version, sha):
 
 def stage():
     repository, version, sha = release_context()
-    tested = verified_images()
-    await_full_acceptance(repository)
-    authfile = str(Path(os.environ['DOCKER_CONFIG']) / 'config.json')
     arch = os.environ['GATEBEAM_TARGET_ARCH']
+    tested = require_identity(version, sha, arch)
+    authfile = str(Path(os.environ['DOCKER_CONFIG']) / 'config.json')
     digests = {}
     for role in ROLES:
         with tempfile.TemporaryDirectory(prefix='gatebeam-tested-') as folder:
             archive = Path(folder) / 'tested.tar'
             command('docker', 'image', 'save', '--output', str(archive), 'gatebeam-' + role + ':local')
             image = inspect_oci(archive, arch, expected_labels=image_labels(repository, version, sha))
-            # Docker's containerd and classic stores report different image identifiers.
+            # Docker's containerd and classic stores identify different OCI descriptors.
             if tested[role] not in (image['manifest_digest'], image['config_digest']):
                 raise ValueError(f'exported {role} identity differs from the tested image')
             # Classic Docker exports uncompressed layers. Encode them for the
@@ -252,8 +278,8 @@ if __name__ == '__main__':
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('plan', 'verify', 'stage', 'publish'))
-    operations = {'plan': plan, 'verify': verified_images, 'stage': stage, 'publish': publish}
+    parser.add_argument('operation', choices=('plan', 'plan-verification', 'identity', 'verify-shard', 'stage', 'publish'))
+    operations = {'plan': plan, 'plan-verification': plan_verification, 'identity': record_identity, 'verify-shard': verify_shard, 'stage': stage, 'publish': publish}
     try:
         operations[parser.parse_args().operation]()
     except subprocess.CalledProcessError as error:

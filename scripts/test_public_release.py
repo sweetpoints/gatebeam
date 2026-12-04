@@ -4,8 +4,9 @@ from unittest.mock import Mock
 from unittest.mock import patch
 
 import public_release
-from ci import ARCHES, ROLES
-from public_release import release_version, registry_tag, verification_state, validate_index
+from acceptance_phases import SHARDS, MULTINODE_SHARDS
+from ci import ARCHES, ROLES, STAGES
+from public_release import release_version, registry_tag, validate_shard, validate_index
 
 
 class PublicReleaseTests(unittest.TestCase):
@@ -23,20 +24,34 @@ class PublicReleaseTests(unittest.TestCase):
         self.assertLessEqual(len(registry_tag('1.2.3+' + 140 * 'a')), 128)
         self.assertNotEqual(registry_tag('1.2.3+' + 140 * 'a'), registry_tag('1.2.3+' + 140 * 'b'))
 
-    def test_both_platforms_must_finish_the_receipt_step(self):
-        def job(arch, conclusion, status='in_progress'):
-            return {'name': f'Release {arch} / Verify and stage', 'status': status, 'steps': [
-                {'name': 'Verify complete same-commit acceptance', 'status': 'completed' if conclusion else 'in_progress', 'conclusion': conclusion}
-            ]}
+    def test_native_shard_requires_all_its_actual_scenarios(self):
+        for group, names in SHARDS.items():
+            sha = 'a' * 40
+            expected = [stage for stage in STAGES if stage in ('fixed-images', *names)]
+            receipt = dict(source_commit=sha, source_dirty=False, execution='native',
+                           acceptance_policy='native-full20', performance_certification='route-budget-verified',
+                           group=group, complete=False, group_complete=True, required_stages=list(STAGES),
+                           group_stages=expected, multinode_suite=MULTINODE_SHARDS.get(group),
+                           stages=[dict(name=name, exit_code=0) for name in expected])
+            validate_shard(receipt, group, sha)
+            for invalid in (dict(receipt, source_commit='b'*40), dict(receipt, stages=receipt['stages'][:-1]),
+                            dict(receipt, execution='software-emulated-vm'),
+                            dict(receipt, multinode_suite='all')):
+                with self.subTest(group=group), self.assertRaises(ValueError):
+                    validate_shard(invalid, group, sha)
 
-        amd64 = job('amd64', 'success')
-        self.assertFalse(verification_state([amd64]))
-        self.assertFalse(verification_state([amd64, job('arm64', None)]))
-        self.assertTrue(verification_state([amd64, job('arm64', 'success')]))
-        with self.assertRaises(ValueError):
-            verification_state([amd64, job('arm64', 'failure', 'completed')])
-        with self.assertRaises(ValueError):
-            verification_state([amd64, amd64, job('arm64', 'success')])
+    def test_candidate_must_match_all_digests_platform_and_attempt(self):
+        sha = 'a' * 40
+        images = dict.fromkeys(ROLES, 'sha256:' + 'd'*64)
+        candidate = dict(version='0.2.0', commit=sha, architecture='arm64', run='12', attempt='2', images=images)
+        with (patch.dict('os.environ', {'GITHUB_RUN_ID':'12', 'GITHUB_RUN_ATTEMPT':'2'}),
+              patch.object(public_release, 'build_identity', return_value=images)):
+            with patch.dict('os.environ', {'RELEASE_REFERENCE':json.dumps(candidate)}):
+                self.assertEqual(public_release.require_identity('0.2.0', sha, 'arm64'), images)
+            for changed in (dict(candidate, attempt='1'), dict(candidate, architecture='amd64'),
+                            dict(candidate, images=dict(images, edge='sha256:'+'c'*64))):
+                with patch.dict('os.environ', {'RELEASE_REFERENCE':json.dumps(changed)}), self.assertRaises(ValueError):
+                    public_release.require_identity('0.2.0', sha, 'arm64')
 
     def test_index_rejects_conflicting_content_and_platforms(self):
         digest = lambda suffix: 'sha256:' + suffix * 64
@@ -52,12 +67,12 @@ class PublicReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_index(index, children, '0.2.0', sha)
 
-    def test_peer_failure_prevents_upload(self):
+    def test_identity_mismatch_prevents_upload(self):
         with (patch.object(public_release, 'release_context', return_value=('owner/gatebeam', '0.2.0', 'a' * 40)),
-              patch.object(public_release, 'verified_images'),
-              patch.object(public_release, 'await_full_acceptance', side_effect=ValueError('peer failed')),
+              patch.dict('os.environ', {'GATEBEAM_TARGET_ARCH':'arm64'}),
+              patch.object(public_release, 'require_identity', side_effect=ValueError('image mismatch')),
               patch.object(public_release, 'command') as command):
-            with self.assertRaisesRegex(ValueError, 'peer failed'):
+            with self.assertRaisesRegex(ValueError, 'image mismatch'):
                 public_release.stage()
             command.assert_not_called()
 

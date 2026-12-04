@@ -2,7 +2,7 @@ name: Native acceptance
 description: Run native acceptance on the current Linux architecture
 inputs:
   group:
-    description: Acceptance group or the full release suite
+    description: Acceptance group, full suite, or images only
     default: full
 runs:
   using: composite
@@ -13,6 +13,7 @@ runs:
         cache: false
 
     - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      if: contains(fromJSON('["full", "core", "security", "web"]'), inputs.group)
       with:
         node-version: '26.13.0'
         package-manager-cache: false
@@ -26,18 +27,20 @@ runs:
         python3 scripts/product_version.py
         test "$(go env GOHOSTOS)" = linux
         test "$(go env GOHOSTARCH)" = "$GATEBEAM_TARGET_ARCH"
-        sudo apt-get update -qq
-        sudo apt-get install -y --no-install-recommends python3-yaml ripgrep
-        sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/pnpm
-        node scripts/install-pnpm.mjs
-        echo /opt/pnpm >> "$GITHUB_PATH"
+        if [ "$ACCEPTANCE_GROUP" != images ]; then
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-yaml ripgrep
+          python3 scripts/ci-pull-images.py
+        fi
         case "$ACCEPTANCE_GROUP" in
           full|security|web)
+            sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/pnpm
+            node scripts/install-pnpm.mjs
+            echo /opt/pnpm >> "$GITHUB_PATH"
             /opt/pnpm/pnpm --dir web install --frozen-lockfile
             /opt/pnpm/pnpm --dir web exec playwright install --with-deps chromium
             ;;
         esac
-        python3 scripts/ci-pull-images.py
 
     - name: Check workflow and tooling contracts
       if: inputs.group == 'full' || inputs.group == 'core'
@@ -46,7 +49,13 @@ runs:
         python3 -m unittest discover -s scripts -p 'test_*.py'
         node --test scripts/test_install_pnpm.mjs
 
+    - name: Build fixed local images
+      if: inputs.group == 'images'
+      shell: bash
+      run: sh scripts/build-system.sh
+
     - name: Run acceptance against local images
+      if: inputs.group != 'images'
       # Fixture containers use production UIDs on bind mounts. The host
       # harness must read their private receipts and remove the test data.
       shell: bash
