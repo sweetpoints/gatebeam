@@ -234,13 +234,21 @@ func status(r app.RatePolicy) int {
 	return 429
 }
 func cfNetworks(c app.CFPolicy, r edge.RuntimeState) ([]netip.Prefix, error) {
+	if c.Mode == "proxied_identity" {
+		name := c.OriginPullCommonName
+		if !c.RequireOriginPull || !validName(name) || name != strings.ToLower(name) || len(name) > 64 {
+			return nil, ErrInvalid
+		}
+	} else if c.OriginPullCommonName != "" {
+		return nil, ErrInvalid
+	}
 	if c.Mode == "" || c.Mode == "off" {
 		if len(c.TrustedProxyNetworks) > 0 || c.RequireOriginPull {
 			return nil, ErrInvalid
 		}
 		return nil, nil
 	}
-	if c.Mode != "proxied" || r.Cloudflare.Generation == "" {
+	if !c.Proxied() || r.Cloudflare.Generation == "" {
 		return nil, ErrInvalid
 	}
 	narrow, e := prefixes(c.TrustedProxyNetworks)
@@ -499,7 +507,12 @@ func (Compiler) Compile(s app.Snapshot, r edge.RuntimeState) (edge.Artifact, err
 		if c.Cloudflare.RequireOriginPull && (v.Mode != "required" || v.Trust == nil || !r.Materials[v.Trust.ID].OriginPullAuthorized) {
 			return edge.Artifact{}, ErrInvalid
 		}
-		if c.Cloudflare.Mode == "proxied" && len(cf) == 0 {
+		if c.Cloudflare.Mode == "proxied_identity" {
+			// Require the complete RFC 2253 subject, alongside native chain and
+			// revocation verification. The issuing CA assigns this exact subject.
+			fmt.Fprintf(w, "if ($ssl_client_s_dn != %s) { return 403; }\n", quoteLiteral("CN="+c.Cloudflare.OriginPullCommonName))
+		}
+		if c.Cloudflare.Proxied() && len(cf) == 0 {
 			w.WriteString("return 403;\n")
 		}
 		if len(cf) > 0 {

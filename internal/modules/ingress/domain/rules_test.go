@@ -142,3 +142,37 @@ func TestVerifyOnlyModeRequiresExplicitMTLSAndSurvivesDraft(t *testing.T) {
 		t.Fatal("unknown TLS mode accepted")
 	}
 }
+
+func TestOriginPullIdentityRequiresVerifiedClientTLS(t *testing.T) {
+	material := &MaterialRef{ID: "00000000-0000-4000-8000-000000000001", Revision: 1, Status: "unavailable"}
+	site := SiteConfig{
+		Domains:            []string{"entry.test"},
+		Cloudflare:         CFPolicy{Mode: "proxied_identity", RequireOriginPull: true, OriginPullCommonName: "service-origin.entry.test"},
+		EntryCertificate:   material,
+		ClientVerification: ClientVerification{Mode: "required", Trust: material, Depth: 2, Revocation: "crl"},
+	}
+	valid := site.Clone()
+	if err := valid.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*SiteConfig)
+	}{
+		{"missing-name", func(c *SiteConfig) { c.Cloudflare.OriginPullCommonName = "" }},
+		{"wildcard-name", func(c *SiteConfig) { c.Cloudflare.OriginPullCommonName = "*.entry.test" }},
+		{"noncanonical-name", func(c *SiteConfig) { c.Cloudflare.OriginPullCommonName = "Service.entry.test" }},
+		{"legacy-mode", func(c *SiteConfig) { c.Cloudflare.Mode = "proxied" }},
+		{"without-origin-pull", func(c *SiteConfig) { c.Cloudflare.RequireOriginPull = false }},
+		{"optional-tls", func(c *SiteConfig) { c.ClientVerification.Mode = "optional" }},
+		{"without-entry-tls", func(c *SiteConfig) { c.EntryCertificate = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invalid := site.Clone()
+			tc.change(&invalid)
+			if err := invalid.Normalize(); err == nil {
+				t.Fatal("invalid origin pull identity configuration accepted")
+			}
+		})
+	}
+}

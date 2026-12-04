@@ -92,6 +92,7 @@ type CFPolicy struct {
 	Mode                 string   `json:"mode"`
 	TrustedProxyNetworks []string `json:"trusted_proxy_networks"`
 	RequireOriginPull    bool     `json:"require_origin_pull"`
+	OriginPullCommonName string   `json:"origin_pull_common_name,omitempty"`
 }
 type ClientVerification struct {
 	Mode       string       `json:"mode"`
@@ -182,7 +183,7 @@ func (c *SiteConfig) Normalize() error {
 	if c.Cloudflare.Mode == "" {
 		c.Cloudflare.Mode = "off"
 	}
-	if c.Cloudflare.Mode != "off" && c.Cloudflare.Mode != "proxied" {
+	if c.Cloudflare.Mode != "off" && c.Cloudflare.Mode != "proxied" && c.Cloudflare.Mode != "proxied_identity" {
 		return ErrInvalid
 	}
 	if c.Cloudflare.Mode == "off" && (len(c.Cloudflare.TrustedProxyNetworks) > 0 || c.Cloudflare.RequireOriginPull) {
@@ -199,6 +200,16 @@ func (c *SiteConfig) Normalize() error {
 		return ErrInvalid
 	}
 	if v.Mode != "off" && (v.Trust == nil || v.Trust.Validate() != nil || v.Depth < 1 || v.Depth > 10 || (v.Revocation != "crl" && v.Revocation != "ocsp" && v.Revocation != "crl_ocsp")) {
+		return ErrInvalid
+	}
+	if c.Cloudflare.Mode == "proxied_identity" {
+		name := c.Cloudflare.OriginPullCommonName
+		normalized, err := Host(name)
+		if err != nil || normalized != name || len(name) > 64 ||
+			!c.Cloudflare.RequireOriginPull || v.Mode != "required" || c.EntryCertificate == nil {
+			return ErrInvalid
+		}
+	} else if c.Cloudflare.OriginPullCommonName != "" {
 		return ErrInvalid
 	}
 	if c.EntryCertificate != nil && c.EntryCertificate.Validate() != nil {

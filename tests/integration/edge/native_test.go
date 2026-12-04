@@ -555,8 +555,16 @@ func TestNativeApprovedOriginPullTrust(t *testing.T) {
 	c := f.addSite(t, "aop.test")
 	ca := newCA(t, "owned approved AOP fixture CA")
 	cert, key := ca.leaf(t, "fixture-origin-pull", true)
-	pair, _ := tls.X509KeyPair(cert, key)
-	c.Cloudflare = app.CFPolicy{Mode: "proxied", RequireOriginPull: true}
+	pair, err := tls.X509KeyPair(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCert, otherKey := ca.leaf(t, "other-origin-pull", true)
+	otherPair, err := tls.X509KeyPair(otherCert, otherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Cloudflare = app.CFPolicy{Mode: "proxied_identity", RequireOriginPull: true, OriginPullCommonName: "fixture-origin-pull"}
 	c.ClientVerification = app.ClientVerification{Mode: "required", Trust: &app.MaterialRef{ID: "aop-trust", Revision: 1}, Depth: 2, Revocation: "crl"}
 	f.state.Materials["aop-trust"] = edge.Material{Revision: 1, TrustPEM: ca.pem, CRLPEM: ca.crl(t)}
 	f.state.Cloudflare = edge.CloudflareSet{ValidUntil: time.Now().Add(time.Hour), Generation: "official-fixture", Networks: []netip.Prefix{netip.MustParsePrefix(command(t, "docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}", f.name) + "/32")}}
@@ -566,10 +574,23 @@ func TestNativeApprovedOriginPullTrust(t *testing.T) {
 	material := f.state.Materials["aop-trust"]
 	material.OriginPullAuthorized = true
 	f.state.Materials["aop-trust"] = material
+	verification := c.ClientVerification
+	legacy := f.addSite(t, "legacy-aop.test")
+	legacy.Cloudflare = app.CFPolicy{Mode: "proxied", RequireOriginPull: true}
+	legacy.ClientVerification = verification
 	f.start(t)
 	status, d := request(t, f.client("aop.test", &pair), "aop.test", "/", "", map[string]string{"CF-Connecting-IP": "203.0.113.8"})
 	if status != 200 || d["xff"] != "203.0.113.8" {
 		t.Fatalf("native approved AOP %d %v", status, d)
+	}
+	headers := map[string]string{"CF-Connecting-IP": "203.0.113.8"}
+	status, _ = request(t, f.client("aop.test", &otherPair), "aop.test", "/", "", headers)
+	if status != 403 {
+		t.Fatalf("another business's certificate reached the identity-bound site: %d", status)
+	}
+	status, d = request(t, f.client("legacy-aop.test", &otherPair), "legacy-aop.test", "/", "", headers)
+	if status != 200 || d["xff"] != "203.0.113.8" {
+		t.Fatalf("existing approved CA trust no longer accepts a trusted certificate: %d %v", status, d)
 	}
 }
 func TestNativeDeniedPathCannotBeOverriddenByExactRoute(t *testing.T) {

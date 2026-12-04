@@ -118,6 +118,15 @@ no reload occurs. Other sites continue. This does not disconnect already admitte
 streams. Both IPv4 and IPv6 user allowlists are intersected with the official set;
 empty intersection never means allow-all.
 
+When several businesses share a dedicated Cloudflare Origin Pull CA, use site
+mode `proxied_identity`, enable `require_origin_pull`, and require client
+verification with the approved trust bundle and its issuer status profile. Set
+`origin_pull_common_name` to the business's assigned lowercase name. The issuer
+must assign a subject containing only that CN and issue clientAuth certificates
+only to the matching business. Rotated certificates can keep the same subject.
+Deploy the supporting version to every gateway before publishing a site in this
+mode. Older compilers reject the mode.
+
 Run `scripts/check-pki.sh public-client` for the owned standard CA, stub Cloudflare
 API/status DNS, and real cached Nginx fixtures. It builds a fresh Linux edge
 binary. No real Cloudflare mutations or public certificate requests are made by

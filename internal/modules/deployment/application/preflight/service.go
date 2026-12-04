@@ -83,7 +83,7 @@ func (s *Service) Check(ctx context.Context, siteID string, entry EntryAddress) 
 		report.Reason = "cloudflare_provider_unavailable"
 		return report, nil
 	}
-	if site.Config.Cloudflare.Mode == "proxied" || site.Config.Cloudflare.RequireOriginPull || (site.Config.ClientVerification.Mode != "" && site.Config.ClientVerification.Mode != "off") {
+	if site.Config.Cloudflare.Proxied() || site.Config.Cloudflare.RequireOriginPull || (site.Config.ClientVerification.Mode != "" && site.Config.ClientVerification.Mode != "off") {
 		report.Result = "policy_refused"
 		report.Reason = "cloudflare_aop_or_client_certificate_required"
 		return report, nil

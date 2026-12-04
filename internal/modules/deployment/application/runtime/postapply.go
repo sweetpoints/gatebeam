@@ -93,7 +93,7 @@ func (v RouteVerifier) Verify(ctx context.Context, plan Plan, artifact string) (
 				case site.Config.Maintenance.Enabled:
 					result.Outcome = "not_applicable"
 					result.Reason = "maintenance_policy"
-				case site.Config.Cloudflare.Mode == "proxied" || site.Config.Cloudflare.RequireOriginPull || (site.Config.ClientVerification.Mode != "" && site.Config.ClientVerification.Mode != "off"):
+				case site.Config.Cloudflare.Proxied() || site.Config.Cloudflare.RequireOriginPull || (site.Config.ClientVerification.Mode != "" && site.Config.ClientVerification.Mode != "off"):
 					result.Outcome = "policy_refused"
 					result.Reason = "authorized_entry_identity_unavailable"
 				case exists && allMembersUnhealthy(target, plan.Runtime):

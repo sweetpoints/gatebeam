@@ -29,6 +29,12 @@ type CFPolicy struct {
 	Mode                 string   `json:"mode"`
 	TrustedProxyNetworks []string `json:"trusted_proxy_networks"`
 	RequireOriginPull    bool     `json:"require_origin_pull"`
+	OriginPullCommonName string   `json:"origin_pull_common_name,omitempty"`
+}
+
+// Proxied reports whether traffic must come from Cloudflare's current proxy networks.
+func (c CFPolicy) Proxied() bool {
+	return c.Mode == "proxied" || c.Mode == "proxied_identity"
 }
 
 type ClientVerification struct {
