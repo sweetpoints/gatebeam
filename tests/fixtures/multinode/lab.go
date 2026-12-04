@@ -97,7 +97,7 @@ func dockerCommand(t testing.TB, budget time.Duration, args ...string) string {
 		if args[0] == "network" && len(args) > 1 && (args[1] == "connect" || args[1] == "disconnect") {
 			t.Logf("owned network operation failed: operation=%s elapsed=%s budget=%s command_context=%v test_context=%v", args[1], time.Since(started), budget, ctx.Err(), t.Context().Err())
 		}
-		t.Fatalf("owned lab Docker %s failed: %v %s", args[0], e, out)
+		t.Fatalf("owned lab Docker %s failed (elapsed %s, budget %s, context %v): %v %s", args[0], time.Since(started).Round(time.Millisecond), budget, ctx.Err(), e, out)
 	}
 	return strings.TrimSpace(string(out))
 }
@@ -124,7 +124,12 @@ func cleanupBudget(base time.Duration) time.Duration {
 }
 func (n *Node) Compose(t testing.TB, args ...string) string {
 	t.Helper()
-	return Docker(t, append([]string{"compose", "-p", n.Info.StoragePrefix, "-f", n.ComposeFile}, args...)...)
+	command := append([]string{"compose", "-p", n.Info.StoragePrefix, "-f", n.ComposeFile}, args...)
+	if len(args) > 0 && (args[0] == "start" || args[0] == "up") {
+		// Docker readiness is measured separately by the scenario after process startup.
+		return dockerCommand(t, 45*time.Second, command...)
+	}
+	return Docker(t, command...)
 }
 func (n *Node) prepareCompose(t testing.TB, args ...string) string {
 	t.Helper()
