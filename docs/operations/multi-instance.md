@@ -69,6 +69,8 @@ raw logs 和 spool 必须位于与 runtime 不同的文件系统设备，可将�
 
 对原始持有者的所属角色执行 `gatebeam-admin --operation rewrap-role --config <本角色maintenance配置>`，将历史密文重封装给授权的 A/B public recipients。API 处理 TOTP，worker 处理供应商及通知秘密。重封装使用单独授予的维护 DB 登录；普通 worker 不获得此写能力。CA 的 EAB 和签名密钥由独立 CA 部署管理。保留原始持有者直至每个 B 角色执行 `--operation verify-role` 成功；验证使用只读事务、不重封装、不改变业务版本、订单或账号权限。不能只改公共 recipient 列表就认定历史数据可读。
 
+通知 secret 按通道主键及凭据目标封装，早期版本写入的行使用按通道 ID 的旧标签。worker 角色的 `verify-role` 检查全部通知行后才给出结果：成功时 JSON 输出保留 `provider`、`notification` 两个整数（`notification` 为验证的全部行数），并增加 `notification_legacy`（只能按旧标签打开的行数）和 `notification_legacy_ids`（这些行的通道 ID，排序）。任何行按两种标签都打不开时，`verify-role` 失败（非零退出，错误写到 stderr），错误列出所有这类通道 ID；`rewrap-role` 同样失败、不改任何行并列出这些通道。`rewrap-role` 保留每行的标签形式：已绑定的行仍按当前存储的目标封装，旧标签行保持旧标签。worker 的历史 gate（启动、就绪检查和 `POST /capabilities/verify`）接受两种标签，只给出通过或失败；gate 失败后在 worker 角色运行 `verify-role` 找出通道。旧标签行由 `gatebeam-admin --operation bind-notification-secrets` 一次性迁移，运行时机、代价及恢复流程见 [告警与通知](notifications.md) 的「升级到按凭据目标封装」。
+
 每个角色只写自己的 sealed capsule 卷。snapshot exporter 作为独立、有界的一次性任务，挂载三个网关 capsule 子目录只读和本节点 backup-spool 可写，用只读事务采集数据库快照；不用运行角色拿到其他角色的明文私钥。上传由 worker 只读取密文 spool、使用限定 R2 backup 权限执行；query 使用另一个 R2 只读身份，日志归档 writer 也使用独立范围。`deploy/backup/` 提供 exporter/timer 模板，应绑定本节点命名卷与受控配置。备份 node/epoch 必须一致；混入另一节点 capsule 会被拒绝。离线恢复 private identity 不放在网关，recovery public recipient 也不能复用任何在线角色身份。
 
 备份按明确 schema 契约导出/恢复，未知版本拒绝；恢复到隔离的新数据库/目录，所有 owner 再次隔离旧账号、节点、查询/任务租约与不可信 CA 权威。恢复的密钥是历史材料，不授权新节点自动上线；必须重新登记、核对水位、轮换/验证需要的材料并重新初始化。普通镜像回退不运行 restore 或 goose down。
@@ -84,6 +86,8 @@ Cloudflare DNS 仍由管理员手工切换，可保留两条入口记录，让�
 后续受控升级执行器使用同一份节点清单及固定镜像证据。逐节点、逐选中角色执行：兼容性/空间/另一节点预检；将目标 API 从两台 Nginx 管理上游排除并等待双方实际应用 digest；摘除公网及私网成员；有界排空（默认 60 秒）；日志收尾；只替换 digest 改变的角色；独立验证 API、CA、query、Nginx 本地基线与 TLS；恢复私网及公网成员；观察默认 120 秒；成功后才操作另一节点。WebSocket/SSE/长请求到期允许关闭，不能等无限连接归零。
 
 控制面失联会暂停新升级，不阻止已有节点本地重启。命令超时记为结果未知，后续先观察其 operation/主机命令是否收敛。旧执行端未被确认失效、在途操作未完成时，不自动接管；数据库 TTL 也不能代替此证据。宿主维护需要恢复系统挂载/标准服务，再按相同角色就绪门槛重新加入。仅修改管理或 worker 不要求重启数据面。详细可执行计划及故障恢复命令随升级执行器交付；当前手册不代表已执行任何生产升级。
+
+升级到按凭据目标封装通知 secret 的版本时：批次期间不要更改通道目标或保存通道 secret；最后一个 API 和 worker 实例运行新版本后，立即在 worker 角色运行 `bind-notification-secrets`，再检查 `/alerts` 并对每个通道发送通道测试。在此之前升级后的 worker 不投递旧标签通道，这段时间的告警会丢失。按角色或自动回退恢复的旧版 API 重新升级前，不要通过它更改通道目标，否则所有已升级 worker 的历史 gate 失败，worker 验证随之失败。迁移后不支持把 worker 回退到该版本以下。详见 [告警与通知](notifications.md) 的「升级到按凭据目标封装」。
 
 备份宿主模板按 UID/GID 101 运行，仅把本节点受控 `storage_root` 下三个 sealed capsule 目录绑定为只读，backup-spool 绑定为可写。`deploy/backup/gatebeam-backup-export.service` 的 `/srv/gatebeam/storage` 必须与 provision-node 的实际根目录一致；启用 timer 前核对只读 snapshot DB 文件、恢复公共 recipient/epoch、主机上的固定版本二进制与输出目录权限。模板不会读取四个在线秘密目录。
 

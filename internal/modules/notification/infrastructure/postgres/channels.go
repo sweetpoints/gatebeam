@@ -13,17 +13,25 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// ChannelWithin reads a channel by its row key. Its id and revision come from
+// the row's columns.
 func (s *Store) ChannelWithin(sc transaction.Scope, id string) (c domain.Channel, err error) {
 	err = platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
 		var raw []byte
-		e := tx.QueryRow(ctx, `SELECT metadata,secret FROM notification_channels WHERE id=$1 FOR SHARE`, id).Scan(&raw, &c.Secret)
+		var key string
+		var revision int64
+		e := tx.QueryRow(ctx, `SELECT id,revision,metadata,secret FROM notification_channels WHERE id=$1 FOR SHARE`, id).Scan(&key, &revision, &raw, &c.Secret)
 		if errors.Is(e, pgx.ErrNoRows) {
 			return domain.ErrNotFound
 		}
 		if e != nil {
 			return e
 		}
-		return json.Unmarshal(raw, &c)
+		if e = json.Unmarshal(raw, &c); e != nil {
+			return e
+		}
+		c.ID, c.Revision = key, revision
+		return nil
 	})
 	return
 }

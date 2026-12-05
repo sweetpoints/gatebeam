@@ -137,7 +137,7 @@ func TestOneChannelFailureDoesNotDuplicateOtherChannel(t *testing.T) {
 			c.Recipient = smtpConfig.Recipient
 			c.Username = smtpConfig.Username
 		}
-		c.Secret, e = crypt.Seal("notification/channel/"+kind, []byte("123:SECRET"))
+		c.Secret, e = crypt.Seal(c.Destination().SecretLabel(c.ID), []byte("123:SECRET"))
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -250,11 +250,12 @@ func TestAcceptedExternalRequestUnknownCommitCanDuplicate(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	cipher, e := crypt.Seal("notification/channel/unknown", []byte("SECRET"))
+	c := domain.Channel{ID: "unknown", OwnerID: "owner", Kind: "telegram", Enabled: true, System: true, Recipient: "receiver"}
+	cipher, e := crypt.Seal(c.Destination().SecretLabel(c.ID), []byte("SECRET"))
 	if e != nil {
 		t.Fatal(e)
 	}
-	c := domain.Channel{ID: "unknown", OwnerID: "owner", Kind: "telegram", Enabled: true, System: true, Recipient: "receiver", Secret: cipher}
+	c.Secret = cipher
 	if e = tx.Within(t.Context(), func(sc transaction.Scope) error { _, e := r.SaveChannelWithin(sc, c, 0); return e }); e != nil {
 		t.Fatal(e)
 	}
@@ -314,7 +315,7 @@ func TestDeliveryUsesCurrentCredentialsAndEnablement(t *testing.T) {
 	c := domain.Channel{ID: "current", OwnerID: "owner", Kind: "telegram", Enabled: true, System: true, Recipient: "receiver"}
 	save := func(expected int64, value string) {
 		t.Helper()
-		c.Secret, e = crypt.Seal("notification/channel/"+c.ID, []byte(value))
+		c.Secret, e = crypt.Seal(c.Destination().SecretLabel(c.ID), []byte(value))
 		if e != nil {
 			t.Fatal(e)
 		}

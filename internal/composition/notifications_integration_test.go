@@ -94,10 +94,11 @@ func TestNotificationHTTPFreshMFAPublicSealAndSafeRead(t *testing.T) {
 	if e = p.QueryRow(t.Context(), `SELECT secret FROM notification_channels WHERE id=$1`, channel.ID).Scan(&stored); e != nil {
 		t.Fatal(e)
 	}
-	if _, e = api.Open("notification/channel/"+channel.ID, stored); e == nil {
+	label := channel.Destination().SecretLabel(channel.ID)
+	if _, e = api.Open(label, stored); e == nil {
 		t.Fatal("API identity decrypted worker secret")
 	}
-	plain, e := worker.Open("notification/channel/"+channel.ID, stored)
+	plain, e := worker.Open(label, stored)
 	if e != nil || string(plain) != "123:SECRET" {
 		t.Fatal("worker cannot decrypt", e)
 	}

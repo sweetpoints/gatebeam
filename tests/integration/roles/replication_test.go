@@ -10,6 +10,7 @@ import (
 	certpg "gatebeam/internal/modules/certificates/infrastructure/postgres"
 	"gatebeam/internal/modules/identity"
 	"gatebeam/internal/modules/notification"
+	notificationdomain "gatebeam/internal/modules/notification/domain"
 	"gatebeam/internal/modules/pki"
 	pkipg "gatebeam/internal/modules/pki/infrastructure/postgres"
 	"gatebeam/internal/platform/postgres"
@@ -67,8 +68,11 @@ func TestRoleCiphertextWorksAcrossAuthorizedReplicas(t *testing.T) {
 	if _, e := p.Exec(ctx, `INSERT INTO certificates_revisions(kind,id,revision,body,secret) VALUES('credential',$1,1,'{}',$2)`, id, provider); e != nil {
 		t.Fatal(e)
 	}
-	notice := makeCipher("notification", "notification/channel/"+id)
-	if _, e := p.Exec(ctx, `INSERT INTO notification_channels(id,owner_id,revision,enabled,metadata,secret) VALUES($1,$1,1,true,'{}',$2)`, id, notice); e != nil {
+	channel := notificationdomain.Channel{ID: id, OwnerID: id, Revision: 1, Kind: "smtp", Enabled: true, System: true, Recipient: "ops@example.test", Host: "mail.example.test", Port: 465, TLSMode: "implicit", Username: "alerts", From: "notify@example.test"}
+	channelMetadata, _ := json.Marshal(channel)
+	channelLabel := channel.Destination().SecretLabel(id)
+	notice := makeCipher("notification", channelLabel)
+	if _, e := p.Exec(ctx, `INSERT INTO notification_channels(id,owner_id,revision,enabled,metadata,secret) VALUES($1,$1,1,true,$2,$3)`, id, channelMetadata, notice); e != nil {
 		t.Fatal(e)
 	}
 	eab := makeCipher("ca", "pki/eab/"+id)
@@ -109,7 +113,11 @@ func TestRoleCiphertextWorksAcrossAuthorizedReplicas(t *testing.T) {
 			return certificates.VerifyRoleSecrets(c, p, f, r)
 		},
 		"notification": func(c context.Context, f string, r []string) (int, error) {
-			return notification.VerifyRoleSecrets(c, p, f, r)
+			out, e := notification.VerifyRoleSecrets(c, p, f, r)
+			if e == nil && len(out.Legacy) != 0 {
+				t.Fatal("bound notification row reported under the legacy label", out.Legacy)
+			}
+			return out.Count, e
 		},
 		"ca": func(c context.Context, f string, r []string) (int, error) { return pki.VerifyRoleSecrets(c, p, f, r) },
 	}
@@ -148,7 +156,7 @@ func TestRoleCiphertextWorksAcrossAuthorizedReplicas(t *testing.T) {
 	}); e != nil {
 		t.Fatal(e)
 	}
-	labels := map[string]string{"api": "identity/totp/" + id, "provider": providerLabel, "notification": "notification/channel/" + id, "ca": "pki/eab/" + id}
+	labels := map[string]string{"api": "identity/totp/" + id, "provider": providerLabel, "notification": channelLabel, "ca": "pki/eab/" + id}
 	for role, cipher := range outputs {
 		plain, e := roles[role].b.Open(labels[role], cipher)
 		if e != nil || string(plain) != role+"-historical-secret" {
