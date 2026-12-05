@@ -18,6 +18,8 @@ env = os.environ.copy()
 env['GATEBEAM_TEST_QUERY_IMAGE'] = 'gatebeam-query:local'
 env['GATEBEAM_COMPOSE_EXACT_IMAGES'] = '1'
 env['GATEBEAM_ACCEPTANCE_REPORT_DIR'] = str(out)
+# Acceptance stays hermetic even where a developer's shared test database runs.
+env['GATEBEAM_TEST_DB'] = 'owned'
 # Budgets compose existing bounded setup/build commands and per-package90s tests.
 # In particular the measured native PKI ~74s package is its own DB stage, rather
 # than being appended after all packages inside one global120s watchdog.
