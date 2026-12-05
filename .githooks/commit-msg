@@ -1,0 +1,9 @@
+#!/bin/sh
+# On a branch marked as closing an embargoed flaw, scans the commit message for
+# text that must stay private.
+case $1 in
+/*) message=$1 ;;
+*) message=$PWD/$1 ;;
+esac
+cd "$(git rev-parse --show-toplevel)" || exit 1
+exec python3 scripts/check-outward-text.py --quiet --message "$message"
