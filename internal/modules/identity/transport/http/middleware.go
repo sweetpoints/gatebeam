@@ -25,7 +25,29 @@ type writeAuthenticator interface {
 	AuthenticateToken(context.Context, string) (auth.Actor, error)
 }
 
+type verifiedWriteKey struct{}
+
+// verifiedWrite is the outcome of the single credential check a write gets
+// before admission.
+type verifiedWrite struct {
+	cookie string
+	actor  auth.Actor
+	err    error
+}
+
+// verifyWrite checks a write's credential under the session/CSRF/Bearer rules
+// and keeps the outcome on the request, so the handler's own check reuses it
+// instead of verifying again.
+func verifyWrite(c *echo.Context, s Service, cookie string) error {
+	a, err := authenticateRequest(c, s, cookie, true)
+	c.SetRequest(c.Request().WithContext(context.WithValue(c.Request().Context(), verifiedWriteKey{}, verifiedWrite{cookie: cookie, actor: a, err: err})))
+	return err
+}
+
 func authenticateRequest(c *echo.Context, s Service, cookie string, write bool) (auth.Actor, error) {
+	if v, ok := c.Request().Context().Value(verifiedWriteKey{}).(verifiedWrite); ok && write && v.cookie == cookie {
+		return v.actor, v.err
+	}
 	header := c.Request().Header.Get("Authorization")
 	v, e := c.Request().Cookie(cookie)
 	if header != "" {
