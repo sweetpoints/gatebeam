@@ -292,7 +292,7 @@ func nativeACMEFixture(t *testing.T, mutual bool) {
 			t.Fatal(e)
 		}
 	}
-	config, _ := json.Marshal(fixtureConfig{DSN: "postgres://" + role + ":test-only@pki-db:5432/gatebeam?sslmode=disable&search_path=" + schema, Network: cidr, NativeStatus: mutual})
+	config, _ := json.Marshal(fixtureConfig{DSN: "postgres://" + role + ":test-only@pki-db:5432/" + db.Config().ConnConfig.Database + "?sslmode=disable&search_path=" + schema, Network: cidr, NativeStatus: mutual})
 	write(t, filepath.Join(lab, "fixture.json"), config)
 	k, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if e != nil {

@@ -25,9 +25,11 @@ class SystemRunnerTests(unittest.TestCase):
             script.parent.mkdir()
             script.write_text(SCRIPT.read_text())
             calls = []
+            self.stage_environments = []
 
             def stage(command, **options):
                 calls.append(command)
+                self.stage_environments.append(options.get('env') or {})
                 if command[-2:] == ['scripts/check-pki.sh','public-client'] and route_evidence:
                     output = root / '.work/system-acceptance/tls-performance.json'
                     output.write_text(json.dumps({'execution':'software-emulated-vm','policy':'software-functional-v1','performance_certification':'not-certified','routes':400,'verified':72,'elapsed_seconds':5.01,'budget_seconds':5,'target_met':False,'functional_verified':400,'functional_batches':50,'full_business_verified':False,'full_failed':True,'full_routes':[{'site_id':'site-'+str(i//8),'host':'host-'+str(i),'sni':'host-'+str(i),'route':'/','outcome':'verified' if i<72 else 'degraded','reason':'' if i<72 else 'verification_budget_exhausted'} for i in range(400)]}))
@@ -125,6 +127,13 @@ class SystemRunnerTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(receipt['acceptance_policy'], 'software-functional-v1')
         self.assertEqual(receipt['performance_certification'], 'not-certified')
+
+    def test_every_stage_uses_owned_test_databases_even_with_a_shared_one_configured(self):
+        with patch.dict(os.environ, {'GATEBEAM_TEST_DB': ''}):
+            code, calls, _ = self.execute(True, None)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.stage_environments), len(calls))
+        self.assertEqual({e.get('GATEBEAM_TEST_DB') for e in self.stage_environments}, {'owned'})
 
 
 
