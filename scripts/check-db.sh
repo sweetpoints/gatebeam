@@ -8,6 +8,9 @@
 # checkout and worktree on this machine until --stop-shared; each batch gets
 # a database of its own on it. Multinode runs and GATEBEAM_TEST_DB=owned
 # always use an owned fixture.
+# Some packages need fixtures beyond PostgreSQL and run in acceptance only
+# through another stage script. Before running a package here, find its stage
+# in scripts/check-system.py (./internal/composition: scripts/check-backup.sh).
 set -eu
 cd "$(dirname "$0")/.."
 command -v docker >/dev/null || { echo 'Docker required' >&2; exit 127; }

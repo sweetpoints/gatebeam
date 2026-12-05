@@ -22,6 +22,10 @@ import (
 )
 
 func TestBackupScheduledCollectionAndWorkerUpload(t *testing.T) {
+	endpoint := os.Getenv("GATEBEAM_TEST_S3")
+	if endpoint == "" {
+		t.Fatal("GATEBEAM_TEST_S3 required: run ./internal/composition through scripts/check-backup.sh, which starts the S3 fixture")
+	}
 	p := testkit.Postgres(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
@@ -62,10 +66,6 @@ func TestBackupScheduledCollectionAndWorkerUpload(t *testing.T) {
 	// collects fresh state each invocation; no snapshot supplied by the worker.
 	if e := Run(ctx, "backup-export", export); e != nil {
 		t.Fatal(e)
-	}
-	endpoint := os.Getenv("GATEBEAM_TEST_S3")
-	if endpoint == "" {
-		t.Fatal("test S3 required")
 	}
 	objectcfg := objectstore.Config{Endpoint: endpoint, Bucket: "scheduled-owned-test", Region: "auto", AccessKey: "test-access-key", SecretKey: "test-secret-key"}
 	client := objectstore.Client(objectcfg)

@@ -12,6 +12,28 @@ This repo is public on GitHub, so route every item before publishing it.
 - **Blocked by embargoed work.** A ticket bound for GitHub that cannot start until an embargoed fix lands stays in that flaw's `.scratch/<feature-slug>/issues/`, with a `Blocked by:` line naming the local ticket. Publish it, with text that passes this rule on its own, only after that fix merges.
 - **An embargoed item publishes nothing, by-products included.** Its research notes go to `.scratch/<feature-slug>/research/<name>.md`, its prototypes to `.scratch/<feature-slug>/prototypes/<name>/`, and a rejected or wontfix request stays in its `.scratch/` file instead of `.out-of-scope/`. This overrides any skill step that commits, pushes or writes to a tracked directory.
 
+## Embargoed tickets: acceptance criteria and public text
+
+How a ticket for an embargoed flaw is written and implemented so that its public change passes `AGENTS.md`, **Outward text**. The steps for the change itself are in `docs/agents/change-workflow.md`, **Embargoed flaw**.
+
+- **The reproduction is private verification.**
+  - It stays in `.scratch/<feature-slug>/repro/` and never joins the change. That directory mirrors checkout paths, as in `repro/internal/<package>/<name>_test.go`.
+  - Run it red on the base and green on the fix by overlaying it into its package (`docs/agents/change-workflow.md`, **Red runs against the base**).
+  - Its tests for flaws that the ticket does not close stay red, and they are not evidence.
+  - A criterion in an existing ticket that asks to add the reproduction to the repository, changed or unchanged, means this private verification.
+- **Public tests are specified by their guarantee**, in the words a public test would use. A criterion does not prescribe any of these:
+  - hostile or victim roles;
+  - client addresses;
+  - load rates or timings;
+  - counts or latencies in log or failure messages;
+  - a fixture that stages the old failure;
+  - a skip message that names another ticket.
+- **Public-text limits.** When implementation starts, and before entering the worktree:
+  - Add a `**Public-text limits:**` section to the ticket's Agent Brief. Give it one neutral line for each related ticket that has no `**Fixed in:**` line, saying what public text near this change must not describe. Add the literal values from the reproduction that must not be copied.
+  - List the identifiers among them, one per line, in `.scratch/<feature-slug>/outward-terms.txt` (`re:` marks a regex). `scripts/check-outward-text.py` matches them anywhere in the change: names, paths, comments, strings, commit messages and the PR text it is given.
+  - Reviewers of public text get this section, not the related tickets.
+- **Spec review.** The Spec reviewer flags any public test, fixture or comment that exercises or describes behaviour the ticket lists as out of scope, even when a criterion asked for it.
+
 ## GitHub conventions
 
 Use the `gh` CLI for all operations.
@@ -27,12 +49,17 @@ Use the `gh` CLI for all operations.
 ## Local markdown conventions
 
 - `.scratch/` is the main checkout's copy (`AGENTS.md` gives its path from a worktree). Git does not share ignored files with worktrees, and removing a worktree deletes its ignored files, so keep the one copy rather than creating a second `.scratch/`.
+  - A Claude Code session isolated by `EnterWorktree` can read that copy but cannot edit it, whatever the refusal message suggests.
+  - Write to `.scratch/` before `EnterWorktree`, or after `ExitWorktree` with the worktree kept. Then re-enter it with `EnterWorktree` and its path.
 - Before writing the first file, confirm `git check-ignore -q` succeeds for that `.scratch/` path; if it fails, stop and tell the user.
 - One feature per directory: `.scratch/<feature-slug>/`
 - The spec is `.scratch/<feature-slug>/spec.md`
 - Implementation issues are one file per ticket at `.scratch/<feature-slug>/issues/<NN>-<slug>.md`, numbered from `01`, never a single combined tickets file
 - A ticket's header holds its triage roles: one `**Category:**` line and one `**Status:**` line (see `triage-labels.md` for the role strings). Any other status inside the file uses its own label, such as `**Brief status:**`.
-- **Close**: when a ticket's fix merges to `main`, add a `**Fixed in:** <commit on main>` header line under its `**Status:**` line. A ticket with `**Fixed in:**` is done: it counts as resolved for `Blocked by` and is never listed as open work.
+- **Close**: once GitHub has merged the pull request that carries a ticket's fix, add a `**Fixed in:** <merge commit>` header line under the ticket's `**Status:**` line.
+  - Get the merge commit from `gh pr view <n> --json mergeCommit --jq .mergeCommit.oid`.
+  - A squash merge makes a new commit. So a local commit, a pushed branch or an open pull request is never the **Fixed in** commit; note those under `## Comments` instead.
+  - A ticket with `**Fixed in:**` is done: it counts as resolved for `Blocked by` and is never listed as open work.
 - Comments and conversation history append to the bottom of the file under a `## Comments` heading
 
 ## Security advisories

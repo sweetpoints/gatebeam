@@ -1,5 +1,6 @@
 /target
 /.worktrees/
+/.claude/worktrees/
 /.superpowers/
 /.work/
 .scratch/

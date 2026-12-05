@@ -1,0 +1,34 @@
+#!/bin/sh
+# For each branch a push publishes, when the local branch it comes from is
+# marked as closing an embargoed flaw, scans both branch names and every
+# commit the push would publish beyond origin/main.
+cd "$(git rev-parse --show-toplevel)" || exit 1
+names=$(mktemp -d) || exit 1
+trap 'rm -rf "$names"' EXIT
+status=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+	# An all-zero local object name deletes the remote ref.
+	case $local_sha in
+	*[!0]*) ;;
+	*) continue ;;
+	esac
+	case $remote_ref in
+	refs/heads/*) published=${remote_ref#refs/heads/} ;;
+	*) continue ;;
+	esac
+	# Git passes the source as written: refs/heads/<branch> for a branch, HEAD
+	# or @ for the checked-out one (`gh pr create` pushes HEAD:refs/heads/<b>).
+	# For any other source, the mark of the published branch name applies.
+	case $local_ref in
+	refs/heads/*) branch=${local_ref#refs/heads/} ;;
+	HEAD | @) branch=$(git symbolic-ref --short -q HEAD) || branch=$published ;;
+	*) branch=$published ;;
+	esac
+	set -- --quiet --branch "$branch" --range "origin/main..$local_sha"
+	if [ "$published" != "$branch" ]; then
+		printf '%s\n' "$published" >"$names/pushed-branch"
+		set -- "$@" --text "$names/pushed-branch"
+	fi
+	python3 scripts/check-outward-text.py "$@" </dev/null || status=1
+done
+exit "$status"

@@ -14,6 +14,10 @@ Category roles `bug`, `enhancement`; state roles `needs-triage`, `needs-info`, `
 
 Single-context: root `GLOSSARY.md` + `docs/adr/`; embargoed design records wait in `.scratch/`. See `docs/agents/domain.md`.
 
+## Changes
+
+`main` takes changes only through a pull request, from a branch in its own worktree. Read `docs/agents/change-workflow.md` before the first edit. `CODING_STANDARDS.md` holds the review rules for public text.
+
 ## Public repo
 
 - **Embargoed**: anything that reveals a vulnerability whose fix is not yet released, whether or not a ticket exists: a scan finding, a flaw named in chat, and the spec, tickets, research, prototypes and design records about it. A performance or resource-exhaustion bug that an untrusted or low-privilege client can trigger counts. These records stay in `.scratch/<feature-slug>/`, off every branch and tracked directory; the fix itself ships under **Outward text**. When unsure, treat it as embargoed.
