@@ -2,6 +2,7 @@
 /.worktrees/
 /.superpowers/
 /.work/
+.scratch/
 /secrets/
 *.age
 /web/node_modules/
