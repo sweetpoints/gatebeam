@@ -20,7 +20,7 @@ import (
 
 // MaintainRoleSecrets runs in the owning role, with a separately authorized
 // maintenance DB login for rewrap. Verification uses a read-only transaction.
-func MaintainRoleSecrets(ctx context.Context, c bootstrap.Config, verify bool) (map[string]int, error) {
+func MaintainRoleSecrets(ctx context.Context, c bootstrap.Config, verify bool) (map[string]any, error) {
 	if bootstrap.ValidateCapabilities(c.Mode, c) != nil {
 		return nil, ErrProcessCapability
 	}
@@ -34,7 +34,13 @@ func MaintainRoleSecrets(ctx context.Context, c bootstrap.Config, verify bool) (
 		return nil, e
 	}
 	defer pool.Close()
-	out := map[string]int{}
+	return maintainRoleSecrets(ctx, pool, c, verify)
+}
+
+// maintainRoleSecrets keeps each count an integer. Worker verification also
+// reports the notification rows still sealed under the legacy label.
+func maintainRoleSecrets(ctx context.Context, pool *pgxpool.Pool, c bootstrap.Config, verify bool) (map[string]any, error) {
+	out := map[string]any{}
 	switch c.Mode {
 	case "api":
 		run := identity.RewrapRoleSecrets
@@ -48,21 +54,29 @@ func MaintainRoleSecrets(ctx context.Context, c bootstrap.Config, verify bool) (
 		out["api"] = n
 	case "worker":
 		provider := certificates.RewrapRoleSecrets
-		notice := notification.RewrapRoleSecrets
 		if verify {
 			provider = certificates.VerifyRoleSecrets
-			notice = notification.VerifyRoleSecrets
 		}
 		n, e := provider(ctx, pool, c.CertificateProviderIdentityFile, c.EncryptionRecipients.Role("provider"))
 		if e != nil {
 			return nil, e
 		}
 		out["provider"] = n
-		n, e = notice(ctx, pool, c.NotificationIdentityFile, c.EncryptionRecipients.Role("notification"))
+		if !verify {
+			n, e = notification.RewrapRoleSecrets(ctx, pool, c.NotificationIdentityFile, c.EncryptionRecipients.Role("notification"))
+			if e != nil {
+				return nil, e
+			}
+			out["notification"] = n
+			break
+		}
+		notice, e := notification.VerifyRoleSecrets(ctx, pool, c.NotificationIdentityFile, c.EncryptionRecipients.Role("notification"))
 		if e != nil {
 			return nil, e
 		}
-		out["notification"] = n
+		out["notification"] = notice.Count
+		out["notification_legacy"] = len(notice.Legacy)
+		out["notification_legacy_ids"] = notice.Legacy
 	case "ca":
 		run := pki.RewrapRoleSecrets
 		if verify {
@@ -88,6 +102,36 @@ func MaintainRoleSecrets(ctx context.Context, c bootstrap.Config, verify bool) (
 		out["online_signers"] = 2
 	}
 	return out, nil
+}
+
+// BindNotificationSecrets is a worker-role operator operation. With the
+// notification identity and the notification rewrap maintenance DB login, it
+// reseals every channel secret still under the legacy label under the
+// label of the channel's stored destination. It changes nothing if any row
+// opens under neither label, and a second run is a no-op.
+func BindNotificationSecrets(ctx context.Context, c bootstrap.Config) (map[string]int, error) {
+	if bootstrap.ValidateCapabilities(c.Mode, c) != nil {
+		return nil, ErrProcessCapability
+	}
+	if c.Mode != "worker" {
+		return nil, errors.New("notification secret binding runs in the worker role")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	pool, e := postgres.Open(ctx, c)
+	if e != nil {
+		return nil, e
+	}
+	defer pool.Close()
+	return bindNotificationSecrets(ctx, pool, c)
+}
+
+func bindNotificationSecrets(ctx context.Context, pool *pgxpool.Pool, c bootstrap.Config) (map[string]int, error) {
+	n, e := notification.BindRoleSecrets(ctx, pool, c.NotificationIdentityFile, c.EncryptionRecipients.Role("notification"))
+	if e != nil {
+		return nil, e
+	}
+	return map[string]int{"notification_bound": n}, nil
 }
 
 // verifyRoleHistory is a startup and readiness gate, not an operator checkbox.
@@ -139,6 +183,10 @@ func verifyRoleHistory(ctx context.Context, c bootstrap.Config, p *pgxpool.Pool)
 			return e
 		}
 		_, e := notification.VerifyRoleSecrets(ctx, p, c.NotificationIdentityFile, c.EncryptionRecipients.Role("notification"))
+		if errors.Is(e, notification.ErrUnreadableSecrets) {
+			// The gate stays pass or fail; the operator's verify-role names the rows.
+			return notification.ErrUnreadableSecrets
+		}
 		return e
 	case "ca":
 		_, e := pki.VerifyRoleSecrets(ctx, p, c.CAIdentityFile, c.EncryptionRecipients.Role("ca"))

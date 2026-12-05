@@ -31,7 +31,8 @@ func (s *Store) DueWithin(sc transaction.Scope) (ids []string, err error) {
 func (s *Store) ClaimWithin(sc transaction.Scope, id string) (d domain.Delivery, c domain.Channel, token string, err error) {
 	err = platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
 		var event, metadata []byte
-		e := tx.QueryRow(ctx, `SELECT d.id,d.channel_id,d.attempt,t.event,c.metadata,c.secret,c.revision,c.enabled FROM notification_deliveries d JOIN notification_transitions t ON t.id=d.transition_id JOIN notification_channels c ON c.id=d.channel_id WHERE d.id=$1 AND ((d.status='pending' AND d.next_at<=clock_timestamp()) OR (d.status='sending' AND d.deadline<=clock_timestamp())) FOR UPDATE OF d,c SKIP LOCKED`, id).Scan(&d.ID, &d.ChannelID, &d.Attempt, &event, &metadata, &c.Secret, &c.Revision, &c.Enabled)
+		var key string
+		e := tx.QueryRow(ctx, `SELECT d.id,d.channel_id,d.attempt,t.event,c.id,c.metadata,c.secret,c.revision,c.enabled FROM notification_deliveries d JOIN notification_transitions t ON t.id=d.transition_id JOIN notification_channels c ON c.id=d.channel_id WHERE d.id=$1 AND ((d.status='pending' AND d.next_at<=clock_timestamp()) OR (d.status='sending' AND d.deadline<=clock_timestamp())) FOR UPDATE OF d,c SKIP LOCKED`, id).Scan(&d.ID, &d.ChannelID, &d.Attempt, &event, &key, &metadata, &c.Secret, &c.Revision, &c.Enabled)
 		if errors.Is(e, pgx.ErrNoRows) {
 			return nil
 		}
@@ -42,6 +43,8 @@ func (s *Store) ClaimWithin(sc transaction.Scope, id string) (d domain.Delivery,
 		if e = json.Unmarshal(metadata, &c); e != nil {
 			return e
 		}
+		// The row's key column identifies the channel.
+		c.ID = key
 		c.Secret = secret
 		c.Revision = revision
 		c.Enabled = enabled

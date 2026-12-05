@@ -90,7 +90,7 @@ func OperatorOperation(ctx context.Context, op, config, request string) (any, er
 		return map[string]bool{"rendered": e == nil}, e
 	}
 	switch op {
-	case "prepare-management", "prepare-role", "inspect-boot", "rewrap-role", "verify-role", "register-node", "activate-nodes", "map-legacy-archives", "record-image-restriction":
+	case "prepare-management", "prepare-role", "inspect-boot", "rewrap-role", "verify-role", "bind-notification-secrets", "register-node", "activate-nodes", "map-legacy-archives", "record-image-restriction":
 	default:
 		return nil, errors.New("unknown operator operation")
 	}
@@ -135,6 +135,9 @@ func OperatorOperation(ctx context.Context, op, config, request string) (any, er
 	}
 	if op == "rewrap-role" || op == "verify-role" {
 		return MaintainRoleSecrets(ctx, c, op == "verify-role")
+	}
+	if op == "bind-notification-secrets" {
+		return BindNotificationSecrets(ctx, c)
 	}
 	if c.Mode != "migrate" {
 		return nil, errors.New("dedicated operator DB configuration required")

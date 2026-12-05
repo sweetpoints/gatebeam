@@ -49,8 +49,20 @@ func (m *Management) Save(ctx context.Context, a ActorRef, c Channel, expected i
 			if e != nil {
 				return e
 			}
+			if previous.Revision != expected {
+				return domain.ErrConflict
+			}
 			c.OwnerID = previous.OwnerID
-			c.Secret = previous.Secret
+			// A stored secret is kept only for the destination it was entered
+			// for. Any actor, the owner included, supplies a new secret when
+			// the destination changes.
+			if c.Destination() != previous.Destination() {
+				if len(secret) == 0 {
+					return domain.ErrInvalid
+				}
+			} else {
+				c.Secret = previous.Secret
+			}
 		}
 		if c.Enabled {
 			if e := m.Security.DeliveryWithin(sc, c, Event{Kind: "channel_test"}); e != nil {
@@ -59,7 +71,7 @@ func (m *Management) Save(ctx context.Context, a ActorRef, c Channel, expected i
 		}
 		if len(secret) > 0 {
 			var e error
-			c.Secret, e = m.Sealer.Seal("notification/channel/"+c.ID, secret)
+			c.Secret, e = m.Sealer.Seal(c.Destination().SecretLabel(c.ID), secret)
 			if e != nil {
 				return domain.ErrInvalid
 			}

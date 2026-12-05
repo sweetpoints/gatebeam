@@ -61,8 +61,10 @@ func (s *Service) Deliver(ctx context.Context, id string) error {
 		return err
 	}
 	// Resolve current ciphertext after the final short authority check. Never
-	// include decryption/provider errors in audits or responses.
-	secret, err := s.Secrets.Open("notification/channel/"+c.ID, c.Secret)
+	// include decryption/provider errors in audits or responses. A secret opens
+	// only for the channel row and destination stored with it; otherwise no
+	// sender is called.
+	secret, err := s.Secrets.Open(c.Destination().SecretLabel(c.ID), c.Secret)
 	if err == nil {
 		defer clear(secret)
 		sender := s.Senders[c.Kind]
