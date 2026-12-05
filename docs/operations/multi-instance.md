@@ -87,7 +87,7 @@ Cloudflare DNS 仍由管理员手工切换，可保留两条入口记录，让�
 
 控制面失联会暂停新升级，不阻止已有节点本地重启。命令超时记为结果未知，后续先观察其 operation/主机命令是否收敛。旧执行端未被确认失效、在途操作未完成时，不自动接管；数据库 TTL 也不能代替此证据。宿主维护需要恢复系统挂载/标准服务，再按相同角色就绪门槛重新加入。仅修改管理或 worker 不要求重启数据面。详细可执行计划及故障恢复命令随升级执行器交付；当前手册不代表已执行任何生产升级。
 
-升级到按凭据目标封装通知 secret 的版本时：批次期间不要更改通道目标或保存通道 secret；最后一个 API 和 worker 实例运行新版本后，立即在 worker 角色运行 `bind-notification-secrets`，再检查 `/alerts` 并对每个通道发送通道测试。在此之前升级后的 worker 不投递旧标签通道，这段时间的告警会丢失。按角色或自动回退恢复的旧版 API 重新升级前，不要通过它更改通道目标，否则所有已升级 worker 的历史 gate 失败，worker 验证随之失败。迁移后不支持把 worker 回退到该版本以下。详见 [告警与通知](notifications.md) 的「升级到按凭据目标封装」。
+升级到按凭据目标封装通知 secret 的版本时：批次期间不要更改通道目标或保存通道 secret；最后一个 API 和 worker 实例运行新版本后，立即在 worker 角色运行 `bind-notification-secrets`，再检查 `/alerts` 并对每个通道发送通道测试。在此之前升级后的 worker 不投递旧标签通道，这段时间内用完尝试次数的告警会丢失。按角色或自动回退恢复的旧版 API 重新升级前，不要通过它更改通道目标；经它更改已绑定通道的目标而未提供新 secret 时，所有已升级 worker 的历史 gate 失败，worker 验证随之失败。迁移后不支持把 worker 回退到该版本以下。详见 [告警与通知](notifications.md) 的「升级到按凭据目标封装」。
 
 备份宿主模板按 UID/GID 101 运行，仅把本节点受控 `storage_root` 下三个 sealed capsule 目录绑定为只读，backup-spool 绑定为可写。`deploy/backup/gatebeam-backup-export.service` 的 `/srv/gatebeam/storage` 必须与 provision-node 的实际根目录一致；启用 timer 前核对只读 snapshot DB 文件、恢复公共 recipient/epoch、主机上的固定版本二进制与输出目录权限。模板不会读取四个在线秘密目录。
 

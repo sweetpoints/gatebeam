@@ -42,7 +42,7 @@ gatebeam-admin --operation bind-notification-secrets --config <worker 角色 mai
 迁移前后的代价与限制：
 
 - **投递间隙，告警会丢失。** 迁移完成前，所有既有通道都是旧标签。升级后的 worker 对这些通道领取的每次投递（告警或通道测试）都会失败；迁移前用完上文尝试次数的投递结束为 `failed`，迁移不会重发，这些告警是丢失而不是延迟。仍有旧版 worker 领取部分投递时只是部分中断。迁移后在 `/alerts` 检查窗口内失败的投递，并对每个通道发送一次通道测试。
-- **升级后的 API 与旧版 worker 并存。** 混合版本期间，经升级后的 API 保存的 secret 按凭据目标封装，旧版 worker 的历史 gate 会在该行失败（效果见下一条），直到 worker 升级。worker 回退后，经旧版 API 重新提交该 secret 也能清除失败（该行回到旧标签）。
+- **升级后的 API 与旧版 worker 并存。** 混合版本期间，经升级后的 API 保存的 secret 按凭据目标封装，旧版 worker 的历史 gate 会在该行失败，直到 worker 升级：启动、就绪检查和 `POST /capabilities/verify` 的效果同下一条；旧版 `verify-role` 和 `rewrap-role` 也失败，但不列出通道，旧版也没有迁移操作。worker 回退后，经旧版 API 重新提交该 secret 也能清除失败（该行回到旧标签）。
 - **旧版 API。** 低于本版本的 API 不执行上述凭据目标规则。这包括逐节点批次中尚未升级的节点、按角色先升级 worker 时留下的 API，以及按角色回退或升级执行器自动回退恢复的 API（迁移后也一样）。升级批次期间不要更改通道目标或保存通道 secret；旧版 API 重新升级前，不要通过它更改通道目标。经旧版 API 更改已绑定通道的目标而未提供新 secret，该行按两种标签都无法打开，所有已升级 worker 的历史 gate 失败：
   - worker 启动或重启时退出；
   - 运行中的 worker 在下一次就绪检查时全局任务就绪失败，所有通道都不再投递通知，也不再领取队列中的其他全局任务，本地清理工作继续；
