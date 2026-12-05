@@ -43,7 +43,7 @@ const (
 // reseal returns the label this pass reseals a row under, "" to leave the row
 // as it is, and false when the pass cannot accept the row. opened is the label
 // the row opened under ("" for none) and bound its destination label ("" when
-// the stored metadata names no destination).
+// the stored metadata does not decode).
 func (p secretsPass) reseal(opened, bound string) (string, bool) {
 	switch {
 	case opened == "":
