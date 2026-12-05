@@ -44,13 +44,16 @@ func New(s Service, ping func(context.Context) error, cfg Config, registrations 
 	if !cfg.Production {
 		cookieName = "gatebeam-dev"
 	}
-	slots := make(chan struct{}, 2)
+	admission := newWriteAdmission(s, cookieName)
 	echos.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c *echo.Context) error {
 			c.Response().Header().Set("X-Request-ID", requestID())
 			c.Response().Header().Set("Cache-Control", "no-store")
 			c.Response().Header().Set("X-Content-Type-Options", "nosniff")
 			c.Response().Header().Set("Referrer-Policy", "no-referrer")
+			ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
+			defer cancel()
+			c.SetRequest(c.Request().WithContext(ctx))
 			if c.Request().Method != "GET" && c.Request().Method != "HEAD" {
 				origin := c.Request().Header.Get("Origin")
 				if origin != cfg.Origin && !(origin == "" && strings.HasPrefix(c.Request().Header.Get("Authorization"), "Bearer ")) {
@@ -60,16 +63,12 @@ func New(s Service, ping func(context.Context) error, cfg Config, registrations 
 				if !bodylessLogout && !strings.HasPrefix(c.Request().Header.Get("Content-Type"), "application/json") {
 					return restError(c, 415, "unsupported_media_type", "JSON required")
 				}
-				select {
-				case slots <- struct{}{}:
-					defer func() { <-slots }()
-				default:
+				release, ok := admission.admit(c)
+				if !ok {
 					return restError(c, 503, "unavailable", "service busy")
 				}
+				defer release()
 			}
-			ctx, cancel := context.WithTimeout(c.Request().Context(), 10*time.Second)
-			defer cancel()
-			c.SetRequest(c.Request().WithContext(ctx))
 			return next(c)
 		}
 	})
@@ -120,7 +119,7 @@ func New(s Service, ping func(context.Context) error, cfg Config, registrations 
 		}
 		return c.JSON(200, map[string]string{"status": "ready"})
 	})
-	echos.POST("/auth/login", func(c *echo.Context) error {
+	admission.registerAnonymous(echos, "/auth/login", func(c *echo.Context) error {
 		var v struct {
 			Name     string `json:"name"`
 			Password string `json:"password"`
@@ -134,7 +133,7 @@ func New(s Service, ping func(context.Context) error, cfg Config, registrations 
 		}
 		return c.JSON(200, out)
 	})
-	echos.POST("/auth/login/finish", func(c *echo.Context) error {
+	admission.registerAnonymous(echos, "/auth/login/finish", func(c *echo.Context) error {
 		var v struct {
 			Challenge string `json:"challenge_id"`
 			Code      string `json:"code"`
@@ -149,7 +148,7 @@ func New(s Service, ping func(context.Context) error, cfg Config, registrations 
 		c.SetCookie(&http.Cookie{Name: cookieName, Value: out.Token, Path: "/", Expires: out.Expires, Secure: cfg.Production, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		return c.JSON(200, out)
 	})
-	echos.POST("/auth/enroll", func(c *echo.Context) error {
+	admission.registerAnonymous(echos, "/auth/enroll", func(c *echo.Context) error {
 		var v struct {
 			Invite   string `json:"invite_id"`
 			Password string `json:"password"`
@@ -173,7 +172,7 @@ func New(s Service, ping func(context.Context) error, cfg Config, registrations 
 		}
 		return c.JSON(200, out)
 	})
-	echos.POST("/auth/recover", func(c *echo.Context) error {
+	admission.registerAnonymous(echos, "/auth/recover", func(c *echo.Context) error {
 		var v struct {
 			Name     string `json:"name"`
 			Password string `json:"password"`
@@ -195,7 +194,7 @@ func New(s Service, ping func(context.Context) error, cfg Config, registrations 
 		}
 		return c.JSON(200, out)
 	})
-	echos.POST("/auth/logout", func(c *echo.Context) error {
+	admission.registerAnonymous(echos, "/auth/logout", func(c *echo.Context) error {
 		if e := s.Logout(c.Request().Context(), token(c), c.Request().Header.Get("X-CSRF-Token")); e != nil {
 			return failure(c, e)
 		}
