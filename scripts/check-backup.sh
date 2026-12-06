@@ -2,7 +2,6 @@
 set -eu
 cd "$(dirname "$0")/.."
 bounded(){ python3 scripts/bounded-command.py "$@"; }
-python3 scripts/aggregate-command.py 120 go test -count=1 -p 2 -timeout 90s ./internal/modules/backup/...
 # The product CLI fixture must always correspond to this checkout.
 python3 scripts/aggregate-command.py 120 sh scripts/build-edge.sh
 export GATEBEAM_I4_BINARY="$PWD/.work/build/gatebeam"
@@ -21,4 +20,4 @@ export GATEBEAM_TEST_S3="http://127.0.0.1:$port"
 ready=0
 for i in $(seq 1 20);do if bounded 2 curl -s -o /dev/null "$GATEBEAM_TEST_S3/";then ready=1;break;fi;sleep 1;done
 [ "$ready" = 1 ] || { echo 'S3 readiness deadline' >&2;exit 1; }
-sh scripts/check-db.sh ./tests/integration/backup ./internal/composition -v
+sh scripts/check-db.sh ./internal/modules/backup/... ./tests/integration/backup ./internal/composition -v
