@@ -55,11 +55,20 @@ Use the `gh` CLI for all operations.
 - One feature per directory: `.scratch/<feature-slug>/`
 - The spec is `.scratch/<feature-slug>/spec.md`
 - Implementation issues are one file per ticket at `.scratch/<feature-slug>/issues/<NN>-<slug>.md`, numbered from `01`, never a single combined tickets file
-- A ticket's header holds its triage roles: one `**Category:**` line and one `**Status:**` line (see `triage-labels.md` for the role strings). Any other status inside the file uses its own label, such as `**Brief status:**`.
+- A ticket's header, everything above its first `## ` heading, holds its triage roles: one `**Category:**` line and one `**Status:**` line (see `triage-labels.md` for the role strings). Any other status inside the file uses its own label, such as `**Brief status:**`.
 - **Close**: once GitHub has merged the pull request that carries a ticket's fix, add a `**Fixed in:** <merge commit>` header line under the ticket's `**Status:**` line.
   - Get the merge commit from `gh pr view <n> --json mergeCommit --jq .mergeCommit.oid`.
   - A squash merge makes a new commit. So a local commit, a pushed branch or an open pull request is never the **Fixed in** commit; note those under `## Comments` instead.
   - A ticket with `**Fixed in:**` is done: it counts as resolved for `Blocked by` and is never listed as open work.
+- **List agent-ready tickets**: a ticket is agent-ready when its header has the line `**Status:** ready-for-agent`, with only whitespace after it, and no `**Fixed in:**` line. Run from the main checkout's root, this prints each such ticket, followed by the last `Blocked by:` or `**Blocked by:**` line in its header, if there is one. Keep a ticket's `Blocked by` line in its header so that the command shows it.
+
+  ```sh
+  find .scratch -path '*/issues/*.md' -exec awk '/^## /{exit} /^\*\*Status:\*\* ready-for-agent[[:space:]]*$/{r=1} /^\*\*Fixed in:\*\*/{d=1} /^(\*\*)?Blocked by:/{b=$0} END{if(r&&!d) print FILENAME (b?"  "b:"")}' {} \;
+  ```
+
+  - The command does not check blockers. A local ticket that a `Blocked by` line lists counts as resolved once it has a `**Fixed in:**` line (**Close**).
+  - Wayfinder tickets carry no `**Status:**` line, so the command never lists them.
+  - On GitHub, use **List issues** with `--label ready-for-agent`, and drop an issue that has an open blocker, read as in **Blocking** under **Wayfinding operations**, **GitHub form**.
 - Comments and conversation history append to the bottom of the file under a `## Comments` heading
 
 ## Security advisories
