@@ -65,7 +65,7 @@ overlay=$(python3 scripts/go-test-overlay.py --base origin/main) &&
   - It says that the full gate is the required checks.
   - It does not present a local `scripts/check-go.sh` or `scripts/check-db.sh` run as the gate.
 - **Race runs are local.** CI has no race-detector stage, so a `-race` run is local evidence and names its package.
-- **Pick the right script for a package.** Before running a package with `scripts/check-db.sh`, find its stage in `scripts/check-system.py`. For example, `./internal/composition` runs through `scripts/check-backup.sh`, which starts the S3 fixture.
+- **Pick the right script for a package.** Before running a package with `scripts/check-db.sh`, find the stages that run it in `scripts/acceptance_stages.py`, which records each stage's Go test runs with their packages, build tags and filters. For example, the tests of `./internal/composition` that need only the `integration` tag run in full only through `scripts/check-backup.sh`, which starts the S3 fixture.
 
 ## Merge
 
