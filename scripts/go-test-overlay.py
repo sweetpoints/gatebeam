@@ -73,6 +73,9 @@ import shutil
 import subprocess
 import sys
 
+import git_changes
+from git_changes import GitError, changed_paths
+
 PROGRAM = "go-test-overlay"
 DEFAULT_OUT = "go-overlay"
 
@@ -89,11 +92,10 @@ def run_git(root, *args):
 
 
 def git(root, *args):
-    result = run_git(root, *args)
-    if result.returncode != 0:
-        detail = result.stderr.decode(errors="replace").strip()
-        raise UsageError("git %s failed: %s" % (args[0], detail))
-    return result.stdout
+    try:
+        return git_changes.git(root, *args)
+    except GitError as error:
+        raise UsageError(str(error)) from error
 
 
 def checkout_root():
@@ -183,14 +185,15 @@ def holds_go_source(root, directory):
 
 def changed_inputs(root, tree, entries):
     """Non-test files of Go package directories that differ from TREE, or are untracked."""
-    listed = git(root, "diff", "--name-only", "--no-renames", "--no-ext-diff",
-                 "--ignore-submodules=all", "-z", tree, "--")
-    listed += git(root, "ls-files", "-z", "--others", "--exclude-standard")
+    try:
+        listed = changed_paths(root, tree)
+    except GitError as error:
+        raise UsageError(str(error)) from error
     at_base = {posixpath.dirname(path) for path, (_, kind, _) in entries.items()
                if kind == "blob" and go_source(posixpath.basename(path))}
     in_checkout = {}
     found = []
-    for path in sorted({path.decode() for path in listed.split(b"\0") if path}):
+    for path in listed:
         if path.endswith("_test.go"):
             continue
         if path not in entries and not os.path.lexists(os.path.join(root, *path.split("/"))):

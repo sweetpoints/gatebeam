@@ -204,6 +204,11 @@ def module_of(directory, module_roots):
     return max(containing, key=lambda root: 0 if root == '.' else len(root), default=None)
 
 
+def pattern_skips(directory):
+    """Whether a /... pattern leaves out DIRECTORY by its path: a part named testdata or vendor, or starting with . or _."""
+    return any(part in ('testdata', 'vendor') or part[:1] in '._' for part in directory.split(os.sep) if part not in ('', '.'))
+
+
 def pattern_matches(pattern, directory, module_roots):
     """Whether a package pattern, relative to the repository root, names the package in DIRECTORY.
 
@@ -219,7 +224,7 @@ def pattern_matches(pattern, directory, module_roots):
         below = directory[len(prefix):]
     else:
         return False
-    if any(part in ('testdata', 'vendor') or part[:1] in '._' for part in below.split(os.sep) if part not in ('', '.')):
+    if pattern_skips(below):
         return False
     return module_of(directory, module_roots) == module_of(prefix, module_roots)
 
