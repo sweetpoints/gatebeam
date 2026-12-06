@@ -1,5 +1,4 @@
 """go-test-overlay.py points Go at base-commit content, files outside the checkout and deletions, and leaves the checkout untouched."""
-import ast
 import json
 import os
 from pathlib import Path
@@ -9,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from acceptance_stages import STAGES
 
 SCRIPT = Path(__file__).resolve().with_name("go-test-overlay.py")
 
@@ -71,14 +72,10 @@ GO_ENV = {"GOENV": "off", "GOFLAGS": "", "GOWORK": "off", "GOTOOLCHAIN": "local"
 
 
 def stage_packages(script):
-    """Return the arguments scripts/check-system.py passes to SCRIPT's stage."""
-    module = ast.parse(SCRIPT.with_name("check-system.py").read_text())
-    for node in ast.walk(module):
-        if (isinstance(node, ast.Assign) and isinstance(node.value, ast.List)
-                and any(isinstance(target, ast.Name) and target.id == "stages" for target in node.targets)):
-            for _, _, command in ast.literal_eval(node.value):
-                if command[0] == script:
-                    return command[1:]
+    """Return the arguments that SCRIPT's stage row in scripts/acceptance_stages.py passes to it."""
+    for stage in STAGES:
+        if stage.command[0] == script:
+            return list(stage.command[1:])
     raise AssertionError("no stage runs %s" % script)
 
 

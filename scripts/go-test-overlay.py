@@ -54,7 +54,7 @@ failure, a skip or "no tests to run" shows nothing about the base.
 
 -overlay reaches only the go command it is passed to. scripts/check-db.sh
 passes it to its one go test; give it only packages its stage in
-scripts/check-system.py runs (./internal/platform/... among them, not
+scripts/acceptance_stages.py runs (./internal/platform/... among them, not
 ./internal/composition, which runs through scripts/check-backup.sh). A stage
 script that builds binaries before its tests takes the overlay as
 GOFLAGS=-overlay="$overlay", which applies it to every go command the script

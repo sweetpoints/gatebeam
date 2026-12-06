@@ -122,13 +122,32 @@ func TestCompositionProcessCapabilities(t *testing.T) {
 }
 
 func TestFullAcceptanceRequiresExplicitDualNodeGate(t *testing.T) {
-	script, e := os.ReadFile(filepath.Join("..", "..", "scripts", "check-system.py"))
-	if e != nil {
-		t.Fatal(e)
+	read := func(file string) string {
+		script, e := os.ReadFile(filepath.Join("..", "..", "scripts", file))
+		if e != nil {
+			t.Fatal(e)
+		}
+		return string(script)
 	}
-	for _, required := range []string{"dual-node-runtime-control-upgrade-capacity", "scripts/check-multinode.sh", ".work/artifacts/manifest.json", "tests/fixtures/multinode/config.json", "tests/fixtures/multinode/budget.json", "GATEBEAM_COMPOSE_EXACT_IMAGES"} {
-		if !strings.Contains(string(script), required) {
-			t.Fatalf("full acceptance missing %s", required)
+	// The dual-node row runs from its Stage( to the next one.
+	stages := read("acceptance_stages.py")
+	start := strings.Index(stages, "Stage('dual-node-runtime-control-upgrade-capacity'")
+	if start < 0 {
+		t.Fatal("full acceptance missing the dual-node stage in scripts/acceptance_stages.py")
+	}
+	row := stages[start+len("Stage("):]
+	if end := strings.Index(row, "Stage("); end >= 0 {
+		row = row[:end]
+	}
+	for _, required := range []string{"scripts/check-multinode.sh", ".work/artifacts/manifest.json", "tests/fixtures/multinode/config.json", "tests/fixtures/multinode/budget.json"} {
+		if !strings.Contains(row, required) {
+			t.Fatalf("full acceptance missing %s in the dual-node row", required)
+		}
+	}
+	system := read("check-system.py")
+	for _, required := range []string{"from acceptance_stages import rows", "GATEBEAM_COMPOSE_EXACT_IMAGES"} {
+		if !strings.Contains(system, required) {
+			t.Fatalf("full acceptance missing %s in scripts/check-system.py", required)
 		}
 	}
 }

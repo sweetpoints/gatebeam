@@ -8,7 +8,7 @@ These rules apply to every change: comments and docs in the diff, the commit mes
 
 1. **Every path.** A statement holds on every path the code takes: each CI shard, each architecture, release images and each role. `.github/workflows/acceptance.yml` runs the shards of `scripts/acceptance_phases.py` as parallel jobs, so a stage in one shard has no order relative to a stage in another. Narrow a statement until it holds everywhere, or name the condition it needs.
 2. **Every case.** A statement about what code covers names each case it covers, not only the main one.
-3. **The step that does it.** A statement that something runs, builds, fails, comes first or fits a budget names the stage or script that does it, as that script, `scripts/check-system.py`, `.github/workflows/acceptance.yml` and `.github/actions/native-acceptance/action.yml` define it. Type-checks (`go vet`), builds and runs are three different claims.
+3. **The step that does it.** A statement that something runs, builds, fails, comes first or fits a budget names the stage or script that does it, as that script, `scripts/acceptance_stages.py`, `scripts/check-system.py`, `.github/workflows/acceptance.yml` and `.github/actions/native-acceptance/action.yml` define it. Type-checks (`go vet`), builds and runs are three different claims.
 4. **Embargoed changes.** On a change that closes an embargoed flaw, narrow or drop a statement instead of naming a condition (**Public text of a change that closes an embargoed flaw**, rule 2).
 
 ## Public text of a change that closes an embargoed flaw

@@ -10,6 +10,7 @@ from acceptance_budget import aggregate
 from acceptance_log import stage_tests_section
 from ci import validate_software_performance
 from acceptance_phases import DUAL_NODE_STAGE, EXECUTION_GROUPS, MULTINODE_SHARDS, SHARDS, ci_context
+from acceptance_stages import rows
 
 root = pathlib.Path(__file__).resolve().parent.parent
 out = root / '.work' / 'system-acceptance'
@@ -21,31 +22,7 @@ env['GATEBEAM_COMPOSE_EXACT_IMAGES'] = '1'
 env['GATEBEAM_ACCEPTANCE_REPORT_DIR'] = str(out)
 # Acceptance stays hermetic even where a developer's shared test database runs.
 env['GATEBEAM_TEST_DB'] = 'owned'
-# Budgets compose existing bounded setup/build commands and per-package90s tests.
-# In particular the measured native PKI ~74s package is its own DB stage, rather
-# than being appended after all packages inside one global120s watchdog.
-stages = [
- ('go-and-architecture', 650, ['scripts/check-go.sh']),
- ('contracts', 300, ['scripts/check-system.sh', 'contracts']),
- ('fixed-images', 1650, ['scripts/build-system.sh']),
- ('core-transactions', 450, ['scripts/check-db.sh', './internal/platform/...', './internal/modules/identity/...', './internal/modules/ingress/...', './internal/integration/...', './internal/modules/deployment/...', './internal/modules/notification/...', './tests/architecture', './tests/integration/publication', './tests/integration/events', './tests/integration/roles', './tests/fixtures/deployment']),
- ('public-client-process-faults', 450, ['scripts/check-pki.sh', 'public-client']),
- ('standard-ca-rotation-restart', 600, ['scripts/check-pki.sh', 'acme']),
- ('owned-dns01', 210, ['scripts/check-dns01.sh']),
- ('native-edge-supervisor', 450, ['scripts/check-edge.sh', 'supervisor']),
- ('archive-query', 420, ['scripts/check-logs.sh']),
- ('backup-recovery', 420, ['scripts/check-backup.sh']),
- ('compose-runtime', 450, ['scripts/check-compose.sh']),
- ('dual-node-runtime-control-upgrade-capacity', 900, ['scripts/check-multinode.sh','--manifest','.work/artifacts/manifest.json','--nodes','tests/fixtures/multinode/config.json','--budget','tests/fixtures/multinode/budget.json']),
- ('browser-auth', 450, ['scripts/check-web.sh', 'auth']),
- ('browser-ingress', 600, ['scripts/check-web.sh', 'ingress']),
- ('browser-pki', 600, ['scripts/check-web.sh', 'pki']),
- ('browser-operations', 750, ['scripts/check-web.sh', 'operations']),
- ('capacity-100k', 910, ['scripts/check-capacity.sh', 'small']),
- ('capacity-1m', 910, ['scripts/check-capacity.sh', 'million']),
- ('capacity-4096', 610, ['scripts/check-capacity.sh', 'maxobjects']),
- ('capacity-near2gib', 910, ['scripts/check-capacity.sh', 'near']),
-]
+stages = rows()
 result = {'source_commit': subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'], text=True).strip(), 'source_dirty':bool(subprocess.check_output(['git','-C',str(root),'status','--porcelain'],text=True).strip()), 'execution':env.get('GATEBEAM_ACCEPTANCE_EXECUTION','native'), 'aggregate_budget_factor':int(aggregate(1)), 'required_stages':[s[0] for s in stages], 'stages':[], 'complete':False}
 if result['execution'] == 'native':
     result.update(acceptance_policy='native-full20', performance_certification='route-budget-verified')
