@@ -55,7 +55,7 @@ type channelAdmin struct {
 }
 
 // sentSecrets is the sender for every channel kind. It records each channel's
-// destination and the secret it is handed.
+// id, kind, host and port, and the secret it is handed.
 type sentSecrets struct {
 	mu   sync.Mutex
 	list []sentSecret
