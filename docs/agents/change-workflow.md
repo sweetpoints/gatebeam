@@ -16,16 +16,25 @@ In the main checkout, run `git config core.hooksPath .githooks`; every worktree 
   - Elsewhere, run `git fetch origin && git worktree add --no-track -b <area>/<topic> .worktrees/<topic> origin/main`.
 - A Claude Code session isolated by `EnterWorktree` cannot edit the main checkout, and that includes `.scratch/`. See `docs/agents/issue-tracker.md`, **Local markdown conventions**.
 
+## Review and local runs
+
+Every change takes these steps in this order.
+
+1. While developing, run single tests, such as `go test -run '^TestName$' ./internal/<package>/`, or the package's stage script with `-run` where it takes one (**Pick the right script** below).
+2. Before the code review, draft the commit message and the PR body's Summary and Merge Danger, in files outside the checkout so that they are never committed. Review the uncommitted change: run `git add -N .` so that new files show in the diff, then give the code review the diff command `git diff $(git merge-base HEAD origin/main)`, because a `...HEAD` diff sees only commits. Give the drafts' paths to the Standards pass, apart from any spec. It reviews them with the diff against `CODING_STANDARDS.md`, **Accuracy of public text**.
+3. After the review is settled, commit. Then run the stage script of every package the change touches (**Pick the right script** below), and `scripts/check-go.sh` when the change touches Go code or closes an embargoed flaw, on that commit. This run is the local evidence. In this repo it takes the place of a skill's "full test suite once at the end" and comes after the review and the commit; the full suite runs in CI (**Pull request evidence**).
+4. After that run, change the diff only for an upheld finding, and rerun only the packages it touches. Edits to the PR body need no amend and no rerun.
+5. Before you publish text written after the review, such as the Evidence section or a later `gh pr edit`, check it against `CODING_STANDARDS.md`, **Accuracy of public text**, and on an embargoed change also against **Public text of a change that closes an embargoed flaw**.
+
 ## Embargoed flaw
 
 This section applies to a change that closes an embargoed flaw (`AGENTS.md`, **Outward text**).
 
 1. In the main checkout, before entering the worktree, write the ticket's **Public-text limits** and `.scratch/<feature-slug>/outward-terms.txt` (`docs/agents/issue-tracker.md`, **Embargoed tickets**). `<feature-slug>` is the ticket's `.scratch/` folder.
 2. Still there, pick the branch name and mark it: `git config branch.<area>/<topic>.embargo <feature-slug>`. The mark stays when `git branch -m` later gives the worktree's branch that name. The hooks scan the branch name too, so it carries the guarantee and leaves the feature slug out. The step is done when `git config --get branch.<area>/<topic>.embargo` prints the slug.
-3. Before the first commit, draft the commit message and the PR body. Review them together with the diff against `CODING_STANDARDS.md` (**Public text**), alongside the code review. The scan matches the private terms everywhere, names and paths included; what a name says is for the review.
-4. After that review is settled, run `scripts/check-go.sh` and the stage script of every package the change touches (**Pick the right script** below) on the head commit. The step is done when all of them pass.
-5. After that run, change the diff only for an upheld finding, and rerun only the packages it touches. Edits to the PR body need no amend and no rerun.
-6. Scan the PR body before you publish it, and the squash subject and body before you merge:
+3. Before the first commit, draft the commit message and the whole PR body except the Evidence results, which wait for the run (**Review and local runs**, steps 2 and 3). The review also checks them, and the diff, against `CODING_STANDARDS.md`, **Public text of a change that closes an embargoed flaw**. The scan matches the private terms everywhere, names and paths included; what a name says is for the review.
+4. After that review is settled, run the checks of **Review and local runs**, steps 3 and 4. The step is done when all of them pass.
+5. Scan the PR body before you publish it, and the squash subject and body before you merge:
    - `scripts/check-outward-text.py --branch <branch> --text <file>` before `gh pr create`;
    - the same command on the squash subject and body before `gh pr merge`.
 
