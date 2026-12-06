@@ -7,6 +7,7 @@ import re
 import subprocess
 import time
 from acceptance_budget import aggregate
+from acceptance_log import stage_tests_section
 from ci import validate_software_performance
 from acceptance_phases import DUAL_NODE_STAGE, EXECUTION_GROUPS, MULTINODE_SHARDS, SHARDS, ci_context
 
@@ -78,7 +79,8 @@ for name, budget, command in stages:
     budget=aggregate(budget)
     print(f'RUN {name} budget={budget:g}s base_budget={base_budget}s', flush=True)
     start = time.monotonic()
-    with (out / (name+'.log')).open('wb') as log:
+    log_path = out / (name+'.log')
+    with log_path.open('wb') as log:
         code = subprocess.call(['python3', 'scripts/bounded-command.py', str(budget), 'sh', *command], cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
     if name == 'public-client-process-faults' and code == 0 and result['execution'] == 'software-emulated-vm':
         try:
@@ -89,13 +91,18 @@ for name, budget, command in stages:
             print(f'FAIL software performance evidence: {error}', flush=True)
             code = 1
     elapsed = time.monotonic()-start
-    result['stages'].append({'name':name,'base_budget_seconds':base_budget,'budget_seconds':budget,'seconds':round(elapsed,3),'exit_code':code,'log':str(out/(name+'.log'))})
+    result['stages'].append({'name':name,'base_budget_seconds':base_budget,'budget_seconds':budget,'seconds':round(elapsed,3),'exit_code':code,'log':str(log_path)})
     save()
-    print(f'{"PASS" if code == 0 else "FAIL"} {name} elapsed={elapsed:.3f}s log={out/(name+".log")}', flush=True)
+    print(f'{"PASS" if code == 0 else "FAIL"} {name} elapsed={elapsed:.3f}s log={log_path}', flush=True)
+    log_text = log_path.read_text(errors='replace')
+    # The jobs of acceptance.yml keep no stage log; print the log's package
+    # result, --- SKIP: and top-level --- PASS: and --- FAIL: lines, within
+    # the bound in acceptance_log.py.
+    print(stage_tests_section(name, log_text), flush=True)
     if code and keep_going:
         # Surface a bounded failure excerpt immediately while later gates run;
         # the complete file remains in the guest workspace for this job.
-        lines = (out / (name+'.log')).read_text(errors='replace').splitlines()
+        lines = log_text.splitlines()
         print('FAILED STAGE DIAGNOSTICS '+name, flush=True)
         summary = [line for line in lines if line.startswith('START ') or re.search(r'--- FAIL:|_test\.go:\d+:', line)]
         # Large Nginx configuration dumps can otherwise push the actual first
