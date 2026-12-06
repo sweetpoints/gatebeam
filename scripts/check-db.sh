@@ -12,6 +12,9 @@
 # through another stage script. Before running a package here, find its stage
 # in scripts/acceptance_stages.py (./internal/composition: in full through
 # scripts/check-backup.sh, TestWebBrowser alone through scripts/check-web.sh).
+# For a pull request's local evidence, scripts/check-touched.py runs the
+# stages, other than contracts, that test the Go packages a branch touches;
+# Evidence quotes the head SHA from its summary.
 set -eu
 cd "$(dirname "$0")/.."
 command -v docker >/dev/null || { echo 'Docker required' >&2; exit 127; }

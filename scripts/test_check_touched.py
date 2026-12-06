@@ -1,0 +1,350 @@
+"""check-touched.py finds the Go packages a branch touches, the stages that run them and the test
+functions no stage selects, runs those stages in order, and records the commit it ran on."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import stat
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from acceptance_budget import aggregate
+from acceptance_phases import DUAL_NODE_STAGE
+
+SCRIPT = Path(__file__).resolve().with_name('check-touched.py')
+SPEC = importlib.util.spec_from_file_location('check_touched', SCRIPT)
+touched_script = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(touched_script)
+
+ROOTS = ['.', 'gatebeam-ca']
+RUNTIME = 'internal/modules/deployment/application/runtime'
+SUPERVISOR_FILTER = 'TestNative|TestOfflineOCSPNativeColdRestart|TestOfflineLogRotationPreservesUnarchivedData'
+
+
+class Repository:
+    """A git repository in a temporary directory, on branch work."""
+
+    def __init__(self, directory):
+        self.root = Path(directory)
+        self.git('init', '-q', '-b', 'work')
+        self.git('config', 'user.email', 'test@example.com')
+        self.git('config', 'user.name', 'test')
+        self.git('config', 'commit.gpgsign', 'false')
+
+    def git(self, *args):
+        return subprocess.run(['git', *args], cwd=self.root, check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, relative, text='package x\n'):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def commit(self, message):
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', message)
+        return self.git('rev-parse', 'HEAD')
+
+
+class TouchedPackages(unittest.TestCase):
+    def test_touched_packages_count_committed_uncommitted_deleted_and_untracked_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Repository(directory)
+            for relative in ('go.mod', 'internal/a/a.go', 'internal/b/b_test.go', 'internal/gone/g.go',
+                             'internal/c/c.go', 'internal/a/testdata/in.json', 'web/x.ts', 'docs/readme.md'):
+                repo.write(relative)
+            base = repo.commit('base')
+            repo.git('branch', 'base')
+            # A change on the base branch after the fork is not the branch's.
+            repo.git('checkout', '-q', 'base')
+            repo.write('internal/c/c.go', 'package c\n\nvar later = 1\n')
+            repo.commit('later on base')
+            repo.git('checkout', '-q', 'work')
+            repo.write('internal/a/a.go', 'package a\n\nvar changed = 1\n')
+            repo.commit('committed change')
+            repo.write('internal/b/b_test.go', 'package b\n\nvar uncommitted = 1\n')
+            (repo.root / 'internal/gone/g.go').unlink()
+            repo.write('internal/new/n.go')
+            repo.write('internal/_old/o.go')
+            repo.write('internal/a/testdata/in.json', '{}\n')
+            repo.write('web/x.ts', 'export {}\n')
+            merge_base = repo.git('merge-base', 'base', 'HEAD')
+            self.assertEqual(merge_base, base)
+            packages, unmapped = touched_script.touched(repo.root, merge_base)
+        self.assertEqual(packages, ['internal/a', 'internal/b', 'internal/gone', 'internal/new'])
+        self.assertEqual(unmapped, ['internal/_old/o.go', 'internal/a/testdata/in.json', 'web/x.ts'])
+
+
+class Mapping(unittest.TestCase):
+    def test_each_package_lists_the_runs_that_test_it_with_tags_and_filters(self):
+        composition = touched_script.stage_runs('internal/composition', ROOTS)
+        self.assertIn(('go-and-architecture', 'go-and-architecture'), composition)
+        self.assertIn(('backup-recovery', 'backup-recovery (-tags integration)'), composition)
+        self.assertIn(('browser-auth', 'browser-auth (-tags integration, -run ^TestWebBrowser$)'), composition)
+        self.assertEqual(len(composition), len(set(composition)))
+        runtime = touched_script.stage_runs(RUNTIME, ROOTS)
+        self.assertIn(('native-edge-supervisor', 'native-edge-supervisor'), runtime)
+        self.assertIn(('native-edge-supervisor', 'native-edge-supervisor (-tags native, -test.run %s)' % SUPERVISOR_FILTER),
+                      runtime)
+        self.assertIn((DUAL_NODE_STAGE, '%s (-tags integration, the scenarios of --suite all)' % DUAL_NODE_STAGE),
+                      touched_script.stage_runs('tests/integration/multinode', ROOTS))
+        self.assertEqual(touched_script.stage_runs('gatebeam-ca/internal/x', ROOTS)[0],
+                         ('go-and-architecture', 'go-and-architecture'))
+        self.assertEqual(touched_script.stage_runs('internal/a/testdata', ROOTS), [])
+
+
+class Coverage(unittest.TestCase):
+    def test_functions_no_stage_selects_are_listed_unless_allowlisted(self):
+        calls = [touched_script.stage_calls(stage) for stage in touched_script.STAGES]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / RUNTIME
+            runtime.mkdir(parents=True)
+            (runtime / 'native_test.go').write_text(
+                '//go:build native\n\npackage runtime\n\nfunc TestNativeBoot(t *testing.T) {}\n'
+                'func TestOtherNative(t *testing.T) {}\n')
+            (runtime / 'plain_test.go').write_text('package runtime\n\nfunc TestPlain(t *testing.T) {}\n')
+            (runtime / 'linux_only_test.go').write_text('//go:build linux\n\npackage runtime\n')
+            (runtime / '_draft_test.go').write_text('//go:build native\n\npackage runtime\n\nfunc TestDraft(t *testing.T) {}\n')
+            composition = root / 'internal/composition'
+            composition.mkdir(parents=True)
+            (composition / 'edge_test.go').write_text(
+                '//go:build integration && native\n\npackage composition\n\nfunc TestWebFaultEdge(t *testing.T) {}\n')
+            missing, problems = touched_script.unselected(root, RUNTIME, ROOTS, calls)
+            allowlisted, _ = touched_script.unselected(root, 'internal/composition', ROOTS, calls)
+            deleted = touched_script.unselected(root, 'internal/gone', ROOTS, calls)
+        self.assertEqual(missing, [RUNTIME + '/native_test.go TestOtherNative'])
+        self.assertEqual(len(problems), 1)
+        self.assertIn(RUNTIME + '/linux_only_test.go', problems[0])
+        self.assertEqual(allowlisted, [])
+        self.assertEqual(deleted, ([], []))
+
+
+class Plan(unittest.TestCase):
+    def test_check_go_runs_first_then_fixed_images_then_the_dual_node_stage_then_row_order(self):
+        self.assertEqual(touched_script.plan(set()), ([], False))
+        self.assertEqual(touched_script.plan({'core-transactions'}), (['go-and-architecture', 'core-transactions'], False))
+        self.assertEqual(touched_script.plan({'go-and-architecture', 'contracts'}), (['go-and-architecture'], True))
+        self.assertEqual(
+            touched_script.plan({'browser-auth', 'archive-query', 'standard-ca-rotation-restart', DUAL_NODE_STAGE}),
+            (['go-and-architecture', 'fixed-images', DUAL_NODE_STAGE, 'standard-ca-rotation-restart', 'archive-query',
+              'browser-auth'], False))
+
+    def test_prerequisites_name_what_each_stage_needs(self):
+        self.assertEqual(touched_script.prerequisites('core-transactions'), ['go', 'docker', 'Docker daemon'])
+        self.assertIn('docker buildx', touched_script.prerequisites('fixed-images'))
+        self.assertIn('rg', touched_script.prerequisites(DUAL_NODE_STAGE))
+        self.assertIn('GATEBEAM_TEST_OPENSSL', touched_script.prerequisites('standard-ca-rotation-restart'))
+        self.assertIn('nginx image', touched_script.prerequisites('native-edge-supervisor'))
+        self.assertIn('curl', touched_script.prerequisites('archive-query'))
+        operations = touched_script.prerequisites('browser-operations')
+        self.assertTrue({'nginx image', 'curl', 'pnpm', 'browser'} <= set(operations))
+        with tempfile.TemporaryDirectory() as directory:
+            openssl = Path(directory, 'openssl')
+            openssl.write_text('#!/bin/sh\n')
+            openssl.chmod(openssl.stat().st_mode | stat.S_IXUSR)
+            self.assertEqual(touched_script.check('go', {'PATH': directory}), 'go on PATH')
+            self.assertIsNotNone(touched_script.check('GATEBEAM_TEST_OPENSSL', {'PATH': directory}))
+            self.assertIsNone(touched_script.check('GATEBEAM_TEST_OPENSSL', {'PATH': '', 'GATEBEAM_TEST_OPENSSL': str(openssl)}))
+            self.assertIsNone(touched_script.check('openssl', {'PATH': directory}))
+            self.assertIsNotNone(touched_script.check('openssl', {'PATH': ''}))
+
+    def test_check_edge_and_check_web_pin_the_same_nginx_image(self):
+        image = touched_script.pinned_nginx_image()
+        web = (touched_script.ROOT / 'scripts/check-web.sh').read_text()
+        self.assertEqual(set(touched_script.NGINX_IMAGE.findall(web)), {image})
+
+    def test_stages_get_the_command_and_environment_check_system_gives_them(self):
+        """A run of scripts/check-system.py, stopped after its first stage, against bounded_command and stage_environment."""
+        # What scripts/check-system.sh full exports before it runs scripts/check-system.py.
+        base = {'PATH': os.environ['PATH'], 'GATEBEAM_BROWSER_CHANNEL': 'chromium',
+                'PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS': 'false'}
+        captured = []
+
+        def stage(command, **options):
+            captured.append((command, options['env']))
+            return 1
+
+        def source(command, **options):
+            return 'a' * 40 + '\n' if command[-1] == 'HEAD' else ''
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            script = root / 'scripts/check-system.py'
+            script.parent.mkdir()
+            script.write_text((touched_script.ROOT / 'scripts/check-system.py').read_text())
+            with mock.patch.dict(os.environ, base, clear=True), mock.patch('subprocess.call', side_effect=stage), \
+                    mock.patch('subprocess.check_output', side_effect=source), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    runpy.run_path(str(script), run_name='__main__')
+        first = touched_script.STAGES[0]
+        self.assertEqual(captured, [(touched_script.bounded_command(aggregate(first.budget), list(first.command)),
+                                     touched_script.stage_environment(base, root / '.work/system-acceptance'))])
+
+    def test_stages_run_in_the_environment_of_a_full_run(self):
+        env = touched_script.stage_environment({'GATEBEAM_BROWSER_CHANNEL': '', 'KEEP': '1'}, Path('/r'))
+        self.assertEqual(env['GATEBEAM_BROWSER_CHANNEL'], 'chrome')
+        self.assertEqual(env['KEEP'], '1')
+        self.assertEqual((env['GATEBEAM_TEST_DB'], env['GATEBEAM_COMPOSE_EXACT_IMAGES'], env['GATEBEAM_ACCEPTANCE_REPORT_DIR'],
+                          env['GATEBEAM_TEST_QUERY_IMAGE'], env['PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS']),
+                         ('owned', '1', '/r', 'gatebeam-query:local', 'false'))
+        self.assertEqual(touched_script.stage_environment({'GATEBEAM_BROWSER_CHANNEL': 'chromium'}, Path('/r'))
+                         ['GATEBEAM_BROWSER_CHANNEL'], 'chromium')
+
+
+class Run(unittest.TestCase):
+    """main() on a temporary repository, with stand-ins for running a stage and checking a prerequisite."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.repo = Repository(self.directory.name)
+        self.repo.write('.gitignore', '/.work/\n')
+        self.repo.write('go.mod', 'module gatebeam\n')
+        self.repo.write('internal/a/a.go')
+        self.base = self.repo.commit('base')
+        self.repo.git('branch', 'base')
+        self.calls = []
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def main(self, codes=None, missing=None, during=None, argv=('--base', 'base')):
+        codes, missing = codes or {}, missing or {}
+        self.probed = []
+
+        def probe(need, env):
+            self.probed.append(need)
+            return missing.get(need)
+
+        def run(root, budget, command, log_path, env):
+            name = next(stage.name for stage in touched_script.STAGES if list(stage.command) == command)
+            self.calls.append(name)
+            log_path.write_text('ok  \tgatebeam/x\t0.1s\n')
+            if during:
+                during()
+            return codes.get(name, 0)
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = touched_script.main(list(argv), root=self.repo.root, environ={'PATH': os.environ['PATH']},
+                                       run=run, probe=probe)
+        summary_path = self.repo.root / '.work/touched/summary.json'
+        summary = json.loads(summary_path.read_text()) if summary_path.exists() else None
+        return code, summary, output.getvalue()
+
+    def stages(self, summary):
+        return {entry['name']: entry for entry in summary['stages']}
+
+    def test_a_clean_run_records_the_commit_and_every_stage(self):
+        self.repo.write('tests/integration/logquery/q.go')
+        head = self.repo.commit('touch logquery')
+        code, summary, output = self.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls, ['go-and-architecture', 'fixed-images', 'archive-query'])
+        self.assertEqual(summary['head'], head)
+        self.assertEqual(len(summary['head']), 40)
+        self.assertEqual(summary['base'], {'ref': 'base', 'commit': self.base, 'merge_base': self.base})
+        self.assertTrue(summary['clean'])
+        self.assertTrue(summary['evidence_for_head'])
+        self.assertFalse(summary['importers_included'])
+        self.assertEqual([package['package'] for package in summary['packages']], ['tests/integration/logquery'])
+        archive = self.stages(summary)['archive-query']
+        self.assertEqual(archive['command'], ['scripts/check-logs.sh'])
+        self.assertEqual(archive['exit_code'], 0)
+        self.assertTrue(archive['log'].endswith('.work/touched/archive-query.log'))
+        self.assertIn('seconds', archive)
+        self.assertEqual(json.loads(output[output.index('\n{') + 1:output.rindex('}') + 1]), summary)
+        self.assertEqual(sorted(self.probed), sorted(set(self.probed)))
+
+    def test_contracts_is_skipped_as_covered_by_check_go(self):
+        self.repo.write('tests/e2e/e.go')
+        self.repo.commit('touch e2e')
+        code, summary, output = self.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls, ['go-and-architecture'])
+        self.assertEqual(self.stages(summary)['contracts']['skipped'], 'covered by scripts/check-go.sh')
+        self.assertIn('SKIP contracts: covered by scripts/check-go.sh', output)
+
+    def test_a_failing_check_go_stops_the_run(self):
+        self.repo.write('tests/integration/logquery/q.go')
+        self.repo.commit('touch logquery')
+        code, summary, _ = self.main(codes={'go-and-architecture': 1})
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls, ['go-and-architecture'])
+        self.assertEqual(self.stages(summary)['archive-query']['skipped'], 'not reached after scripts/check-go.sh failed')
+
+    def test_contracts_is_not_covered_when_check_go_fails(self):
+        self.repo.write('tests/e2e/e.go')
+        self.repo.commit('touch e2e')
+        code, summary, _ = self.main(codes={'go-and-architecture': 1})
+        self.assertEqual(code, 1)
+        self.assertEqual(self.stages(summary)['contracts']['skipped'], 'not reached after scripts/check-go.sh failed')
+
+    def test_a_later_failure_does_not_stop_the_run(self):
+        self.repo.write('tests/integration/edge/e.go')
+        self.repo.commit('touch edge')
+        code, summary, _ = self.main(codes={'public-client-process-faults': 1})
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls, ['go-and-architecture', 'public-client-process-faults', 'native-edge-supervisor'])
+        self.assertEqual(self.stages(summary)['public-client-process-faults']['exit_code'], 1)
+
+    def test_image_stages_need_a_passing_fixed_images_run(self):
+        self.repo.write('tests/integration/logquery/q.go')
+        self.repo.commit('touch logquery')
+        code, summary, _ = self.main(codes={'fixed-images': 1})
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls, ['go-and-architecture', 'fixed-images'])
+        self.assertEqual(self.stages(summary)['archive-query']['skipped'], 'missing prerequisite: a passing fixed-images run')
+
+    def test_a_stage_missing_a_prerequisite_is_skipped_and_named(self):
+        self.repo.write('tests/integration/logquery/q.go')
+        self.repo.commit('touch logquery')
+        code, summary, _ = self.main(missing={'docker buildx': 'docker buildx'})
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls, ['go-and-architecture'])
+        self.assertEqual(self.stages(summary)['fixed-images']['skipped'], 'missing prerequisite: docker buildx')
+        self.assertEqual(self.stages(summary)['archive-query']['skipped'], 'missing prerequisite: a passing fixed-images run')
+
+    def test_a_dirty_checkout_is_not_evidence_for_head(self):
+        self.repo.write('internal/a/a.go', 'package a\n\nvar uncommitted = 1\n')
+        code, summary, _ = self.main()
+        self.assertEqual(code, 0)
+        self.assertFalse(summary['clean'])
+        self.assertFalse(summary['evidence_for_head'])
+        self.assertIn('not evidence for HEAD', summary['note'])
+
+    def test_a_run_during_which_head_moves_is_not_evidence_for_head(self):
+        self.repo.write('internal/a/a.go', 'package a\n\nvar committed = 1\n')
+        self.repo.commit('change a')
+
+        def commit_again():
+            if len(self.calls) == 1:
+                self.repo.git('commit', '-q', '--allow-empty', '-m', 'during the run')
+
+        _, summary, _ = self.main(during=commit_again)
+        self.assertTrue(summary['clean'])
+        self.assertFalse(summary['evidence_for_head'])
+
+    def test_files_outside_go_packages_are_listed_as_not_mapped(self):
+        self.repo.write('web/x.ts', 'export {}\n')
+        self.repo.commit('touch web')
+        code, summary, output = self.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(summary['not_mapped'], ['web/x.ts'])
+        self.assertIn('not mapped: web/x.ts', output)
+
+    def test_an_unknown_base_is_a_usage_error(self):
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            code, summary, _ = self.main(argv=('--base', 'no-such-ref'))
+        self.assertEqual(code, 2)
+        self.assertIsNone(summary)
+        self.assertIn('base no-such-ref does not name a commit', errors.getvalue())
+
+
+if __name__ == '__main__':
+    unittest.main()

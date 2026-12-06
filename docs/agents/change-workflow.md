@@ -22,8 +22,8 @@ Every change takes these steps in this order.
 
 1. While developing, run single tests, such as `go test -run '^TestName$' ./internal/<package>/`, or the package's stage script with `-run` where it takes one (**Pick the right script** below).
 2. Before the code review, draft the commit message and the PR body's Summary and Merge Danger, in files outside the checkout so that they are never committed. Review the uncommitted change: run `git add -N .` so that new files show in the diff, then give the code review the diff command `git diff $(git merge-base HEAD origin/main)`, because a `...HEAD` diff sees only commits. Give the drafts' paths to the Standards pass, apart from any spec. It reviews them with the diff against `CODING_STANDARDS.md`, **Accuracy of public text**.
-3. After the review is settled, commit. Then run the stage script of every package the change touches (**Pick the right script** below), and `scripts/check-go.sh` when the change touches Go code or closes an embargoed flaw, on that commit. This run is the local evidence. In this repo it takes the place of a skill's "full test suite once at the end" and comes after the review and the commit; the full suite runs in CI (**Pull request evidence**).
-4. After that run, change the diff only for an upheld finding, and rerun only the packages it touches. Edits to the PR body need no amend and no rerun.
+3. After the review is settled, commit. Then, on that commit, run `scripts/check-touched.py`. It lists the Go packages the change touches, runs `scripts/check-go.sh` and the other stages that test them, except `contracts`, whose tests `scripts/check-go.sh` runs, and writes `.work/touched/summary.json`. When the summary lists no touched package and the change touches `go.mod` or `go.sum` or closes an embargoed flaw, also run `scripts/check-go.sh`. This run is the local evidence; the Evidence section quotes the `head` SHA from its summary. In this repo it takes the place of a skill's "full test suite once at the end" and comes after the review and the commit; the full suite runs in CI (**Pull request evidence**).
+4. After that run, change the diff only for an upheld finding. Then rerun `scripts/check-touched.py` on the new commit. When the fix is a commit of its own, `--base <the commit before it>` runs only the stages of the packages the fix touches. Quote the `head` SHA of each summary. Edits to the PR body need no amend and no rerun.
 5. Before you publish text written after the review, such as the Evidence section or a later `gh pr edit`, check it against `CODING_STANDARDS.md`, **Accuracy of public text**, and on an embargoed change also against **Public text of a change that closes an embargoed flaw**.
 
 ## Embargoed flaw
@@ -33,7 +33,7 @@ This section applies to a change that closes an embargoed flaw (`AGENTS.md`, **O
 1. In the main checkout, before entering the worktree, write the ticket's **Public-text limits** and `.scratch/<feature-slug>/outward-terms.txt` (`docs/agents/issue-tracker.md`, **Embargoed tickets**). `<feature-slug>` is the ticket's `.scratch/` folder.
 2. Still there, pick the branch name and mark it: `git config branch.<area>/<topic>.embargo <feature-slug>`. The mark stays when `git branch -m` later gives the worktree's branch that name. The hooks scan the branch name too, so it carries the guarantee and leaves the feature slug out. The step is done when `git config --get branch.<area>/<topic>.embargo` prints the slug.
 3. Before the first commit, draft the commit message and the whole PR body except the Evidence results, which wait for the run (**Review and local runs**, steps 2 and 3). The review also checks them, and the diff, against `CODING_STANDARDS.md`, **Public text of a change that closes an embargoed flaw**. The scan matches the private terms everywhere, names and paths included; what a name says is for the review.
-4. After that review is settled, run the checks of **Review and local runs**, steps 3 and 4. The step is done when all of them pass.
+4. After that review is settled, run the checks of **Review and local runs**, steps 3 and 4: `scripts/check-touched.py`, and `scripts/check-go.sh` when step 3 asks for it. The step is done when all of them pass and each summary marks its run as evidence for `HEAD`. The Evidence section quotes the `head` SHA from the summary.
 5. Scan the PR body before you publish it, and the squash subject and body before you merge:
    - `scripts/check-outward-text.py --branch <branch> --text <file>` before `gh pr create`;
    - the same command on the squash subject and body before `gh pr merge`.
@@ -62,10 +62,11 @@ overlay=$(python3 scripts/go-test-overlay.py --base origin/main) &&
   - To confirm the merge rule: `gh api 'repos/{owner}/{repo}/rules/branches/main'`.
 - **What the Evidence section says.**
   - It names the tests that guard the change, and the commands run locally on the packages it touches, on the head commit.
+  - It quotes the `head` SHA from the summary of each `scripts/check-touched.py` run, a run the summary marks as evidence for `HEAD`.
   - It says that the full gate is the required checks.
   - It does not present a local `scripts/check-go.sh` or `scripts/check-db.sh` run as the gate.
 - **Race runs are local.** CI has no race-detector stage, so a `-race` run is local evidence and names its package.
-- **Pick the right script for a package.** Before running a package with `scripts/check-db.sh`, find the stages that run it in `scripts/acceptance_stages.py`, which records each stage's Go test runs with their packages, build tags and filters. For example, the tests of `./internal/composition` that need only the `integration` tag run in full only through `scripts/check-backup.sh`, which starts the S3 fixture.
+- **Pick the right script for a package.** `scripts/check-touched.py` lists the stages that run each Go package a branch touches, and runs them, except `contracts`; the Evidence section quotes the `head` SHA from its summary. Before running a single package with `scripts/check-db.sh`, find the stages that run it in `scripts/acceptance_stages.py`, which records each stage's Go test runs with their packages, build tags and filters. For example, the tests of `./internal/composition` that need only the `integration` tag run in full only through `scripts/check-backup.sh`, which starts the S3 fixture.
 
 ## Merge
 
