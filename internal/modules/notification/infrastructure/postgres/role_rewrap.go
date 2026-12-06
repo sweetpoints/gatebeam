@@ -19,7 +19,9 @@ type roleCipher interface {
 }
 
 // ErrUnreadableSecrets marks a pass in which some stored channel secret opened
-// under neither label. The returned error adds the keys of those rows.
+// under neither label, or a binding pass in which some legacy-label secret's
+// stored destination did not decode. The returned error adds the keys of those
+// rows.
 var ErrUnreadableSecrets = errors.New("notification channel secrets do not open for their stored destination with this identity")
 
 // RoleSecrets reports the stored channel secrets one role identity opened.

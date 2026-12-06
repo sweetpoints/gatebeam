@@ -15,7 +15,9 @@ import (
 type RoleSecrets = repo.RoleSecrets
 
 // ErrUnreadableSecrets marks role maintenance that found a stored channel
-// secret this identity cannot open for its stored destination.
+// secret this identity opens under neither its destination label nor the
+// legacy label, or, when binding, a legacy-label secret whose stored
+// destination does not decode.
 var ErrUnreadableSecrets = repo.ErrUnreadableSecrets
 
 // RewrapRoleSecrets is controlled owner maintenance, never an HTTP operation.
