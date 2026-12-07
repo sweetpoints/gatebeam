@@ -21,6 +21,10 @@ type Fetcher interface {
 	Fetch(context.Context, string, []byte) ([]byte, error)
 }
 
+// Clock reads the current time. The service uses only the wall-clock part of
+// each reading.
+type Clock func() time.Time
+
 type Identity struct{ IssuerFingerprint, CertKey, CacheKey string }
 type Verdict struct{ Good, Revoked bool }
 type Verifier interface {

@@ -12,7 +12,7 @@ import (
 )
 
 func TestCacheStoreRejectsUnsafeRecovery(t *testing.T) {
-	for _, damage := range []string{"missing-floor", "floor-permissions", "response-symlink", "clock-rollback", "traversal"} {
+	for _, damage := range []string{"missing-floor", "floor-permissions", "response-symlink", "clock-rollback", "clock-rollback-nanosecond", "traversal"} {
 		t.Run(damage, func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "cache")
 			store, err := ocspcache.NewStore(root)
@@ -56,6 +56,10 @@ func TestCacheStoreRejectsUnsafeRecovery(t *testing.T) {
 			case "clock-rollback":
 				if _, err = store.Check(t.Context(), key, now.Add(-time.Second), false); err == nil {
 					t.Fatal("clock rolled back")
+				}
+			case "clock-rollback-nanosecond":
+				if _, err = store.Check(t.Context(), key, now.Add(-time.Nanosecond), false); err == nil {
+					t.Fatal("clock rolled back by a nanosecond")
 				}
 			case "traversal":
 				if err = store.Save(t.Context(), "../escape", domain.CachedStatus{DER: []byte("bad"), ObservedAt: now}); err == nil {
