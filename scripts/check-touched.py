@@ -1,17 +1,34 @@
 #!/usr/bin/env python3
-"""Run the acceptance stages that test the Go packages a branch touches, and record the commit they ran on.
+"""Run the unit tests that a branch's changed scripts and docs map to, and the acceptance stages that test the Go
+packages it touches, and record the commit they ran on.
 
 Usage: python3 scripts/check-touched.py [--base REF] [--stage NAME]...
+       python3 scripts/check-touched.py --carry
 
-REF defaults to origin/main. A touched package is a directory that a /...
-pattern can reach (no part named testdata or vendor, or starting with . or _),
-that holds a .go file whose name does not start with . or _, tests included,
-at the merge base of REF and HEAD or in the working tree, and that holds a
-file that differs between that merge base and the working tree: committed,
-uncommitted, deleted, or untracked and not ignored by git.
-Importers of a touched package are not added. A changed file in no Go package
-directory is listed as not mapped: one under web/ or deploy/, for example, or
-the go.mod of a module whose root holds no .go file.
+REF defaults to origin/main. A changed file is one that differs between the
+merge base of REF and HEAD and the working tree: committed, uncommitted,
+deleted, or untracked and not ignored by git. A touched package is a
+directory that a /... pattern can reach (no part named testdata or vendor, or
+starting with . or _), that holds a .go file whose name does not start with .
+or _, tests included, at that merge base or in the working tree, and that
+holds a changed file. Importers of a touched package are not added.
+
+A changed file under scripts/, or one whose name ends in .md, maps to unit
+test files, which are the scripts/test_*.py files that the working tree holds
+and that git tracks or does not ignore. A changed scripts/test_*.py file that
+the working tree holds maps to itself; a deleted one maps to none. Any other
+changed file under scripts/ maps to scripts/test_<module>.py, where <module>
+is its file name without the extension and with each - replaced by _, and to
+each unit test file that imports <module> or names the file name, not as part
+of a longer name; a deleted file also maps to each one whose text at the
+merge base did. Every changed file whose name ends in .md, in any directory,
+maps to scripts/test_check_doc_pointers.py, one of whose tests runs
+scripts/check-doc-pointers.py on this repository. A changed file under
+scripts/ that maps to no unit test file, such as a deleted scripts/test_*.py
+file, is listed as no unit test, a warning only. Any other changed file in no
+Go package directory that maps to no unit test file is listed as not mapped:
+one under web/ or deploy/, for example, or the go.mod of a module whose root
+holds no .go file.
 
 Each touched package is listed with the runs recorded in
 scripts/acceptance_stages.py that test it: their stage, build tags, and -run
@@ -19,34 +36,48 @@ or -test.run filter, or for the dual-node stage its default suite. Each of its
 test functions that no recorded run selects and ALLOWLIST does not list is a
 warning only.
 
-The script then runs each needed stage once, as a whole-suite run of
+The script first runs the unit test files that the changed files map to, as
+the entry script-unit-tests: one command for each file,
+python3 -m unittest discover -v -s scripts -p <file name>, in the environment
+the script started in, each after a line `$ <command>` in
+.work/touched/script-unit-tests.log.
+
+It then runs each needed acceptance stage once, as a whole-suite run of
 scripts/check-system.py runs it (CI's runtime shards add --suite to the
 dual-node stage): the row command unchanged, under the same budget, in the
 environment that scripts/check-system.sh full and scripts/check-system.py
 set, with one log per
 stage in .work/touched/, which is also GATEBEAM_ACCEPTANCE_REPORT_DIR.
-scripts/check-go.sh runs first. Next, when a needed stage uses the
+Of these, scripts/check-go.sh runs first. Next, when a needed stage uses the
 gatebeam-*:local images, fixed-images runs, then the dual-node stage if it is
 needed, before scripts/check-pki.sh rebuilds the binary that stage checks
 against the image manifest. The other stages follow in row order. contracts
-never runs: scripts/check-go.sh runs its tests.
+never runs: scripts/check-go.sh runs its tests. Below, the stages of the run
+include script-unit-tests.
 
 With --stage NAME, given once for each stage, the run holds only the named
-stages of that plan, in the same order. A NAME that is no stage of
-scripts/acceptance_stages.py, or a stage the plan does not hold, contracts
-included, is a usage error, and so is a stage that uses the gatebeam-*:local
-images unless fixed-images is named too.
+stages of that plan, in the same order. A NAME that is neither
+script-unit-tests nor a stage of scripts/acceptance_stages.py, or a stage the
+plan does not hold, contracts included, is a usage error, and so is a stage
+that uses the gatebeam-*:local images unless fixed-images is named too.
 
 Before any stage starts, it checks the tools and settings that
-prerequisites() lists for each stage of the run, and skips a stage that lacks
-one. A stage that uses the gatebeam-*:local images also needs a passing
-fixed-images run in the same run. A failed stage does not stop the run.
+prerequisites() lists for each stage of the run, none for script-unit-tests,
+and skips a stage that lacks one. A stage that uses the gatebeam-*:local
+images also needs a passing fixed-images run in the same run. A failed stage
+does not stop the run.
 
-.work/touched/summary.json, also printed, records HEAD, the base and merge
-base, whether the checkout was clean both before and after the run, the
-touched packages, the --stage names in plan order or null, and each stage's
-command, exit code, duration, log and failed_tests, or why it was skipped.
-failed_tests holds the lines of the stage's log that failed_tests() in
+.work/touched/summary.json, also printed, records HEAD and its tree as the
+run starts, the base and merge base, whether the checkout was clean both
+before and after the run, the touched packages, the changed files that map to
+unit test files, with those files, the changed files listed as no unit test
+and as not mapped,
+the --stage names in plan order or null, and each stage's command, exit code,
+duration, log and failed_tests, or why it was skipped. For
+script-unit-tests, command lists its commands, the exit code is the first
+nonzero exit status among them or 0, and failed_tests holds the lines of its
+log that start with FAIL: or ERROR:. For the other stages, failed_tests holds
+the lines of the stage's log that failed_tests() in
 scripts/acceptance_log.py picks. For go-and-architecture, steps holds each
 step of scripts/check-go.sh with its result, as go_steps() reads it from the
 log. When go-and-architecture is in the run and contracts is needed, an entry
@@ -58,11 +89,25 @@ block gives, for each such stage, why it was skipped, or its exit code, the
 steps of scripts/check-go.sh that did not pass and its first FAILURE_LINES
 failed_tests lines.
 
+With --carry, which takes no other option, the script runs nothing. When
+.work/touched/summary.json records a run that was evidence for its head, the
+checkout is clean, and the tree of HEAD is the summary's tree, as after an
+amend that changes only the commit message, it sets the summary's head to
+HEAD, writes the summary and prints it. The summary's carried_from names the
+commit the run ran on: the first carry that moves the summary's head sets
+carried_from to the head it replaces, and later carries leave it as it is. A
+carry on a summary whose head is HEAD already sets nothing and prints the
+summary unchanged. The run's result stays in its exit_code. Otherwise it
+prints why it cannot carry: no readable summary, a run that was not evidence
+for its head, a dirty checkout, or another tree.
+
 Exit status: 0 when every stage of the run other than contracts ran and
 passed; 1 when one failed or was skipped; 2 on a usage error or a git command
-that fails before any stage runs.
+that fails before any stage runs. With --carry: 0 when it prints the summary,
+1 when it cannot carry, and 2 on a usage error or a git command that fails.
 """
 import argparse
+import ast
 import json
 import os
 from pathlib import Path
@@ -103,6 +148,13 @@ STEP_START = re.compile(r'START (.+?) \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ(?: |$)')
 STEP_END = re.compile(r'(passed|failed): (.+?)(?: \(exit (\d+)\))?$')
 # The failed_tests lines that the FAILURES block prints for one stage.
 FAILURE_LINES = 20
+# The summary entry that runs the unit tests of changed files, named unlike any stage of acceptance_stages.py.
+SCRIPT_TESTS = 'script-unit-tests'
+# The unit test file, one of whose tests runs scripts/check-doc-pointers.py on this repository.
+DOC_POINTER_TESTS = 'scripts/test_check_doc_pointers.py'
+UNITTEST_FAILURE = re.compile(r'(?:FAIL|ERROR): ')
+# The lines of a unit test log printed after its run: each command, and the totals unittest prints.
+UNITTEST_RESULT = re.compile(r'\$ |Ran \d+ tests? in |OK\b|FAILED \(')
 
 
 def go_steps(log_text):
@@ -178,20 +230,136 @@ def holds_go_file(root, directory):
     return path.is_dir() and any(go_file(entry.name) and entry.is_file() for entry in path.iterdir())
 
 
-def touched(root, merge_base):
+def touched(root, merge_base, paths=None):
     """(touched package directories, changed paths in no Go package directory), both sorted.
 
+    PATHS are the changed paths, by default those that changed_paths() gives for MERGE_BASE.
     A directory that a /... pattern leaves out, such as testdata, is no package directory here."""
     tree = git(root, 'ls-tree', '-r', '-z', '--name-only', '--full-tree', merge_base).decode()
     at_base = {posixpath.dirname(path) for path in tree.split('\0') if path and go_file(posixpath.basename(path))}
     packages, unmapped = set(), []
-    for path in changed_paths(root, merge_base):
+    for path in changed_paths(root, merge_base) if paths is None else paths:
         directory = posixpath.dirname(path)
         if not pattern_skips(directory) and (directory in at_base or holds_go_file(root, directory)):
             packages.add(directory)
         else:
             unmapped.append(path)
     return sorted(packages), unmapped
+
+
+def in_scripts(path):
+    """Whether repo path PATH is under scripts/."""
+    return path.startswith('scripts/')
+
+
+def is_unit_test(path):
+    """Whether repo path PATH has the form scripts/test_*.py."""
+    name = posixpath.basename(path)
+    return posixpath.dirname(path) == 'scripts' and name.startswith('test_') and name.endswith('.py')
+
+
+def module_name(path):
+    """The module name of repo path PATH: its file name without the extension, with - replaced by _."""
+    return posixpath.splitext(posixpath.basename(path))[0].replace('-', '_')
+
+
+def imported_modules(source):
+    """The first part of each module name that an absolute import statement in SOURCE, Python code, names; none when it does not parse."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return set()
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name.split('.')[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names.add(node.module.split('.')[0])
+    return names
+
+
+def names_file(source, imported, path):
+    """Whether a test file with SOURCE, whose import statements name IMPORTED, imports the module of repo path PATH
+    or holds its file name, not as part of a longer name."""
+    name = re.compile(r'(?<![\w.-])%s(?![\w-]|\.\w)' % re.escape(posixpath.basename(path)))
+    return module_name(path) in imported or name.search(source) is not None
+
+
+def unit_tests(root, merge_base, changed):
+    """{path: the unit test files it maps to, sorted} for each path in CHANGED that is under scripts/ or ends in .md,
+    as the module docstring describes; MERGE_BASE holds the test files' text before a deleted path was deleted."""
+    listed = git(root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', 'scripts/test_*.py')
+    tests = sorted({path for path in listed.decode().split('\0') if is_unit_test(path) and Path(root, path).is_file()})
+    sources = {test: Path(root, test).read_text(errors='replace') for test in tests}
+    imports = {test: imported_modules(source) for test, source in sources.items()}
+    at_base = {}
+
+    def base_source(test):
+        if test not in at_base:
+            try:
+                source = git(root, 'cat-file', '-p', '%s:%s' % (merge_base, test)).decode(errors='replace')
+            except GitError:
+                source = ''
+            at_base[test] = (source, imported_modules(source))
+        return at_base[test]
+
+    mapping = {}
+    for path in changed:
+        if not in_scripts(path) and not path.endswith('.md'):
+            continue
+        found = set()
+        if path.endswith('.md') and DOC_POINTER_TESTS in sources:
+            found.add(DOC_POINTER_TESTS)
+        if is_unit_test(path):
+            if path in sources:
+                found.add(path)
+        elif in_scripts(path):
+            own = 'scripts/test_%s.py' % module_name(path)
+            if own in sources:
+                found.add(own)
+            deleted = not Path(root, path).exists()
+            found.update(test for test in tests if names_file(sources[test], imports[test], path)
+                         or (deleted and names_file(*base_source(test), path)))
+        mapping[path] = sorted(found)
+    return mapping
+
+
+def unit_test_commands(tests):
+    """For each file of TESTS, the command python3 -m unittest discover -v -s scripts -p <its file name>."""
+    return [['python3', '-m', 'unittest', 'discover', '-v', '-s', 'scripts', '-p', posixpath.basename(test)]
+            for test in tests]
+
+
+def run_unit_tests(root, commands, log_path, env):
+    """Run each of COMMANDS in ROOT, in turn, under ENV, writing a line `$ <command>` and then its output to
+    LOG_PATH; return the first nonzero exit status, or 0."""
+    status = 0
+    with open(log_path, 'wb') as log:
+        for command in commands:
+            log.write(('$ %s\n' % ' '.join(command)).encode())
+            log.flush()
+            code = subprocess.call(command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
+            status = status or code
+    return status
+
+
+def print_result(name, code, seconds, log_path):
+    """Print the line that ends the run of stage NAME, or of SCRIPT_TESTS."""
+    print('%s %s elapsed=%.3fs log=%s' % ('PASS' if code == 0 else 'FAIL', name, seconds, log_path))
+
+
+def unit_test_entry(root, commands, log_path, env):
+    """Run COMMANDS with run_unit_tests(), print the run as a stage's, and return its summary entry."""
+    print('RUN %s' % SCRIPT_TESTS, flush=True)
+    start = time.monotonic()
+    code = run_unit_tests(root, commands, log_path, env)
+    entry = {'name': SCRIPT_TESTS, 'command': commands, 'exit_code': code,
+             'seconds': round(time.monotonic() - start, 3), 'log': str(log_path)}
+    print_result(SCRIPT_TESTS, code, entry['seconds'], log_path)
+    lines = log_path.read_text(errors='replace').splitlines()
+    entry['failed_tests'] = [line for line in lines if UNITTEST_FAILURE.match(line)]
+    print('\n'.join(line for line in lines if UNITTEST_RESULT.match(line)), flush=True)
+    return entry
 
 
 def module_roots(root):
@@ -256,7 +424,9 @@ def plan(needed):
 
 
 def prerequisites(name):
-    """The tools and settings that stage NAME needs, as check() names them."""
+    """The tools and settings that stage NAME needs, as check() names them; none for SCRIPT_TESTS."""
+    if name == SCRIPT_TESTS:
+        return []
     needs = ['go', 'docker', 'Docker daemon']
     if name == IMAGE_BUILD:
         # scripts/build-system.sh builds the images with buildx.
@@ -365,21 +535,69 @@ def head_and_status(root):
     return git(root, 'rev-parse', 'HEAD').decode().strip(), bool(git(root, 'status', '--porcelain').strip())
 
 
+def head_tree(root):
+    return git(root, 'rev-parse', 'HEAD^{tree}').decode().strip()
+
+
+def carry(root):
+    """Move the summary in ROOT to HEAD as the module docstring's --carry describes; return the exit status."""
+    path = root / OUT / 'summary.json'
+    try:
+        head, dirty = head_and_status(root)
+        tree = head_tree(root)
+    except GitError as error:
+        print('check-touched.py: %s' % error, file=sys.stderr)
+        return 2
+    reason = None
+    try:
+        summary = json.loads(path.read_text())
+    except (OSError, ValueError):
+        reason = 'no readable summary at %s' % path
+    else:
+        if not summary.get('evidence_for_head'):
+            reason = 'the summary is not evidence for its head %s' % summary.get('head')
+        elif dirty:
+            reason = 'the checkout is dirty'
+        elif summary.get('tree') != tree:
+            reason = "the tree of HEAD, %s, is not the summary's tree, %s" % (tree, summary.get('tree'))
+    if reason:
+        print('check-touched.py: cannot carry: %s' % reason, file=sys.stderr)
+        return 1
+    if summary['head'] != head:
+        summary.setdefault('carried_from', summary['head'])
+        summary['head'] = head
+        path.write_text(json.dumps(summary, indent=2) + '\n')
+    print(json.dumps(summary, indent=2))
+    print('Summary: %s' % path)
+    return 0
+
+
 def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
     parser = argparse.ArgumentParser(prog='check-touched.py', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--base', metavar='REF', default='origin/main')
+    parser.add_argument('--base', metavar='REF', help='default: origin/main')
     parser.add_argument('--stage', metavar='NAME', action='append',
                         help='run only this stage of the plan; give once for each stage')
+    parser.add_argument('--carry', action='store_true',
+                        help='run nothing; move an evidence summary to HEAD when the checkout is clean '
+                             'and HEAD has the tree it ran on')
     args = parser.parse_args(argv)
+    root = Path(root)
+    if args.carry:
+        if args.base is not None or args.stage:
+            print('check-touched.py: --carry takes no other option', file=sys.stderr)
+            return 2
+        return carry(root)
+    if args.base is None:
+        args.base = 'origin/main'
     by_name = {stage.name: stage for stage in STAGES}
     for name in args.stage or ():
-        if name not in by_name:
+        if name not in by_name and name != SCRIPT_TESTS:
             print('check-touched.py: unknown stage %s' % name, file=sys.stderr)
             return 2
-    root = Path(root)
     try:
         head, dirty = head_and_status(root)
+        tree = head_tree(root)
         if not args.base or args.base.startswith('-'):
             raise GitError('invalid base %r' % args.base)
         try:
@@ -387,7 +605,9 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
         except GitError:
             raise GitError('base %s does not name a commit' % args.base) from None
         merge_base = git(root, 'merge-base', base, head).decode().strip()
-        packages, unmapped = touched(root, merge_base)
+        changed = changed_paths(root, merge_base)
+        packages, unmapped = touched(root, merge_base, changed)
+        mapped = unit_tests(root, merge_base, changed)
         roots = module_roots(root)
     except GitError as error:
         print('check-touched.py: %s' % error, file=sys.stderr)
@@ -402,6 +622,12 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
         reports.append({'package': directory or '.', 'stages': [text for _, text in entries],
                         'selected_by_no_stage': missing, 'undecidable_build_constraints': problems})
     order, contracts_needed = plan(needed)
+    unit = [{'path': path, 'tests': tests} for path, tests in sorted(mapped.items()) if tests]
+    no_unit_test = [path for path, tests in sorted(mapped.items()) if not tests and in_scripts(path)]
+    not_mapped = [path for path in unmapped if not in_scripts(path) and not mapped.get(path)]
+    commands = unit_test_commands(sorted({test for entry in unit for test in entry['tests']}))
+    if commands:
+        order = [SCRIPT_TESTS] + order
     if args.stage:
         unplanned = [name for name in args.stage if name not in order]
         for name in unplanned:
@@ -418,7 +644,8 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
     out.mkdir(parents=True, exist_ok=True)
     for old in [out / 'summary.json', *out.glob('*.log')]:
         old.unlink(missing_ok=True)
-    env = stage_environment(environ if environ is not None else os.environ, out)
+    caller_env = dict(environ if environ is not None else os.environ)
+    env = stage_environment(caller_env, out)
     results = {}
     for need in {need for name in order for need in prerequisites(name)}:
         results[need] = probe(need, env)
@@ -431,17 +658,24 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
             print('    warning: selected by no stage: %s' % line)
         for line in report['undecidable_build_constraints']:
             print('    warning: build constraint that build tags alone cannot decide: %s' % line)
-    for path in unmapped:
+    for path in not_mapped:
         print('  not mapped: %s' % path)
+    if unit or no_unit_test:
+        print('Unit tests of changed files under scripts/ and changed .md files:')
+        for entry in unit:
+            print('  %s: %s' % (entry['path'], ', '.join(entry['tests'])))
+        for path in no_unit_test:
+            print('  no unit test: %s' % path)
     if args.stage:
         print('Stages: %s, selected by --stage from the plan: %s' % (', '.join(order), ', '.join(planned)), flush=True)
     else:
         print('Stages: %s' % (', '.join(order) or 'none'), flush=True)
 
     summary = {
-        'head': head, 'base': {'ref': args.base, 'commit': base, 'merge_base': merge_base},
+        'head': head, 'tree': tree, 'base': {'ref': args.base, 'commit': base, 'merge_base': merge_base},
         'clean': not dirty, 'evidence_for_head': False,
-        'importers_included': False, 'packages': reports, 'not_mapped': unmapped,
+        'importers_included': False, 'packages': reports, 'not_mapped': not_mapped,
+        'unit_tests': unit, 'no_unit_test': no_unit_test,
         'selected_stages': order if args.stage else None, 'stages': [], 'exit_code': None,
     }
     path = out / 'summary.json'
@@ -452,6 +686,10 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
     save()
     passed = set()
     for name in order:
+        if name == SCRIPT_TESTS:
+            summary['stages'].append(unit_test_entry(root, commands, out / (name + '.log'), caller_env))
+            save()
+            continue
         stage = by_name[name]
         entry = {'name': name, 'command': list(stage.command)}
         if lacking[name]:
@@ -465,7 +703,7 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
             start = time.monotonic()
             code = run(root, budget, list(stage.command), log_path, env)
             entry.update(exit_code=code, seconds=round(time.monotonic() - start, 3), log=str(log_path))
-            print('%s %s elapsed=%.3fs log=%s' % ('PASS' if code == 0 else 'FAIL', name, entry['seconds'], log_path))
+            print_result(name, code, entry['seconds'], log_path)
             log_text = log_path.read_text(errors='replace')
             entry['failed_tests'] = failed_tests(log_text)
             if name == GO_STAGE:
