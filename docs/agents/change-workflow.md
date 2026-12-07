@@ -21,10 +21,10 @@ In the main checkout, run `git config core.hooksPath .githooks`; every worktree 
 Every change takes these steps in this order.
 
 1. While developing, run single tests, such as `go test -run '^TestName$' ./internal/<package>/`, or the package's stage script with `-run` where it takes one (**Pick the right script** below).
-2. Before the code review, draft the commit message and the PR body's Summary and Merge Danger, in files outside the checkout so that they are never committed. Review the uncommitted change: run `git add -N .` so that new files show in the diff, then give the code review the diff command `git diff $(git merge-base HEAD origin/main)`, because a `...HEAD` diff sees only commits. Give the drafts' paths to the Standards pass, apart from any spec. It reviews them with the diff against `CODING_STANDARDS.md`, **Accuracy of public text**.
-3. After the review is settled, commit. Then, on that commit, run `scripts/check-touched.py`. It lists the Go packages the change touches, runs `scripts/check-go.sh` and the other stages that test them, except `contracts`, whose tests `scripts/check-go.sh` runs, and writes `.work/touched/summary.json`. When the summary lists no touched package and the change touches `go.mod` or `go.sum` or closes an embargoed flaw, also run `scripts/check-go.sh`. This run is the local evidence; the Evidence section quotes the `head` SHA from its summary. In this repo it takes the place of a skill's "full test suite once at the end" and comes after the review and the commit; the full suite runs in CI (**Pull request evidence**).
-4. After that run, change the diff only for an upheld finding. Then rerun `scripts/check-touched.py` on the new commit. When the fix is a commit of its own, `--base <the commit before it>` runs only the stages of the packages the fix touches. Quote the `head` SHA of each summary. Edits to the PR body need no amend and no rerun.
-5. Before you publish text written after the review, such as the Evidence section or a later `gh pr edit`, check it against `CODING_STANDARDS.md`, **Accuracy of public text**, and on an embargoed change also against **Public text of a change that closes an embargoed flaw**.
+2. Before the code review, draft the commit message and the whole PR body, in files outside the checkout so that they are never committed. Draft the Evidence section as **What the Evidence section says** asks, with any red run (**Red runs against the base**), leaving SHAs, counts and results as placeholders. Review the uncommitted change: run `git add -N .` so that new files show in the diff, then give the code review the diff command `git diff $(git merge-base HEAD origin/main)`, because a `...HEAD` diff sees only commits. Give the drafts' paths to the Standards pass, apart from any spec. It reviews them with the diff against `CODING_STANDARDS.md`, **Accuracy of public text**.
+3. After the review is settled, commit. Then, on that commit, run `scripts/check-touched.py`. It lists the Go packages the change touches, runs `scripts/check-go.sh` and the other stages that test them, except `contracts`, whose tests `scripts/check-go.sh` runs, and writes `.work/touched/summary.json`. When the summary lists no touched package and the change touches `go.mod` or `go.sum` or closes an embargoed flaw, also run `scripts/check-go.sh`. This run is the local evidence. In this repo it takes the place of a skill's "full test suite once at the end" and comes after the review and the commit; the full suite runs in CI (**Pull request evidence**).
+4. After that run, change the diff only for an upheld finding. Then rerun `scripts/check-touched.py` on the new commit. When the fix is a commit of its own, `--base <the commit before it>` runs only the stages of the packages the fix touches. Edits to the PR body need no amend and no rerun.
+5. Before you publish text written after the review, such as the Evidence results or a later `gh pr edit`, check each SHA, count, test name and red or green claim against the output or summary of the run it cites, and rewrite a sentence that a later change made stale. Give each sentence the review did not see, with the diff, to a Standards pass against `CODING_STANDARDS.md`, **Accuracy of public text**, and on an embargoed change also against **Public text of a change that closes an embargoed flaw**. The step is done when each value matches its run and that pass upholds no finding.
 
 ## Embargoed flaw
 
@@ -32,8 +32,8 @@ This section applies to a change that closes an embargoed flaw (`AGENTS.md`, **O
 
 1. In the main checkout, before entering the worktree, write the ticket's **Public-text limits** and `.scratch/<feature-slug>/outward-terms.txt` (`docs/agents/issue-tracker.md`, **Embargoed tickets**). `<feature-slug>` is the ticket's `.scratch/` folder.
 2. Still there, pick the branch name and mark it: `git config branch.<area>/<topic>.embargo <feature-slug>`. The mark stays when `git branch -m` later gives the worktree's branch that name. The hooks scan the branch name too, so it carries the guarantee and leaves the feature slug out. The step is done when `git config --get branch.<area>/<topic>.embargo` prints the slug.
-3. Before the first commit, draft the commit message and the whole PR body except the Evidence results, which wait for the run (**Review and local runs**, steps 2 and 3). The review also checks them, and the diff, against `CODING_STANDARDS.md`, **Public text of a change that closes an embargoed flaw**. The scan matches the private terms everywhere, names and paths included; what a name says is for the review.
-4. After that review is settled, run the checks of **Review and local runs**, steps 3 and 4: `scripts/check-touched.py`, and `scripts/check-go.sh` when step 3 asks for it. The step is done when all of them pass and each summary marks its run as evidence for `HEAD`. The Evidence section quotes the `head` SHA from the summary.
+3. The review of **Review and local runs**, step 2, also checks the drafts and the diff against `CODING_STANDARDS.md`, **Public text of a change that closes an embargoed flaw**. The scan matches the private terms everywhere, names and paths included; what a name says is for the review.
+4. After that review is settled, run the checks of **Review and local runs**, steps 3 and 4: `scripts/check-touched.py`, and `scripts/check-go.sh` when step 3 asks for it. The step is done when all of them pass and each summary marks its run as evidence for `HEAD`.
 5. Scan the PR body before you publish it, and the squash subject and body before you merge:
    - `scripts/check-outward-text.py --branch <branch> --text <file>` before `gh pr create`;
    - the same command on the squash subject and body before `gh pr merge`.
@@ -54,6 +54,12 @@ overlay=$(python3 scripts/go-test-overlay.py --base origin/main) &&
 - `-overlay` reaches only the go command it is given. `scripts/check-db.sh` passes `go test` flags through. For a stage script that builds binaries first, export `GOFLAGS=-overlay=$overlay`. Docker images and files a test reads at run time still come from the working tree.
 - `--add DEST=SRC` and `--tree DIR` compile a private test, such as a reproduction kept in `.scratch/`, into its package without writing it to the checkout. A `--tree` directory mirrors checkout paths, as in `repro/internal/<package>/<name>_test.go`.
 
+A `scripts/test_*.py` test has no overlay. Run it by name, `python3 -m unittest discover -v -s scripts -p '<file name>' -k <name>`, whose `-v` output shows which tests ran. Do not run it while `scripts/check-touched.py` runs: the edits below dirty the checkout, and a dirty checkout is not evidence for `HEAD`.
+
+- To run it on the base, run the new test before you edit the production files, or on the committed head after `git restore --source=origin/main -- <production files>`. In the second case, then run `git restore -- <production files>` and check that `git status --short` prints nothing.
+- The run is red when the named test fails at its own assertion, or on an exception that the code under test raises and the change removes. These are not red: a failed import, a missing name that the change adds, a `setUpClass` or `setUpModule` error, or `NO TESTS RAN`.
+- When the base has no drift for a new drift check to catch, show instead that it catches one edit: on the committed head, make the edit, run the test by name, and quote the edit and its `FAIL` line. Then restore the file and check that `git status --short` prints nothing.
+
 ## Pull request evidence
 
 - **The full gate is CI.**
@@ -64,9 +70,10 @@ overlay=$(python3 scripts/go-test-overlay.py --base origin/main) &&
   - It names the tests that guard the change, and the commands run locally on the packages it touches, on the head commit.
   - It quotes the `head` SHA from the summary of each `scripts/check-touched.py` run, a run the summary marks as evidence for `HEAD`.
   - It says that the full gate is the required checks.
+  - It does not narrate the change's own review: the review is not evidence.
   - It does not present a local `scripts/check-go.sh` or `scripts/check-db.sh` run as the gate.
 - **Race runs are local.** CI has no race-detector stage, so a `-race` run is local evidence and names its package.
-- **Pick the right script for a package.** `scripts/check-touched.py` lists the stages that run each Go package a branch touches, and runs them, except `contracts`; the Evidence section quotes the `head` SHA from its summary. Before running a single package with `scripts/check-db.sh`, find the stages that run it in `scripts/acceptance_stages.py`, which records each stage's Go test runs with their packages, build tags and filters. For example, the tests of `./internal/composition` that need only the `integration` tag run in full only through `scripts/check-backup.sh`, which starts the S3 fixture.
+- **Pick the right script for a package.** `scripts/check-touched.py` lists the stages that run each Go package a branch touches, and runs them, except `contracts`. Before running a single package with `scripts/check-db.sh`, find the stages that run it in `scripts/acceptance_stages.py`, which records each stage's Go test runs with their packages, build tags and filters. For example, the tests of `./internal/composition` that need only the `integration` tag run in full only through `scripts/check-backup.sh`, which starts the S3 fixture.
 
 ## Merge
 
@@ -77,6 +84,9 @@ gh pr merge <n> --squash --match-head-commit <sha> --subject "<title>" --body-fi
 - `<sha>` is the full 40-character SHA from `gh pr view <n> --json headRefOid --jq .headRefOid`. A short SHA is rejected.
 - The subject and body are the reviewed commit message, with no `(#n)` suffix.
 - When `main` has moved since the head was pushed, run `git fetch origin`, `git rebase origin/main` and `git push --force-with-lease`. Then wait for `Full acceptance` on the new head and merge with its SHA.
+- When a required check fails in a test that the change cannot affect, because the diff changes nothing the test or its stage depends on, such as a package the test imports, a file it reads, or a script, fixture, image or other test that its stage's command runs or builds:
+  - Apply the routing rule (`docs/agents/issue-tracker.md`) to what you will write. Search issues in every state for the test name, `gh issue list --state all --search <TestName>`, and comment on a match, or else open a `bug` issue labelled `needs-triage`. Either way, give the failed job's URL and attempt, the failing output lines, and why the change cannot cause the failure.
+  - Once the run has finished, run `gh run rerun <run-id> --failed` once. When the test fails again on the same head, investigate it instead of rerunning.
 - A pull request that changes `VERSION` publishes a release when it merges (`AGENTS.md`, **Merging**).
 
 ## After the merge
