@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the acceptance stages that test the Go packages a branch touches, and record the commit they ran on.
 
-Usage: python3 scripts/check-touched.py [--base REF]
+Usage: python3 scripts/check-touched.py [--base REF] [--stage NAME]...
 
 REF defaults to origin/main. A touched package is a directory that a /...
 pattern can reach (no part named testdata or vendor, or starting with . or _),
@@ -31,21 +31,36 @@ needed, before scripts/check-pki.sh rebuilds the binary that stage checks
 against the image manifest. The other stages follow in row order. contracts
 never runs: scripts/check-go.sh runs its tests.
 
+With --stage NAME, given once for each stage, the run holds only the named
+stages of that plan, in the same order. A NAME that is no stage of
+scripts/acceptance_stages.py, or a stage the plan does not hold, contracts
+included, is a usage error, and so is a stage that uses the gatebeam-*:local
+images unless fixed-images is named too.
+
 Before any stage starts, it checks the tools and settings that
-prerequisites() lists for each planned stage, and skips a stage that lacks
-one. A stage that uses the
-gatebeam-*:local images also needs a passing fixed-images run. A failing
-scripts/check-go.sh stops the run; a later failure does not.
+prerequisites() lists for each stage of the run, and skips a stage that lacks
+one. A stage that uses the gatebeam-*:local images also needs a passing
+fixed-images run in the same run. A failed stage does not stop the run.
 
 .work/touched/summary.json, also printed, records HEAD, the base and merge
 base, whether the checkout was clean both before and after the run, the
-touched packages, and each stage's command, exit code, duration and log, or
-why it was skipped. A run that starts or ends on a dirty checkout, or that
-ends on another HEAD than it started on, is not evidence for HEAD.
+touched packages, the --stage names in plan order or null, and each stage's
+command, exit code, duration, log and failed_tests, or why it was skipped.
+failed_tests holds the lines of the stage's log that failed_tests() in
+scripts/acceptance_log.py picks. For go-and-architecture, steps holds each
+step of scripts/check-go.sh with its result, as go_steps() reads it from the
+log. When go-and-architecture is in the run and contracts is needed, an entry
+for contracts follows and says why contracts did not run: contracts_reason()
+gives the cases. A run that starts or ends on a dirty checkout, or that ends
+on another HEAD than it started on, is not evidence for HEAD. After the
+summary, when a stage other than contracts failed or was skipped, a FAILURES
+block gives, for each such stage, why it was skipped, or its exit code, the
+steps of scripts/check-go.sh that did not pass and its first FAILURE_LINES
+failed_tests lines.
 
-Exit status: 0 when every needed stage other than contracts ran and passed;
-1 when one failed or was skipped; 2 on a usage error or a git command that
-fails before any stage runs.
+Exit status: 0 when every stage of the run other than contracts ran and
+passed; 1 when one failed or was skipped; 2 on a usage error or a git command
+that fails before any stage runs.
 """
 import argparse
 import json
@@ -59,7 +74,7 @@ import sys
 import time
 
 from acceptance_budget import aggregate
-from acceptance_log import stage_tests_section
+from acceptance_log import failed_tests, stage_tests_section
 from acceptance_phases import DUAL_NODE_STAGE
 from acceptance_stages import ALLOWLIST, STAGES, builds, runs, stage_calls
 from git_changes import GitError, changed_paths, git
@@ -79,6 +94,78 @@ IMAGE_STAGES = frozenset({'archive-query', 'compose-runtime', DUAL_NODE_STAGE, '
 NGINX_STAGES = frozenset({'native-edge-supervisor', 'browser-ingress', 'browser-pki', 'browser-operations'})
 NGINX_IMAGE = re.compile(r'ghcr\.io/nginx/nginx-unprivileged@sha256:[0-9a-f]{64}')
 NOT_EVIDENCE = 'not evidence for HEAD: the checkout was dirty or HEAD moved during the run'
+# The steps of scripts/check-go.sh, in order, as its step lines name them.
+GO_STEPS = ('gofmt', 'bounded command tests', 'go vet', 'Docker probe', 'go test', 'architecture checks')
+# The steps of scripts/check-go.sh that run what contracts runs: go test of
+# ./tests/e2e, within go test ./..., and scripts/check-architecture.sh.
+CONTRACTS_STEPS = ('go test', 'architecture checks')
+STEP_START = re.compile(r'START (.+?) \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ(?: |$)')
+STEP_END = re.compile(r'(passed|failed): (.+?)(?: \(exit (\d+)\))?$')
+# The failed_tests lines that the FAILURES block prints for one stage.
+FAILURE_LINES = 20
+
+
+def go_steps(log_text):
+    """Each step in GO_STEPS with its result in LOG_TEXT, a log of scripts/check-go.sh.
+
+    The result is passed or failed, the latter with the exit status, when the
+    step printed the line that ends it; unfinished when it printed its START
+    line and no such line, as when the stage's budget runs out; and not reached
+    when it printed no START line."""
+    started, ended = set(), {}
+    for line in log_text.splitlines():
+        start, end = STEP_START.match(line), STEP_END.match(line)
+        if start:
+            started.add(start.group(1))
+        elif end:
+            ended[end.group(2)] = end
+    steps = []
+    for name in GO_STEPS:
+        if name in ended:
+            step = {'step': name, 'result': ended[name].group(1)}
+            if ended[name].group(3) is not None:
+                step['exit_code'] = int(ended[name].group(3))
+        else:
+            step = {'step': name, 'result': 'unfinished' if name in started else 'not reached'}
+        steps.append(step)
+    return steps
+
+
+def contracts_reason(go):
+    """Why contracts does not run, given GO, the summary entry of go-and-architecture.
+
+    When go-and-architecture was skipped: the reason it was skipped. When it
+    passed: covered by scripts/check-go.sh. When it failed: not run, and either
+    that each step in CONTRACTS_STEPS ended, passed or failed, or which of them
+    did not."""
+    if 'skipped' in go:
+        return go['skipped']
+    if go['exit_code'] == 0:
+        return 'covered by scripts/check-go.sh'
+    not_ended = [step['step'] for step in go['steps']
+                 if step['step'] in CONTRACTS_STEPS and step['result'] not in ('passed', 'failed')]
+    if not not_ended:
+        return 'not run: scripts/check-go.sh failed; its %s steps ended' % ' and '.join(CONTRACTS_STEPS)
+    return 'not run: scripts/check-go.sh failed before %s ended' % ' and '.join(not_ended)
+
+
+def failures(entries):
+    """The FAILURES block for the summary entries ENTRIES of the stages that failed or were skipped."""
+    lines = ['FAILURES']
+    for entry in entries:
+        if 'skipped' in entry:
+            lines.append('%s: skipped: %s' % (entry['name'], entry['skipped']))
+            continue
+        lines.append('%s: exit %d' % (entry['name'], entry['exit_code']))
+        for step in entry.get('steps', []):
+            if step['result'] == 'failed':
+                lines.append('  failed: %s (exit %d)' % (step['step'], step['exit_code']))
+            elif step['result'] != 'passed':
+                lines.append('  %s: %s' % (step['result'], step['step']))
+        lines += ['  ' + line for line in entry['failed_tests'][:FAILURE_LINES]]
+        if len(entry['failed_tests']) > FAILURE_LINES:
+            lines.append('  %d more in failed_tests' % (len(entry['failed_tests']) - FAILURE_LINES))
+    return '\n'.join(lines)
 
 
 def go_file(name):
@@ -282,7 +369,14 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
     parser = argparse.ArgumentParser(prog='check-touched.py', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--base', metavar='REF', default='origin/main')
+    parser.add_argument('--stage', metavar='NAME', action='append',
+                        help='run only this stage of the plan; give once for each stage')
     args = parser.parse_args(argv)
+    by_name = {stage.name: stage for stage in STAGES}
+    for name in args.stage or ():
+        if name not in by_name:
+            print('check-touched.py: unknown stage %s' % name, file=sys.stderr)
+            return 2
     root = Path(root)
     try:
         head, dirty = head_and_status(root)
@@ -308,6 +402,18 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
         reports.append({'package': directory or '.', 'stages': [text for _, text in entries],
                         'selected_by_no_stage': missing, 'undecidable_build_constraints': problems})
     order, contracts_needed = plan(needed)
+    if args.stage:
+        unplanned = [name for name in args.stage if name not in order]
+        for name in unplanned:
+            print('check-touched.py: stage %s is not in the plan, which holds %s' % (name, ', '.join(order) or 'no stage'),
+                  file=sys.stderr)
+        unbuilt = [name for name in args.stage if name in IMAGE_STAGES and IMAGE_BUILD not in args.stage]
+        for name in unbuilt:
+            print('check-touched.py: stage %s needs a passing %s run in the same run: add --stage %s'
+                  % (name, IMAGE_BUILD, IMAGE_BUILD), file=sys.stderr)
+        if unplanned or unbuilt:
+            return 2
+        planned, order = order, [name for name in order if name in args.stage]
     out = root / OUT
     out.mkdir(parents=True, exist_ok=True)
     for old in [out / 'summary.json', *out.glob('*.log')]:
@@ -327,14 +433,16 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
             print('    warning: build constraint that build tags alone cannot decide: %s' % line)
     for path in unmapped:
         print('  not mapped: %s' % path)
-    print('Stages: %s' % (', '.join(order) or 'none'), flush=True)
+    if args.stage:
+        print('Stages: %s, selected by --stage from the plan: %s' % (', '.join(order), ', '.join(planned)), flush=True)
+    else:
+        print('Stages: %s' % (', '.join(order) or 'none'), flush=True)
 
-    by_name = {stage.name: stage for stage in STAGES}
     summary = {
         'head': head, 'base': {'ref': args.base, 'commit': base, 'merge_base': merge_base},
         'clean': not dirty, 'evidence_for_head': False,
         'importers_included': False, 'packages': reports, 'not_mapped': unmapped,
-        'stages': [], 'exit_code': None,
+        'selected_stages': order if args.stage else None, 'stages': [], 'exit_code': None,
     }
     path = out / 'summary.json'
 
@@ -343,13 +451,10 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
 
     save()
     passed = set()
-    go_failed = False
     for name in order:
         stage = by_name[name]
         entry = {'name': name, 'command': list(stage.command)}
-        if go_failed:
-            entry['skipped'] = 'not reached after scripts/check-go.sh failed'
-        elif lacking[name]:
+        if lacking[name]:
             entry['skipped'] = 'missing prerequisite: ' + '; '.join(lacking[name])
         elif name in IMAGE_STAGES and IMAGE_BUILD not in passed:
             entry['skipped'] = 'missing prerequisite: a passing %s run' % IMAGE_BUILD
@@ -361,17 +466,16 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
             code = run(root, budget, list(stage.command), log_path, env)
             entry.update(exit_code=code, seconds=round(time.monotonic() - start, 3), log=str(log_path))
             print('%s %s elapsed=%.3fs log=%s' % ('PASS' if code == 0 else 'FAIL', name, entry['seconds'], log_path))
-            print(stage_tests_section(name, log_path.read_text(errors='replace')), flush=True)
+            log_text = log_path.read_text(errors='replace')
+            entry['failed_tests'] = failed_tests(log_text)
+            if name == GO_STAGE:
+                entry['steps'] = go_steps(log_text)
+            print(stage_tests_section(name, log_text), flush=True)
             if code == 0:
                 passed.add(name)
-            elif name == GO_STAGE:
-                go_failed = True
         entries = [entry]
         if name == GO_STAGE and contracts_needed:
-            # What contracts runs, scripts/check-go.sh runs too; it adds nothing only after check-go.sh passes.
-            reason = ('covered by scripts/check-go.sh' if GO_STAGE in passed
-                      else entry.get('skipped', 'not reached after scripts/check-go.sh failed'))
-            entries.append({'name': CONTRACTS, 'command': list(by_name[CONTRACTS].command), 'skipped': reason})
+            entries.append({'name': CONTRACTS, 'command': list(by_name[CONTRACTS].command), 'skipped': contracts_reason(entry)})
         for item in entries:
             if 'skipped' in item:
                 print('SKIP %s: %s' % (item['name'], item['skipped']), flush=True)
@@ -389,6 +493,8 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
     save()
     print(json.dumps(summary, indent=2))
     print('Summary: %s' % path)
+    if failed:
+        print(failures(failed))
     return summary['exit_code']
 
 
