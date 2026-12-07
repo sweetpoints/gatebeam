@@ -1,4 +1,4 @@
-"""The git calls scripts/go-test-overlay.py and scripts/check-touched.py share."""
+"""The git calls scripts/go-test-overlay.py, scripts/check-touched.py and scripts/list-ready-work.py share."""
 import subprocess
 
 

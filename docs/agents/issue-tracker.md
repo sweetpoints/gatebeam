@@ -18,6 +18,7 @@ These apply to a GitHub issue and a `.scratch/` ticket alike, and to a comment t
 
 - Say what happens now, what should happen, the acceptance criteria and what is out of scope.
 - A design decision that the issue records takes one line. The rules that carry it out are the implementer's to work out.
+- When a ticket's design waits on a decision still open in another ticket, record that ticket as its blocker: in a `.scratch/` ticket, with a `Blocked by:` line in its header that names it, as `Blocked by: NN` for a ticket of the same folder; on GitHub, as in `docs/agents/wayfinding.md`, **GitHub form**, **Blocking**.
 - Where the issue does state a rule, give it a concrete case as an acceptance criterion, one that the implementation must get right.
 - Leave lists that the code can produce, such as every caller or every test that another test starts, to the implementation, or give the command that prints them.
 - State each rule once and refer to it elsewhere.
@@ -78,15 +79,15 @@ Use the `gh` CLI for all operations.
   - Get the merge commit from `gh pr view <n> --json mergeCommit --jq .mergeCommit.oid`.
   - A squash merge makes a new commit. So a local commit, a pushed branch or an open pull request is never the **Fixed in** commit; note those under `## Comments` instead.
   - A ticket with `**Fixed in:**` is done: it counts as resolved for `Blocked by` and is never listed as open work.
-- **List agent-ready tickets**: a ticket is agent-ready when its header has the line `**Status:** ready-for-agent`, with only whitespace after it, and no `**Fixed in:**` line. Run from the main checkout's root, this prints each such ticket, followed by the last `Blocked by:` or `**Blocked by:**` line in its header, if there is one. Keep a ticket's `Blocked by` line in its header so that the command shows it.
+- **List agent-ready tickets**: a ticket is agent-ready when its header has the line `**Status:** ready-for-agent`, with only whitespace after it, and no `**Fixed in:**` line. Run from the root of any checkout, this lists the open GitHub issues labelled `ready-for-agent` that have no open blocker, and the agent-ready tickets of the main checkout's `.scratch/`, ready or blocked.
 
   ```sh
-  find .scratch -path '*/issues/*.md' -exec awk '/^## /{exit} /^\*\*Status:\*\* ready-for-agent[[:space:]]*$/{r=1} /^\*\*Fixed in:\*\*/{d=1} /^(\*\*)?Blocked by:/{b=$0} END{if(r&&!d) print FILENAME (b?"  "b:"")}' {} \;
+  python3 scripts/list-ready-work.py
   ```
 
-  - The command does not check blockers. A local ticket that a `Blocked by` line lists counts as resolved once it has a `**Fixed in:**` line (**Close**).
-  - Wayfinder tickets carry no `**Status:**` line, so the command never lists them.
-  - On GitHub, use **List issues** with `--label ready-for-agent`, and drop an issue that has an open blocker, read as in `docs/agents/wayfinding.md`, **GitHub form**, **Blocking**.
+  - Its docstring gives the rules: what counts as an open blocker, the order and form of its lines, how each `Blocked by` entry resolves and when a ticket counts as blocked. `--github` or `--local` lists one source only.
+  - Keep a ticket's `Blocked by` lines in its header, where the script reads them.
+  - Local wayfinder tickets carry no `**Status:**` line, so the script never lists one.
 - Comments and conversation history append to the bottom of the file under a `## Comments` heading
 
 ## Security advisories
