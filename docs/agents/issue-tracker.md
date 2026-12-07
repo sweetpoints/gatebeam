@@ -7,10 +7,21 @@ This repo is public on GitHub, so route every item before publishing it.
 - **Local `.scratch/`**: the item is embargoed (see `AGENTS.md`, Public repo): it describes or reveals a security weakness whose fix is not yet released. That covers security scan or audit output, exploit scenarios or reproductions, authorization bypasses, denial-of-service or resource-exhaustion vectors (including a performance bug an untrusted or low-privilege client can trigger), credential-exposure paths, and a fix whose description makes the flaw obvious.
 - **GitHub**: everything else: features, ordinary bugs, refactors, docs, tooling.
 - **Unsure → `.scratch/`.** Moving a ticket to GitHub later is safe; un-publishing an issue from this public repo is not (it may already be cached or indexed).
-- **Apply the rule before every write that reaches GitHub**, not only when work starts: issue, comment, title, map edit, pushed branch. Keep one feature's spec and tickets in one place, but when work on a GitHub feature or effort uncovers an embargoed flaw, open a separate `.scratch/<feature-slug>/` for it. The GitHub side gets only text that passes this rule read on its own, with no mention of the private record.
+- **Apply the rule before every write that reaches GitHub**, not only when work starts: issue, comment, title, map edit, pushed branch. Keep one feature's spec and tickets in one place, but when work on a GitHub feature or effort uncovers an embargoed flaw, open a separate `.scratch/<feature-slug>/` for it. The GitHub side gets only text that passes this rule read on its own, with no mention of the private record. For a draft issue, comment or PR body that is not part of an embargoed change, `python3 scripts/check-outward-text.py --force --text <file>` flags the public patterns of its layer 1 (`PUBLIC_PATTERNS`), such as a `.scratch/` path or a `ticket 12` reference, in the file and in the current branch's name; it does not decide the routing.
 - **Already public.** When an issue, PR or comment already on GitHub itself reveals an embargoed flaw (typically an outside report), write nothing more to it until the fix is released: no comment, label, assignee, state change, edit or close. Copy what you need into `.scratch/<feature-slug>/` with its `#number`, and tell the user, who decides whether to delete it or move it to a private advisory.
 - **Blocked by embargoed work.** A ticket bound for GitHub that cannot start until an embargoed fix lands stays in that flaw's `.scratch/<feature-slug>/issues/`, with a `Blocked by:` line naming the local ticket. Publish it, with text that passes this rule on its own, only after that fix merges.
 - **An embargoed item publishes nothing, by-products included.** Its research notes go to `.scratch/<feature-slug>/research/<name>.md`, its prototypes to `.scratch/<feature-slug>/prototypes/<name>/`, and a rejected or wontfix request stays in its `.scratch/` file instead of `.out-of-scope/`. This overrides any skill step that commits, pushes or writes to a tracked directory.
+
+## Writing an issue
+
+These apply to a GitHub issue and a `.scratch/` ticket alike, and to a comment that changes what an issue asks for. Hold their statements to `CODING_STANDARDS.md`, **Accuracy of public text**.
+
+- Say what happens now, what should happen, the acceptance criteria and what is out of scope.
+- A design decision that the issue records takes one line. The rules that carry it out are the implementer's to work out.
+- Where the issue does state a rule, give it a concrete case as an acceptance criterion, one that the implementation must get right.
+- Leave lists that the code can produce, such as every caller or every test that another test starts, to the implementation, or give the command that prints them.
+- State each rule once and refer to it elsewhere.
+- **Cite by name.** An issue outlives the lines it cites. Point at code and docs by path plus a name that survives edits: a section heading and step, a function, test, stage row, flag or variable. Give a line number only with the commit it was read at, as `path:N` at `<sha>`.
 
 ## Embargoed tickets: acceptance criteria and public text
 
@@ -105,6 +116,8 @@ Apply the routing rule, then create a GitHub issue or a new file under `.scratch
 ## When a skill says "fetch the relevant ticket"
 
 `#<n>` is a GitHub issue: read it as in **Read an issue** above. A path, or an `NN` number inside a feature folder, is a local file: read the file at that path.
+
+Before relying on a line number in a ticket, find the cited text at `HEAD` by the name beside it.
 
 ## Wayfinding operations
 
