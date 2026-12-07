@@ -24,7 +24,7 @@ These apply to a GitHub issue and a `.scratch/` ticket alike, and to a comment t
 - State each rule once and refer to it elsewhere.
 - **Cite by name.** An issue outlives the lines it cites. Point at code and docs by path plus a name that survives edits: a section heading and step, a function, test, stage row, flag or variable. Give a line number only with the commit it was read at, as `path:N` at `<sha>`.
 
-## Embargoed tickets: acceptance criteria and public text
+## Embargoed tickets
 
 How a ticket for an embargoed flaw is written and implemented so that its public change passes `AGENTS.md`, **Outward text**. The steps for the change itself are in `docs/agents/change-workflow.md`, **Embargoed flaw**.
 

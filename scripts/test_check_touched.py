@@ -1,6 +1,7 @@
 """check-touched.py finds the Go packages a branch touches, the stages that run them and the test
-functions no stage selects, runs those stages in order, and records the commit it ran on, each
-stage's failed tests and the steps of scripts/check-go.sh."""
+functions no stage selects, and the unit tests that its changed scripts and docs map to; runs those
+unit tests and then those stages in order; records the commit and tree it ran on, each stage's
+failed tests and the steps of scripts/check-go.sh; and moves its summary to a commit with the same tree."""
 import contextlib
 import importlib.util
 import io
@@ -78,6 +79,11 @@ START go test 2026-01-02T03:05:01Z parallelism=2
 ok  \tgatebeam/internal/beta\t0.010s
 bounded command exceeded deadline
 '''
+
+
+# A scripts/test_*.py module with one passing test.
+PASSING = 'import unittest\n\n\nclass Checks(unittest.TestCase):\n    def test_passes(self):\n        pass\n'
+UNITTEST = ['python3', '-m', 'unittest', 'discover', '-v', '-s', 'scripts', '-p']
 
 
 def passed_steps(*names):
@@ -192,6 +198,9 @@ class Plan(unittest.TestCase):
             (['go-and-architecture', 'fixed-images', DUAL_NODE_STAGE, 'standard-ca-rotation-restart', 'archive-query',
               'browser-auth'], False))
 
+    def test_the_script_unit_tests_entry_is_named_unlike_any_stage(self):
+        self.assertNotIn(touched_script.SCRIPT_TESTS, {stage.name for stage in touched_script.STAGES})
+
     def test_prerequisites_name_what_each_stage_needs(self):
         self.assertEqual(touched_script.prerequisites('core-transactions'), ['go', 'docker', 'Docker daemon'])
         self.assertIn('docker buildx', touched_script.prerequisites('fixed-images'))
@@ -260,7 +269,7 @@ class Run(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.repo = Repository(self.directory.name)
-        self.repo.write('.gitignore', '/.work/\n')
+        self.repo.write('.gitignore', '/.work/\n__pycache__/\n')
         self.repo.write('go.mod', 'module gatebeam\n')
         self.repo.write('internal/a/a.go')
         self.base = self.repo.commit('base')
@@ -270,9 +279,11 @@ class Run(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
-    def main(self, codes=None, missing=None, during=None, argv=('--base', 'base'), logs=None):
-        """Run main(); each stage exits with its status in CODES, 0 by default, and writes its log
-        from LOGS, by default GO_PASSED for go-and-architecture and one passing package otherwise."""
+    def main(self, codes=None, missing=None, during=None, argv=('--base', 'base'), logs=None, environ=None):
+        """Run main() in ENVIRON, by default only PATH; each stage exits with its status in CODES, 0 by
+        default, and writes its log from LOGS, by default GO_PASSED for go-and-architecture and one
+        passing package otherwise. The exit code is main()'s return value, or the status of a
+        SystemExit that main() raises."""
         codes, missing, logs = codes or {}, missing or {}, logs or {}
         self.probed = []
 
@@ -290,8 +301,11 @@ class Run(unittest.TestCase):
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            code = touched_script.main(list(argv), root=self.repo.root, environ={'PATH': os.environ['PATH']},
-                                       run=run, probe=probe)
+            try:
+                code = touched_script.main(list(argv), root=self.repo.root,
+                                           environ=environ or {'PATH': os.environ['PATH']}, run=run, probe=probe)
+            except SystemExit as exit:
+                code = exit.code
         summary_path = self.repo.root / '.work/touched/summary.json'
         summary = json.loads(summary_path.read_text()) if summary_path.exists() else None
         return code, summary, output.getvalue()
@@ -307,6 +321,7 @@ class Run(unittest.TestCase):
         self.assertEqual(self.calls, ['go-and-architecture', 'fixed-images', 'archive-query'])
         self.assertEqual(summary['head'], head)
         self.assertEqual(len(summary['head']), 40)
+        self.assertEqual(summary.get('tree'), self.repo.git('rev-parse', 'HEAD^{tree}'))
         self.assertEqual(summary['base'], {'ref': 'base', 'commit': self.base, 'merge_base': self.base})
         self.assertTrue(summary['clean'])
         self.assertTrue(summary['evidence_for_head'])
@@ -527,6 +542,19 @@ class Run(unittest.TestCase):
         self.assertTrue(summary['clean'])
         self.assertFalse(summary['evidence_for_head'])
 
+    def test_the_summary_records_the_tree_of_head_as_the_run_starts(self):
+        self.repo.write('internal/a/a.go', 'package a\n\nvar committed = 1\n')
+        self.repo.commit('change a')
+        tree = self.repo.git('rev-parse', 'HEAD^{tree}')
+
+        def commit_again():
+            self.repo.write('internal/a/a.go', 'package a\n\nvar during = 1\n')
+            self.repo.commit('during the run')
+
+        _, summary, _ = self.main(during=commit_again)
+        self.assertNotEqual(self.repo.git('rev-parse', 'HEAD^{tree}'), tree)
+        self.assertEqual(summary.get('tree'), tree)
+
     def test_files_outside_go_packages_are_listed_as_not_mapped(self):
         self.repo.write('web/x.ts', 'export {}\n')
         self.repo.commit('touch web')
@@ -542,6 +570,244 @@ class Run(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIsNone(summary)
         self.assertIn('base no-such-ref does not name a commit', errors.getvalue())
+
+    def test_changed_scripts_and_markdown_map_to_unit_tests(self):
+        self.repo.write('scripts/alpha_tool.py', 'VALUE = 1\n')
+        self.repo.write('scripts/test_alpha_tool.py', 'import alpha_tool\n' + PASSING)
+        self.repo.write('scripts/test_imports_alpha.py', 'from alpha_tool import VALUE\n' + PASSING)
+        self.repo.write('scripts/beta-run.sh', 'true\n')
+        self.repo.write('scripts/test_reads_beta.py', "SCRIPT = 'scripts/beta-run.sh'\n" + PASSING)
+        self.repo.write('scripts/old_helper.py', 'VALUE = 1\n')
+        self.repo.write('scripts/test_old_helper_user.py', 'import old_helper\n' + PASSING)
+        self.repo.write('scripts/lonely.sh', 'true\n')
+        self.repo.write('scripts/test_check_doc_pointers.py', PASSING)
+        self.repo.write('scripts/test_unrelated.py', "NAMES = ['scripts/xbeta-run.sh', 'scripts/beta-run.sh.orig']\n" + PASSING)
+        self.repo.write('scripts/gamma-check.sh', 'true\n')
+        self.repo.write('scripts/test_gamma_check.py', PASSING)
+        self.repo.write('scripts/test_retired.py', PASSING)
+        self.repo.commit('scripts')
+        self.repo.git('branch', '-f', 'base')
+        self.repo.write('scripts/alpha_tool.py', 'VALUE = 2\n')
+        self.repo.write('scripts/beta-run.sh', 'false\n')
+        self.repo.write('scripts/gamma-check.sh', 'false\n')
+        (self.repo.root / 'scripts/old_helper.py').unlink()
+        self.repo.write('scripts/test_old_helper_user.py', PASSING)
+        self.repo.write('scripts/lonely.sh', 'false\n')
+        (self.repo.root / 'scripts/test_retired.py').unlink()
+        self.repo.write('docs/guide.md', '# Guide\n')
+        self.repo.commit('change scripts and docs')
+        self.repo.write('web/notes.md', '# Notes\n')
+        code, summary, output = self.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(summary.get('unit_tests'), [
+            {'path': 'docs/guide.md', 'tests': ['scripts/test_check_doc_pointers.py']},
+            {'path': 'scripts/alpha_tool.py', 'tests': ['scripts/test_alpha_tool.py', 'scripts/test_imports_alpha.py']},
+            {'path': 'scripts/beta-run.sh', 'tests': ['scripts/test_reads_beta.py']},
+            {'path': 'scripts/gamma-check.sh', 'tests': ['scripts/test_gamma_check.py']},
+            {'path': 'scripts/old_helper.py', 'tests': ['scripts/test_old_helper_user.py']},
+            {'path': 'scripts/test_old_helper_user.py', 'tests': ['scripts/test_old_helper_user.py']},
+            {'path': 'web/notes.md', 'tests': ['scripts/test_check_doc_pointers.py']},
+        ])
+        self.assertEqual(summary.get('no_unit_test'), ['scripts/lonely.sh', 'scripts/test_retired.py'])
+        self.assertEqual(summary['not_mapped'], [])
+        self.assertIn('no unit test: scripts/lonely.sh', output)
+        self.assertIn('no unit test: scripts/test_retired.py', output)
+        self.assertNotIn('not mapped', output)
+        self.assertEqual([entry['command'] for entry in summary['stages']], [[UNITTEST + [name] for name in (
+            'test_alpha_tool.py', 'test_check_doc_pointers.py', 'test_gamma_check.py', 'test_imports_alpha.py',
+            'test_old_helper_user.py', 'test_reads_beta.py')]])
+        self.assertEqual(self.calls, [])
+
+    def test_an_untracked_script_maps_to_untracked_unit_tests_that_git_does_not_ignore(self):
+        (self.repo.root / '.git/info').mkdir(exist_ok=True)
+        (self.repo.root / '.git/info/exclude').write_text('/scripts/test_ignored_user.py\n')
+        self.repo.write('scripts/new_tool.py', 'VALUE = 1\n')
+        self.repo.write('scripts/test_new_tool.py', 'import new_tool\n' + PASSING)
+        self.repo.write('scripts/test_ignored_user.py', 'import new_tool\n' + PASSING)
+        code, summary, _ = self.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(summary.get('unit_tests'), [
+            {'path': 'scripts/new_tool.py', 'tests': ['scripts/test_new_tool.py']},
+            {'path': 'scripts/test_new_tool.py', 'tests': ['scripts/test_new_tool.py']},
+        ])
+        self.assertEqual([entry['command'] for entry in summary['stages']], [[UNITTEST + ['test_new_tool.py']]])
+        self.assertIn('test_passes (', (self.repo.root / '.work/touched/script-unit-tests.log').read_text())
+
+    def test_a_script_the_working_tree_holds_does_not_map_through_the_text_of_unit_tests_at_the_merge_base(self):
+        self.repo.write('scripts/delta-run.sh', 'true\n')
+        self.repo.write('scripts/test_reads_delta.py', "SCRIPT = 'scripts/delta-run.sh'\n" + PASSING)
+        self.repo.commit('scripts')
+        self.repo.git('branch', '-f', 'base')
+        self.repo.write('scripts/delta-run.sh', 'false\n')
+        self.repo.write('scripts/test_reads_delta.py', PASSING)
+        self.repo.commit('the test no longer names the script')
+        code, summary, output = self.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(summary.get('unit_tests'), [
+            {'path': 'scripts/test_reads_delta.py', 'tests': ['scripts/test_reads_delta.py']},
+        ])
+        self.assertEqual(summary.get('no_unit_test'), ['scripts/delta-run.sh'])
+        self.assertIn('no unit test: scripts/delta-run.sh', output)
+
+    def test_an_md_file_that_maps_to_no_unit_test_is_listed_as_no_unit_test_only_under_scripts(self):
+        self.repo.write('scripts/README.md', '# Scripts\n')
+        self.repo.write('docs/guide.md', '# Guide\n')
+        self.repo.commit('markdown, with no scripts/test_check_doc_pointers.py')
+        code, summary, output = self.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(summary.get('unit_tests'), [])
+        self.assertEqual(summary.get('no_unit_test'), ['scripts/README.md'])
+        self.assertEqual(summary['not_mapped'], ['docs/guide.md'])
+        self.assertIn('no unit test: scripts/README.md', output)
+        self.assertIn('not mapped: docs/guide.md', output)
+        self.assertNotIn('no unit test: docs/guide.md', output)
+        self.assertNotIn('not mapped: scripts/README.md', output)
+
+    def test_script_unit_tests_run_before_the_go_stages_and_record_their_run(self):
+        self.repo.write('scripts/tool.py', 'VALUE = 1\n')
+        self.repo.write('scripts/test_tool.py', 'import unittest\n\nimport tool\n\n\nclass Checks(unittest.TestCase):\n'
+                                                '    def test_value(self):\n        self.assertEqual(tool.VALUE, 1)\n')
+        self.repo.write('internal/a/a.go', 'package a\n\nvar changed = 1\n')
+        self.repo.commit('add tool, change a')
+        log = self.repo.root / '.work/touched/script-unit-tests.log'
+        seen = []
+        code, summary, output = self.main(during=lambda: seen.append(log.exists()))
+        self.assertEqual(code, 0)
+        self.assertEqual([entry['name'] for entry in summary['stages']], ['script-unit-tests', 'go-and-architecture'])
+        self.assertEqual(seen, [True])
+        entry = summary['stages'][0]
+        self.assertEqual(entry['command'], [UNITTEST + ['test_tool.py']])
+        self.assertEqual(entry['exit_code'], 0)
+        self.assertEqual(entry['failed_tests'], [])
+        self.assertTrue(entry['log'].endswith('.work/touched/script-unit-tests.log'))
+        self.assertIn('seconds', entry)
+        self.assertIn('test_value (', log.read_text())
+        self.assertIn('Stages: script-unit-tests, go-and-architecture', output)
+        self.assertTrue(summary['evidence_for_head'])
+
+    def test_failed_script_unit_tests_fail_the_run_and_are_listed_in_failures(self):
+        self.repo.write('scripts/tool.py', 'VALUE = 1\n')
+        self.repo.write('scripts/test_tool.py', 'import unittest\n\n\nclass Checks(unittest.TestCase):\n'
+                                                '    def test_fails(self):\n        self.assertEqual(1, 2)\n\n'
+                                                '    def test_raises(self):\n        raise ValueError\n\n'
+                                                '    def test_passes(self):\n        pass\n')
+        self.repo.write('scripts/test_uses_tool.py', 'import tool\n' + PASSING)
+        self.repo.commit('add tool')
+        code, summary, output = self.main()
+        self.assertEqual(code, 1)
+        self.assertEqual(summary['exit_code'], 1)
+        entry = self.stages(summary)['script-unit-tests']
+        self.assertEqual(entry['command'], [UNITTEST + ['test_tool.py'], UNITTEST + ['test_uses_tool.py']])
+        self.assertIn('test_passes (test_uses_tool.Checks', (self.repo.root / '.work/touched/script-unit-tests.log').read_text())
+        self.assertEqual(entry['exit_code'], 1)
+        failed = entry['failed_tests']
+        self.assertEqual(len(failed), 2, failed)
+        self.assertTrue(failed[0].startswith('ERROR: test_raises (test_tool.Checks'), failed)
+        self.assertTrue(failed[1].startswith('FAIL: test_fails (test_tool.Checks'), failed)
+        self.assertEqual(output[output.rindex('\nFAILURES\n') + 1:].splitlines(),
+                         ['FAILURES', 'script-unit-tests: exit 1', '  ' + failed[0], '  ' + failed[1]])
+
+    def test_script_unit_tests_run_in_the_environment_the_script_started_in(self):
+        self.repo.write('scripts/tool.py', 'VALUE = 1\n')
+        self.repo.write('scripts/test_tool.py', 'import os\nimport unittest\n\n\nclass Checks(unittest.TestCase):\n'
+                                                '    def test_environment(self):\n'
+                                                "        self.assertEqual(os.environ.get('SAMPLE_SETTING'), 'kept')\n"
+                                                "        self.assertNotIn('GATEBEAM_ACCEPTANCE_REPORT_DIR', os.environ)\n")
+        self.repo.commit('add tool')
+        code, summary, _ = self.main(environ={'PATH': os.environ['PATH'], 'SAMPLE_SETTING': 'kept'})
+        entry = self.stages(summary).get('script-unit-tests')
+        self.assertIsNotNone(entry, summary['stages'])
+        log = Path(entry['log']).read_text()
+        self.assertIn('test_environment (', log)
+        self.assertEqual(entry['exit_code'], 0, log)
+        self.assertEqual(code, 0)
+
+    def test_a_run_of_only_script_unit_tests_checks_no_prerequisite(self):
+        self.repo.write('scripts/tool.py', 'VALUE = 1\n')
+        self.repo.write('scripts/test_tool.py', PASSING)
+        self.repo.commit('add tool')
+        code, summary, _ = self.main()
+        self.assertEqual([entry['name'] for entry in summary['stages']], ['script-unit-tests'])
+        self.assertEqual(self.probed, [])
+        self.assertEqual(code, 0)
+
+    def test_the_stage_option_can_name_script_unit_tests(self):
+        self.repo.write('scripts/tool.py', 'VALUE = 1\n')
+        self.repo.write('scripts/test_tool.py', PASSING)
+        self.repo.write('internal/a/a.go', 'package a\n\nvar changed = 1\n')
+        self.repo.commit('add tool, change a')
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, summary, _ = self.main(argv=('--base', 'base', '--stage', 'script-unit-tests'))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual([entry['name'] for entry in summary['stages']], ['script-unit-tests'])
+        self.assertEqual(summary['selected_stages'], ['script-unit-tests'])
+
+    def test_carry_moves_the_summary_to_a_commit_with_the_same_tree_and_keeps_the_commit_it_ran_on(self):
+        self.repo.write('internal/a/a.go', 'package a\n\nvar changed = 1\n')
+        first = self.repo.commit('change a')
+        _, ran, _ = self.main()
+        self.repo.git('commit', '-q', '--amend', '-m', 'change a, reworded')
+        second = self.repo.git('rev-parse', 'HEAD')
+        self.assertNotEqual(first, second)
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, carried, output = self.main(argv=('--carry',))
+        self.assertEqual(code, 0)
+        self.assertEqual(carried, dict(ran, head=second, carried_from=first))
+        self.assertEqual(json.loads(output[output.index('{'):output.rindex('}') + 1]), carried)
+        self.repo.git('commit', '-q', '--amend', '-m', 'change a, reworded again')
+        third = self.repo.git('rev-parse', 'HEAD')
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, carried, _ = self.main(argv=('--carry',))
+        self.assertEqual(code, 0)
+        self.assertEqual(carried, dict(ran, head=third, carried_from=first))
+        self.assertEqual(self.calls, ['go-and-architecture'])
+
+    def test_carry_prints_a_summary_whose_head_is_head_unchanged(self):
+        self.repo.write('internal/a/a.go', 'package a\n\nvar changed = 1\n')
+        self.repo.commit('change a')
+        _, ran, _ = self.main()
+        summary_path = self.repo.root / '.work/touched/summary.json'
+        before = summary_path.read_bytes()
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, _, output = self.main(argv=('--carry',))
+        self.assertEqual(code, 0)
+        self.assertEqual(summary_path.read_bytes(), before)
+        self.assertEqual(json.loads(output[output.index('{'):output.rindex('}') + 1]), ran)
+
+    def test_carry_refuses_without_a_summary_that_is_evidence_a_clean_checkout_and_the_same_tree(self):
+        self.repo.write('internal/a/a.go', 'package a\n\nvar changed = 1\n')
+        self.repo.commit('change a')
+        summary_path = self.repo.root / '.work/touched/summary.json'
+
+        def refused(reason):
+            before = summary_path.read_bytes() if summary_path.exists() else None
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                code, _, _ = self.main(argv=('--carry',))
+            self.assertEqual(code, 1)
+            self.assertIn('check-touched.py: cannot carry: ' + reason, errors.getvalue())
+            self.assertEqual(summary_path.read_bytes() if summary_path.exists() else None, before)
+
+        refused('no readable summary at ')
+        self.repo.write('internal/a/a.go', 'package a\n\nvar uncommitted = 1\n')
+        self.main()
+        refused('the summary is not evidence for its head ')
+        self.repo.git('checkout', '--', 'internal/a/a.go')
+        self.main()
+        self.repo.write('internal/a/a.go', 'package a\n\nvar uncommitted = 2\n')
+        refused('the checkout is dirty')
+        self.repo.git('checkout', '--', 'internal/a/a.go')
+        self.repo.write('internal/a/a.go', 'package a\n\nvar amended = 1\n')
+        self.repo.git('commit', '-q', '-a', '--amend', '-m', 'change a again')
+        refused('the tree of HEAD, ')
+
+    def test_carry_takes_no_other_option(self):
+        for argv in (('--carry', '--base', 'base'), ('--carry', '--stage', 'go-and-architecture')):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()) as errors:
+                code, summary, _ = self.main(argv=argv)
+                self.assertEqual(code, 2)
+                self.assertIn('check-touched.py: --carry takes no other option', errors.getvalue())
+                self.assertIsNone(summary)
 
 
 if __name__ == '__main__':
