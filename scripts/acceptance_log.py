@@ -1,4 +1,4 @@
-"""Pick a stage log's Go test result lines for the acceptance job log.
+"""Pick a stage log's Go test result lines for the acceptance job log, and its failure lines for scripts/check-touched.py.
 
 The section keeps at most MAX_LINES log lines and MAX_BYTES of them, counted
 as UTF-8 with one newline each, besides its header and footer. Package result
@@ -14,6 +14,9 @@ MAX_BYTES = 32 * 1024
 PACKAGE_RESULT = re.compile(r'(?:ok|FAIL)\s')
 SKIP = re.compile(r'\s*--- SKIP:')
 TOP_LEVEL_RESULT = re.compile(r'--- (?:PASS|FAIL):')
+# A top-level --- FAIL: line or a FAIL package result line.
+FAILURE = re.compile(r'--- FAIL:|FAIL\s')
+PANIC = re.compile(r'panic:')
 
 
 def stage_tests_section(stage, log_text):
@@ -43,3 +46,16 @@ def stage_tests_section(stage, log_text):
         *(lines[index] for index in sorted(kept)),
         f'[no test files] packages: {no_test_files}; lines dropped: {len(candidates) - len(kept)}',
     ])
+
+
+def failed_tests(log_text):
+    """The log's top-level --- FAIL: lines, its FAIL package result lines and the
+    first line that starts with panic:, in log order."""
+    found, panicked = [], False
+    for line in log_text.splitlines():
+        if FAILURE.match(line):
+            found.append(line)
+        elif PANIC.match(line) and not panicked:
+            found.append(line)
+            panicked = True
+    return found

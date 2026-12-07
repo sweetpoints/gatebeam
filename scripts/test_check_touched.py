@@ -1,5 +1,6 @@
 """check-touched.py finds the Go packages a branch touches, the stages that run them and the test
-functions no stage selects, runs those stages in order, and records the commit it ran on."""
+functions no stage selects, runs those stages in order, and records the commit it ran on, each
+stage's failed tests and the steps of scripts/check-go.sh."""
 import contextlib
 import importlib.util
 import io
@@ -24,6 +25,63 @@ SPEC.loader.exec_module(touched_script)
 ROOTS = ['.', 'gatebeam-ca']
 RUNTIME = 'internal/modules/deployment/application/runtime'
 SUPERVISOR_FILTER = 'TestNative|TestOfflineOCSPNativeColdRestart|TestOfflineLogRotationPreservesUnarchivedData'
+
+# A scripts/check-go.sh log in which every step passed.
+GO_PASSED = ''.join('START %s 2026-01-02T03:04:05Z\npassed: %s\n' % (step, step) for step in (
+    'gofmt', 'bounded command tests', 'go vet', 'Docker probe', 'go test', 'architecture checks'))
+# A scripts/check-go.sh log in which go test failed in one test and every other step passed.
+GO_FAILED_IN_ONE_TEST = '''START gofmt 2026-01-02T03:04:05Z
+passed: gofmt
+START bounded command tests 2026-01-02T03:04:06Z
+passed: bounded command tests
+START go vet 2026-01-02T03:04:07Z
+passed: go vet
+START Docker probe 2026-01-02T03:05:00Z
+passed: Docker probe
+START go test 2026-01-02T03:05:01Z parallelism=2
+=== RUN   TestAlpha
+=== RUN   TestAlpha/empty
+    alpha_test.go:12: want 1, got 2
+    --- FAIL: TestAlpha/empty (0.00s)
+--- FAIL: TestAlpha (0.01s)
+FAIL
+FAIL\tgatebeam/internal/alpha\t0.020s
+ok  \tgatebeam/internal/beta\t0.010s
+failed: go test (exit 1)
+START architecture checks 2026-01-02T03:06:00Z
+passed: architecture checks
+'''
+# A scripts/check-go.sh log in which the Docker probe failed, so that go test did not run.
+GO_WITHOUT_DOCKER = '''START gofmt 2026-01-02T03:04:05Z
+passed: gofmt
+START bounded command tests 2026-01-02T03:04:06Z
+passed: bounded command tests
+START go vet 2026-01-02T03:04:07Z
+passed: go vet
+START Docker probe 2026-01-02T03:05:00Z
+Docker daemon not reachable: go test ./... starts containers for tests/integration/edge. Start Docker and rerun.
+failed: Docker probe (exit 69)
+not reached: go test
+START architecture checks 2026-01-02T03:05:11Z
+passed: architecture checks
+'''
+# A scripts/check-go.sh log that ends during go test, as when the stage's budget runs out.
+GO_ENDED_DURING_GO_TEST = '''START gofmt 2026-01-02T03:04:05Z
+passed: gofmt
+START bounded command tests 2026-01-02T03:04:06Z
+passed: bounded command tests
+START go vet 2026-01-02T03:04:07Z
+passed: go vet
+START Docker probe 2026-01-02T03:05:00Z
+passed: Docker probe
+START go test 2026-01-02T03:05:01Z parallelism=2
+ok  \tgatebeam/internal/beta\t0.010s
+bounded command exceeded deadline
+'''
+
+
+def passed_steps(*names):
+    return [{'step': name, 'result': 'passed'} for name in names]
 
 
 class Repository:
@@ -212,8 +270,10 @@ class Run(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
-    def main(self, codes=None, missing=None, during=None, argv=('--base', 'base')):
-        codes, missing = codes or {}, missing or {}
+    def main(self, codes=None, missing=None, during=None, argv=('--base', 'base'), logs=None):
+        """Run main(); each stage exits with its status in CODES, 0 by default, and writes its log
+        from LOGS, by default GO_PASSED for go-and-architecture and one passing package otherwise."""
+        codes, missing, logs = codes or {}, missing or {}, logs or {}
         self.probed = []
 
         def probe(need, env):
@@ -223,7 +283,7 @@ class Run(unittest.TestCase):
         def run(root, budget, command, log_path, env):
             name = next(stage.name for stage in touched_script.STAGES if list(stage.command) == command)
             self.calls.append(name)
-            log_path.write_text('ok  \tgatebeam/x\t0.1s\n')
+            log_path.write_text(logs.get(name, GO_PASSED if name == 'go-and-architecture' else 'ok  \tgatebeam/x\t0.1s\n'))
             if during:
                 during()
             return codes.get(name, 0)
@@ -259,6 +319,7 @@ class Run(unittest.TestCase):
         self.assertIn('seconds', archive)
         self.assertEqual(json.loads(output[output.index('\n{') + 1:output.rindex('}') + 1]), summary)
         self.assertEqual(sorted(self.probed), sorted(set(self.probed)))
+        self.assertNotIn('FAILURES', output)
 
     def test_contracts_is_skipped_as_covered_by_check_go(self):
         self.repo.write('tests/e2e/e.go')
@@ -269,20 +330,157 @@ class Run(unittest.TestCase):
         self.assertEqual(self.stages(summary)['contracts']['skipped'], 'covered by scripts/check-go.sh')
         self.assertIn('SKIP contracts: covered by scripts/check-go.sh', output)
 
-    def test_a_failing_check_go_stops_the_run(self):
+    def test_a_failing_check_go_does_not_stop_the_run(self):
+        self.repo.write('tests/integration/logquery/q.go')
+        head = self.repo.commit('touch logquery')
+        code, summary, _ = self.main(codes={'go-and-architecture': 1}, logs={'go-and-architecture': GO_FAILED_IN_ONE_TEST})
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls, ['go-and-architecture', 'fixed-images', 'archive-query'])
+        stages = self.stages(summary)
+        self.assertEqual(stages['go-and-architecture']['exit_code'], 1)
+        self.assertEqual(stages['fixed-images']['exit_code'], 0)
+        self.assertEqual(stages['archive-query']['exit_code'], 0)
+        self.assertEqual(summary['exit_code'], 1)
+        self.assertEqual(summary['head'], head)
+        self.assertTrue(summary['evidence_for_head'])
+
+    def test_a_failed_check_go_records_its_failed_tests_and_steps(self):
         self.repo.write('tests/integration/logquery/q.go')
         self.repo.commit('touch logquery')
-        code, summary, _ = self.main(codes={'go-and-architecture': 1})
-        self.assertEqual(code, 1)
-        self.assertEqual(self.calls, ['go-and-architecture'])
-        self.assertEqual(self.stages(summary)['archive-query']['skipped'], 'not reached after scripts/check-go.sh failed')
+        _, summary, _ = self.main(codes={'go-and-architecture': 1}, logs={'go-and-architecture': GO_FAILED_IN_ONE_TEST})
+        go = self.stages(summary)['go-and-architecture']
+        self.assertEqual(go.get('failed_tests'), ['--- FAIL: TestAlpha (0.01s)', 'FAIL\tgatebeam/internal/alpha\t0.020s'])
+        self.assertEqual(go.get('steps'), [
+            *passed_steps('gofmt', 'bounded command tests', 'go vet', 'Docker probe'),
+            {'step': 'go test', 'result': 'failed', 'exit_code': 1},
+            *passed_steps('architecture checks'),
+        ])
+        self.assertEqual(self.stages(summary)['archive-query'].get('failed_tests'), [])
+        self.assertNotIn('steps', self.stages(summary)['archive-query'])
 
-    def test_contracts_is_not_covered_when_check_go_fails(self):
+    def test_failed_tests_are_the_top_level_failures_the_failed_packages_and_the_first_panic(self):
+        self.repo.write('tests/integration/logquery/q.go')
+        self.repo.commit('touch logquery')
+        log = '\n'.join([
+            '=== RUN   TestQuery',
+            '    --- FAIL: TestQuery/range (0.01s)',
+            '--- FAIL: TestQuery (0.02s)',
+            'FAIL',
+            'FAIL\tgatebeam/internal/query\t0.050s',
+            '--- FAIL: TestIndex (0.00s)',
+            'panic: index out of range [3] with length 3 [recovered]',
+            '\tpanic: index out of range [3] with length 3',
+            'goroutine 7 [running]:',
+            'FAIL\tgatebeam/internal/index\t0.030s',
+            'panic: a second panic',
+            '{"Action":"output","Test":"TestOther","Output":"--- FAIL: TestOther (0.00s)\\n"}',
+            'ok  \tgatebeam/internal/archive\t0.020s',
+        ])
+        _, summary, _ = self.main(codes={'archive-query': 1}, logs={'archive-query': log})
+        self.assertEqual(self.stages(summary)['archive-query'].get('failed_tests'), [
+            '--- FAIL: TestQuery (0.02s)',
+            'FAIL\tgatebeam/internal/query\t0.050s',
+            '--- FAIL: TestIndex (0.00s)',
+            'panic: index out of range [3] with length 3 [recovered]',
+            'FAIL\tgatebeam/internal/index\t0.030s',
+        ])
+
+    def test_contracts_records_a_failed_check_go_that_ended_the_steps_with_its_tests(self):
         self.repo.write('tests/e2e/e.go')
         self.repo.commit('touch e2e')
-        code, summary, _ = self.main(codes={'go-and-architecture': 1})
+        code, summary, output = self.main(codes={'go-and-architecture': 1}, logs={'go-and-architecture': GO_FAILED_IN_ONE_TEST})
         self.assertEqual(code, 1)
-        self.assertEqual(self.stages(summary)['contracts']['skipped'], 'not reached after scripts/check-go.sh failed')
+        reason = 'not run: scripts/check-go.sh failed; its go test and architecture checks steps ended'
+        self.assertEqual(self.stages(summary)['contracts']['skipped'], reason)
+        self.assertIn('SKIP contracts: ' + reason, output)
+
+    def test_contracts_records_a_check_go_that_failed_before_the_steps_with_its_tests_ended(self):
+        self.repo.write('tests/e2e/e.go')
+        self.repo.commit('touch e2e')
+        for log, code, steps, reason in (
+                (GO_WITHOUT_DOCKER, 69, [
+                    *passed_steps('gofmt', 'bounded command tests', 'go vet'),
+                    {'step': 'Docker probe', 'result': 'failed', 'exit_code': 69},
+                    {'step': 'go test', 'result': 'not reached'},
+                    *passed_steps('architecture checks')],
+                 'not run: scripts/check-go.sh failed before go test ended'),
+                (GO_ENDED_DURING_GO_TEST, 124, [
+                    *passed_steps('gofmt', 'bounded command tests', 'go vet', 'Docker probe'),
+                    {'step': 'go test', 'result': 'unfinished'},
+                    {'step': 'architecture checks', 'result': 'not reached'}],
+                 'not run: scripts/check-go.sh failed before go test and architecture checks ended')):
+            with self.subTest(code=code):
+                result, summary, _ = self.main(codes={'go-and-architecture': code}, logs={'go-and-architecture': log})
+                self.assertEqual(result, 1)
+                stages = self.stages(summary)
+                self.assertEqual(stages['contracts']['skipped'], reason)
+                self.assertEqual(stages['go-and-architecture'].get('steps'), steps)
+
+    def test_failures_are_listed_after_the_summary(self):
+        self.repo.write('tests/integration/edge/e.go')
+        self.repo.commit('touch edge')
+        packages = ''.join('FAIL\tgatebeam/internal/p%02d\t0.1s\n' % number for number in range(22))
+        code, _, output = self.main(
+            codes={'go-and-architecture': 1, 'public-client-process-faults': 1},
+            missing={'nginx image': 'the image nginx, pulled'},
+            logs={'go-and-architecture': GO_FAILED_IN_ONE_TEST, 'public-client-process-faults': packages})
+        self.assertEqual(code, 1)
+        self.assertIn('\nFAILURES\n', output)
+        self.assertLess(output.rindex('}'), output.rindex('\nFAILURES\n'))
+        self.assertEqual(output[output.rindex('\nFAILURES\n') + 1:].splitlines(), [
+            'FAILURES',
+            'go-and-architecture: exit 1',
+            '  failed: go test (exit 1)',
+            '  --- FAIL: TestAlpha (0.01s)',
+            '  FAIL\tgatebeam/internal/alpha\t0.020s',
+            'public-client-process-faults: exit 1',
+            *('  FAIL\tgatebeam/internal/p%02d\t0.1s' % number for number in range(20)),
+            '  2 more in failed_tests',
+            'native-edge-supervisor: skipped: missing prerequisite: the image nginx, pulled',
+        ])
+
+    def test_the_stage_option_runs_only_the_named_stages_of_the_plan(self):
+        self.repo.write('tests/integration/logquery/q.go')
+        self.repo.commit('touch logquery')
+        code, summary, _ = self.main(argv=('--base', 'base', '--stage', 'archive-query', '--stage', 'fixed-images'))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls, ['fixed-images', 'archive-query'])
+        self.assertEqual([entry['name'] for entry in summary['stages']], ['fixed-images', 'archive-query'])
+        self.assertEqual(self.stages(summary)['archive-query']['command'], ['scripts/check-logs.sh'])
+        self.assertEqual(summary.get('selected_stages'), ['fixed-images', 'archive-query'])
+        self.assertTrue(summary['evidence_for_head'])
+
+    def test_without_the_stage_option_the_run_takes_the_whole_plan(self):
+        self.repo.write('tests/integration/logquery/q.go')
+        self.repo.commit('touch logquery')
+        _, summary, _ = self.main()
+        self.assertEqual(self.calls, ['go-and-architecture', 'fixed-images', 'archive-query'])
+        self.assertIn('selected_stages', summary)
+        self.assertIsNone(summary['selected_stages'])
+
+    def test_a_stage_that_uses_the_local_images_without_fixed_images_is_a_usage_error(self):
+        self.repo.write('tests/integration/logquery/q.go')
+        self.repo.commit('touch logquery')
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            code, summary, _ = self.main(argv=('--base', 'base', '--stage', 'go-and-architecture', '--stage', 'archive-query'))
+        self.assertEqual(code, 2)
+        self.assertIn('stage archive-query needs a passing fixed-images run in the same run: add --stage fixed-images',
+                      errors.getvalue())
+        self.assertIsNone(summary)
+        self.assertEqual(self.calls, [])
+
+    def test_an_unknown_or_unplanned_stage_is_a_usage_error(self):
+        self.repo.write('tests/e2e/e.go')
+        self.repo.commit('touch e2e')
+        for name, message in (('no-such-stage', 'unknown stage no-such-stage'),
+                              ('core-transactions', 'stage core-transactions is not in the plan'),
+                              ('contracts', 'stage contracts is not in the plan')):
+            with self.subTest(name=name), contextlib.redirect_stderr(io.StringIO()) as errors:
+                code, summary, _ = self.main(argv=('--base', 'base', '--stage', 'go-and-architecture', '--stage', name))
+                self.assertEqual(code, 2)
+                self.assertIn(message, errors.getvalue())
+                self.assertIsNone(summary)
+        self.assertEqual(self.calls, [])
 
     def test_a_later_failure_does_not_stop_the_run(self):
         self.repo.write('tests/integration/edge/e.go')
