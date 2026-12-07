@@ -8,7 +8,6 @@ import (
 	"mime"
 	"net/http"
 	"strings"
-	"time"
 )
 
 func Handler(service *statuscache.Service) http.Handler {
@@ -58,7 +57,7 @@ func Handler(service *statuscache.Service) http.Handler {
 			_, _ = w.Write(ocsp.MalformedRequestErrorResponse)
 			return
 		}
-		response, err := service.Lookup(r.Context(), statuscache.Request{DER: der}, time.Now().UTC())
+		response, err := service.Lookup(r.Context(), statuscache.Request{DER: der})
 		if err != nil {
 			w.WriteHeader(503)
 			_, _ = w.Write(ocsp.TryLaterErrorResponse)

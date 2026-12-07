@@ -24,6 +24,7 @@ import (
 
 func TestOCSPRejectsNonceIssuerExpiryAndRevokedFloor(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
+	clock := func() time.Time { return now }
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "owned issuer"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
@@ -51,12 +52,13 @@ func TestOCSPRejectsNonceIssuerExpiryAndRevokedFloor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	service.SetClock(clock)
 	req := statuscache.Request{DER: request, IssuerFingerprint: fp}
 	good := response(ocsp.Good, now.Add(-time.Second), now.Add(time.Minute))
-	if _, err = service.Lookup(t.Context(), req, now); err == nil {
+	if _, err = service.Lookup(t.Context(), req); err == nil {
 		t.Fatal("cache miss invented good")
 	}
-	if err = service.Observe(t.Context(), req, good, now); err != nil {
+	if err = service.Observe(t.Context(), req, good); err != nil {
 		t.Fatal(err)
 	}
 	store, err = ocspcache.NewStore(root)
@@ -67,7 +69,8 @@ func TestOCSPRejectsNonceIssuerExpiryAndRevokedFloor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := service.Lookup(t.Context(), req, now)
+	service.SetClock(clock)
+	got, err := service.Lookup(t.Context(), req)
 	if err != nil || !bytes.Equal(got, good) {
 		t.Fatalf("signed DER not preserved across restart: %v", err)
 	}
@@ -88,10 +91,10 @@ func TestOCSPRejectsNonceIssuerExpiryAndRevokedFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	nonceReq := statuscache.Request{DER: nonceDER, IssuerFingerprint: fp}
-	if err = service.Observe(t.Context(), nonceReq, good, now); err == nil {
+	if err = service.Observe(t.Context(), nonceReq, good); err == nil {
 		t.Fatal("nonce mismatch accepted")
 	}
-	if _, err = service.Lookup(t.Context(), nonceReq, now); err == nil {
+	if _, err = service.Lookup(t.Context(), nonceReq); err == nil {
 		t.Fatal("no-nonce good replayed to nonce request")
 	}
 	handler := ocspcache.Handler(service)
@@ -126,27 +129,30 @@ func TestOCSPRejectsNonceIssuerExpiryAndRevokedFloor(t *testing.T) {
 			case "wrong-issuer":
 				r.IssuerFingerprint = "unknown-issuer"
 			}
-			if err := service.Observe(t.Context(), r, bad, now); err == nil {
+			if err := service.Observe(t.Context(), r, bad); err == nil {
 				t.Fatal("unsafe response accepted")
 			}
 		})
 	}
 	revoked := response(ocsp.Revoked, now, now.Add(time.Minute))
-	if err = service.Observe(t.Context(), req, revoked, now); err != nil {
+	if err = service.Observe(t.Context(), req, revoked); err != nil {
 		t.Fatal(err)
 	}
-	if err = service.Observe(t.Context(), req, good, now); err == nil {
+	if err = service.Observe(t.Context(), req, good); err == nil {
 		t.Fatal("old good overwrote known revoked")
 	}
 	store, _ = ocspcache.NewStore(root)
 	service, _ = statuscache.New(store, cacheVerifier(t, issuer), nil)
-	if _, err = service.Lookup(t.Context(), req, now); err == nil {
+	service.SetClock(clock)
+	if _, err = service.Lookup(t.Context(), req); err == nil {
 		t.Fatal("restart lost revocation floor")
 	}
-	if _, err = service.Lookup(t.Context(), req, now.Add(2*time.Minute)); err == nil {
+	now = now.Add(2 * time.Minute)
+	if _, err = service.Lookup(t.Context(), req); err == nil {
 		t.Fatal("expired response returned")
 	}
-	if _, err = service.Lookup(t.Context(), req, now); err == nil {
+	now = now.Add(-2 * time.Minute)
+	if _, err = service.Lookup(t.Context(), req); err == nil {
 		t.Fatal("clock rollback accepted")
 	}
 }

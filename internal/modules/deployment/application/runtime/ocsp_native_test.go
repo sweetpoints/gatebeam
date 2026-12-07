@@ -80,7 +80,7 @@ func TestOfflineOCSPNativeColdRestart(t *testing.T) {
 			t.Fatal(e)
 		}
 		if seed {
-			if e = service.Observe(t.Context(), certcache.Request{DER: request}, good, time.Now().UTC()); e != nil {
+			if e = service.Observe(t.Context(), certcache.Request{DER: request}, good); e != nil {
 				t.Fatal(e)
 			}
 		}
@@ -151,7 +151,7 @@ func TestOfflineOCSPNativeColdRestart(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if err = service.Observe(t.Context(), certcache.Request{DER: request}, revoked, time.Now().UTC()); err != nil {
+	if err = service.Observe(t.Context(), certcache.Request{DER: request}, revoked); err != nil {
 		t.Fatal(err)
 	}
 	if fetch() {

@@ -18,13 +18,14 @@ type Service struct {
 	store    Store
 	verifier Verifier
 	fetch    Fetcher
+	clock    Clock
 }
 
 func New(store Store, verifier Verifier, fetch Fetcher) (*Service, error) {
 	if store == nil || verifier == nil {
 		return nil, ErrUnsafe
 	}
-	return &Service{store: store, verifier: verifier, fetch: fetch}, nil
+	return &Service{store: store, verifier: verifier, fetch: fetch, clock: time.Now}, nil
 }
 func (s *Service) AddIssuers(issuers [][]byte) error {
 	s.mu.Lock()
@@ -37,6 +38,19 @@ func (s *Service) Issuers() [][]byte {
 	return s.verifier.Issuers()
 }
 func (s *Service) SetFetcher(fetch Fetcher) { s.mu.Lock(); defer s.mu.Unlock(); s.fetch = fetch }
+
+// SetClock sets the clock that lookups and observations read. New sets the
+// system clock.
+func (s *Service) SetClock(clock Clock) { s.mu.Lock(); defer s.mu.Unlock(); s.clock = clock }
+
+// now is called with s.mu held. Unless the clock steps back, no reading is
+// then earlier than a time this service has already passed to its store; a
+// reading earlier, by any margin, than a time its store has recorded makes
+// Lookup and Observe fail. The reading keeps no monotonic part, so every time
+// the service compares or records is a wall-clock time: Go compares two times
+// that both carry a monotonic reading by those readings alone, and those never
+// move backwards.
+func (s *Service) now() time.Time { return s.clock().Round(0).UTC() }
 func (s *Service) observe(ctx context.Context, r Request, der []byte, now time.Time) error {
 	req, err := s.verifier.Request(r)
 	if err != nil {
@@ -52,14 +66,15 @@ func (s *Service) observe(ctx context.Context, r Request, der []byte, now time.T
 	}
 	return s.store.Save(ctx, req.CacheKey, domain.CachedStatus{DER: bytes.Clone(der), ObservedAt: now})
 }
-func (s *Service) Observe(ctx context.Context, r Request, der []byte, now time.Time) error {
+func (s *Service) Observe(ctx context.Context, r Request, der []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.observe(ctx, r, der, now)
+	return s.observe(ctx, r, der, s.now())
 }
-func (s *Service) Lookup(ctx context.Context, r Request, now time.Time) ([]byte, error) {
+func (s *Service) Lookup(ctx context.Context, r Request) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.now()
 	req, err := s.verifier.Request(r)
 	if err != nil {
 		return nil, err
@@ -79,10 +94,12 @@ func (s *Service) Lookup(ctx context.Context, r Request, now time.Time) ([]byte,
 	}
 	fetchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	started := time.Now()
 	der, err := s.fetch.Fetch(fetchCtx, req.IssuerFingerprint, r.DER)
-	observedAt := now.Add(time.Since(started))
-	if err != nil || s.observe(ctx, r, der, observedAt) != nil {
+	if err != nil {
+		return nil, ErrUnsafe
+	}
+	observedAt := s.now()
+	if s.observe(ctx, r, der, observedAt) != nil {
 		return nil, ErrUnsafe
 	}
 	verdict, err := s.verifier.Verify(r, der, observedAt)
