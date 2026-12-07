@@ -40,8 +40,15 @@ How a ticket for an embargoed flaw is written and implemented so that its public
   - a fixture that stages the old failure;
   - a skip message that names another ticket.
 - **Public-text limits.** When implementation starts, and before entering the worktree:
-  - Add a `**Public-text limits:**` section to the ticket's Agent Brief. Give it one neutral line for each related ticket that has no `**Fixed in:**` line, saying what public text near this change must not describe. Add the literal values from the reproduction that must not be copied.
-  - List the identifiers among them, one per line, in `.scratch/<feature-slug>/outward-terms.txt` (`re:` marks a regex). `scripts/check-outward-text.py` matches them anywhere in the change: names, paths, comments, strings, commit messages and the PR text it is given.
+  - Add a `**Public-text limits:**` section to the ticket's Agent Brief. Give it one neutral line for each related ticket that has no `**Fixed in:**` line, saying what public text near this change must not describe. Add the literal values from the reproduction that must not be copied. For example:
+
+    ```markdown
+    **Public-text limits:**
+    - `03-widget-colour.md`: do not describe how a widget picks its colour.
+    - Do not copy: `newHolderWidgetTag`, `HolderSampleRow`, `"sample-ledger-row-7"`.
+    ```
+
+  - List the identifiers among them, one per line, in `.scratch/<feature-slug>/outward-terms.txt` (`re:` marks a Python regex). `scripts/check-outward-text.py` matches them anywhere in the change: names, paths, comments, strings, commit messages and the PR text it is given. `python3 scripts/check-outward-text.py --help` gives how each line of the file matches and what each of its layers checks, such as the words of these identifiers that layer 3 warns on.
   - Reviewers of public text get this section, not the related tickets.
 - **Spec review.** The Spec reviewer flags any public test, fixture or comment that exercises or describes behaviour the ticket lists as out of scope, even when a criterion asked for it.
 

@@ -70,6 +70,11 @@ class OutwardTextTests(unittest.TestCase):
     def private(self, files):
         self.write(files, self.scratch)
 
+    def extend_base(self, files):
+        """Commit files and make that commit origin/main, the base of the default range."""
+        self.commit('Add more widgets', files)
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
     def check(self, *args, cwd=None, **env):
         result = subprocess.run([sys.executable, str(SCRIPT), *args], cwd=cwd or self.repo,
                                 env=environment(**env), capture_output=True, text=True)
@@ -323,6 +328,140 @@ class OutwardTextTests(unittest.TestCase):
         self.private({'repro/limit_test.go': 'package widget\n\nconst known = "present-in-base-literal"\n'})
         self.commit('Cover widget greeting', {'greeting_test.go': 'package widget\n\nvar want = "present-in-base-literal"\n'})
         self.assert_clean(self.check())
+
+    def test_a_word_of_a_private_identifier_warns_where_the_base_module_lacks_it(self):
+        self.mark()
+        self.private({'outward-terms.txt': 'newHolderWidgetTag\n'})
+        # "placeholder" and "holders" do not contain the word "holder".
+        self.extend_base({'internal/modules/ledger/ledger.go': 'package ledger\n\n// Ledger rows for each widget.\n// A placeholder row.\n',
+                          'internal/modules/registry/registry.go': 'package registry\n\n// Each holder registers once.\n'})
+        self.commit('Count ledger rows', {'internal/modules/ledger/rows/holder_count.go':
+                                          'package rows\n\n// Count each holder of a widget.\nfunc HolderCount() int { return 0 }\n'
+                                          '// A placeholder for holders.\n'})
+        source = '%s:internal/modules/ledger/rows/holder_count.go' % self.head()[:12]
+        warning = 'warning: %s:%d: layer3 word "holder" from newHolderWidgetTag: %s'
+        status, lines, stderr = self.check()
+        self.assertEqual((status, sorted(lines)), (0, sorted([
+            warning % (source, 0, 'internal/modules/ledger/rows/holder_count.go'),
+            warning % (source, 3, '// Count each holder of a widget.'),
+            warning % (source, 4, 'func HolderCount() int { return 0 }'),
+        ])), stderr)
+        self.assert_clean(self.check(OUTWARD_ALLOW='(?i)holder'))
+
+    def test_a_word_the_base_module_already_uses_does_not_warn(self):
+        self.mark()
+        self.private({'outward-terms.txt': 'newHolderWidgetTag\n'})
+        self.extend_base({'internal/modules/ledger/ledger.go': 'package ledger\n\n// One Holder per widget.\n'})
+        self.commit('Count ledger rows', {'internal/modules/ledger/count.go':
+                                          'package ledger\n\n// Count each holder.\nvar holderCount = 1\n'})
+        self.assert_clean(self.check())
+
+    def test_words_come_from_identifiers_of_two_or_more_parts_among_the_plain_terms(self):
+        self.mark()
+        self.private({'outward-terms.txt': 're:newHolderWidget\\d+\nGuardian\nlocker-keeper-tag\nward_warden_cap\ncapWardenTag\n'})
+        self.commit('Guard the ledger', {'internal/modules/ledger/guard.go':
+                                         'package ledger\n\n// A holder, guardian, locker keeper and warden.\n'})
+        source = '%s:internal/modules/ledger/guard.go:3' % self.head()[:12]
+        line = '// A holder, guardian, locker keeper and warden.'
+        status, lines, _ = self.check()
+        self.assertEqual((status, lines), (1, [
+            '%s: layer2 Guardian: %s' % (source, line),
+            'warning: %s: layer3 word "warden" from ward_warden_cap: %s' % (source, line),
+        ]))
+
+    def test_a_word_outside_a_module_is_compared_with_the_files_directly_in_its_directory(self):
+        self.mark()
+        self.private({'outward-terms.txt': 'newHolderWidgetTag\n'})
+        self.extend_base({'app/internal/modules/registry/registry.go': 'package registry\n\n// One holder per widget.\n',
+                          'tools/registry/registry.go': 'package registry\n\n// Each holder registers once.\n'})
+        added = 'package rows\n\n// Count each holder.\n'
+        self.commit('Count rows', {'app/internal/modules/registry/store/rows.go': added,
+                                   'tools/registry/rows.go': added,
+                                   'tools/ledger/count.go': added,
+                                   'tools/count.go': added,
+                                   # A glob would match tools/registry/.
+                                   'tools/[r]egistry/count.go': added,
+                                   'NOTES.md': 'Count each holder.\n'})
+        warning = 'warning: %s:%s:%d: layer3 word "holder" from newHolderWidgetTag: %s'
+        head = self.head()[:12]
+        status, lines, stderr = self.check()
+        self.assertEqual((status, sorted(lines)), (0, sorted([
+            warning % (head, 'NOTES.md', 1, 'Count each holder.'),
+            warning % (head, 'tools/[r]egistry/count.go', 3, '// Count each holder.'),
+            warning % (head, 'tools/count.go', 3, '// Count each holder.'),
+            warning % (head, 'tools/ledger/count.go', 3, '// Count each holder.'),
+        ])), stderr)
+
+    def test_message_text_and_branch_words_are_compared_with_the_whole_tree_when_the_change_touches_nothing(self):
+        self.private({'outward-terms.txt': 'newHolderWidgetTag\n'})
+        self.git('switch', '-q', '-c', 'feature/holder-rows')
+        self.mark('feature/holder-rows')
+        text = self.file('pr.md', 'Count each holder\n')
+        message = self.file('message', 'Count each holder\n')
+        warning = 'warning: %s:1: layer3 word "holder" from newHolderWidgetTag: %s'
+        status, lines, stderr = self.check('--text', text, '--message', message)
+        self.assertEqual((status, sorted(lines)), (0, sorted([
+            warning % ('branch', 'feature/holder-rows'),
+            warning % (message, 'Count each holder'),
+            warning % (text, 'Count each holder'),
+        ])), stderr)
+        # The branch name is read for words only with --range or --text.
+        self.assertEqual(self.check('--message', message), (0, [warning % (message, 'Count each holder')], ''))
+        self.extend_base({'internal/modules/registry/registry.go': 'package registry\n\n// Each holder registers once.\n'})
+        self.assert_clean(self.check('--text', text, '--message', message))
+
+    def test_message_text_and_branch_words_are_compared_with_the_modules_the_change_touches(self):
+        self.private({'outward-terms.txt': 'newHolderWidgetTag\n'})
+        self.extend_base({'internal/modules/ledger/ledger.go': 'package ledger\n\n// Widget rows.\n',
+                          'internal/modules/registry/registry.go': 'package registry\n\n// Each holder registers once.\n'})
+        self.git('switch', '-q', '-c', 'feature/holder-rows')
+        self.mark('feature/holder-rows')
+        text = self.file('pr.md', 'Count each holder\n')
+        message = self.file('message', 'Count each holder\n')
+        warning = 'warning: %s:1: layer3 word "holder" from newHolderWidgetTag: %s'
+        self.write({'internal/modules/ledger/count.go': 'package ledger\n\n// Count rows.\n'})
+        self.git('add', '-A')
+        # Without a diff to scan, the index counts.
+        self.assertEqual(self.check('--message', message), (0, [warning % (message, 'Count each holder')], ''))
+        status, lines, stderr = self.check('--staged', '--text', text, '--message', message)
+        self.assertEqual((status, sorted(lines)), (0, sorted([
+            warning % ('branch', 'feature/holder-rows'),
+            warning % (message, 'Count each holder'),
+            warning % (text, 'Count each holder'),
+        ])), stderr)
+        self.git('commit', '-q', '-m', 'Count rows')
+        # Without a diff to scan, the commits since the base count too.
+        status, lines, stderr = self.check('--branch', 'feature/holder-rows', '--text', text)
+        self.assertEqual((status, sorted(lines)), (0, sorted([
+            warning % ('branch', 'feature/holder-rows'),
+            warning % (text, 'Count each holder'),
+        ])), stderr)
+        self.write({'internal/modules/registry/rows.go': 'package registry\n\n// Count rows.\n'})
+        self.git('add', '-A')
+        self.assert_clean(self.check('--message', message))
+        self.assert_clean(self.check('--staged', '--text', text, '--message', message))
+
+    def test_words_in_commit_messages_and_identifiers_in_text_warn(self):
+        self.mark()
+        self.private({'outward-terms.txt': 'newHolderWidgetTag\n'})
+        self.extend_base({'internal/modules/ledger/ledger.go': 'package ledger\n\n// Widget rows.\n'})
+        self.commit('Count each holder', {'internal/modules/ledger/count.go': 'package ledger\n\n// Count rows.\n'})
+        text = self.file('pr.md', 'Adds `HolderCount`.\n')
+        warning = 'warning: %s:1: layer3 word "holder" from newHolderWidgetTag: %s'
+        status, lines, stderr = self.check('--range', 'origin/main..HEAD', '--text', text)
+        self.assertEqual((status, sorted(lines)), (0, sorted([
+            warning % ('commit ' + self.head()[:12], 'Count each holder'),
+            warning % (text, 'Adds `HolderCount`.'),
+        ])), stderr)
+
+    def test_text_words_are_compared_with_the_start_of_the_range(self):
+        self.mark()
+        self.private({'outward-terms.txt': 'newHolderWidgetTag\n'})
+        self.commit('Add the ledger', {'internal/modules/ledger/ledger.go': 'package ledger\n\n// Widget rows, one per holder.\n'})
+        start = self.head()
+        self.commit('Count rows', {'internal/modules/ledger/count.go': 'package ledger\n\n// Count each holder.\n'})
+        text = self.file('pr.md', 'Count each holder\n')
+        self.assert_clean(self.check('--range', start + '..HEAD', '--text', text))
 
     # Options
 

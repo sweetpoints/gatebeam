@@ -39,12 +39,34 @@ Layers:
   layer1  a .scratch/ path, a finding ID, a ticket reference, a scan name, a
           CWE id, or the branch's slug
   layer2  the terms in .scratch/<slug>/outward-terms.txt next to the git common
-          directory: one per line, blank and # lines skipped, `re:` marks a
-          regex, any other line is a literal matched in any case
-  layer3  warning only, for --range and --staged: a string literal of six or
-          more characters from a file under .scratch/<slug>/repro/ that the
-          added text contains and the base tree (A for --range, --base for
-          --staged) does not
+          directory: one per line, blank and # lines skipped; `re:` marks a
+          Python regex, case-sensitive unless its flags say otherwise, as a
+          leading `(?i)` does; any other line is a literal matched in any case
+  layer3  warning only, against a base tree: A when --range is given, except
+          for what --staged reads; otherwise --base, or HEAD when --base does
+          not resolve
+          - for --range and --staged, a string literal of six or more
+            characters from a file under .scratch/<slug>/repro/ that the
+            added text contains and the base tree does not
+          - a word of a private identifier in a line or path that the scan
+            reads, when `git grep -i -w` finds the word nowhere in the base
+            tree's files for that text. Each identifier among the plain
+            layer 2 terms that splits into two or more parts at underscores,
+            digits and changes of case gives its parts of five or more
+            letters, in lower case: `newHolderWidgetTag` gives `holder` and
+            `widget`. A text contains a word when a run of its letters, or a
+            part of that run split where the case changes, is the word in
+            any case, so `HolderCount` contains `holder`. The files for a
+            line or path that a diff adds are those under the
+            internal/modules/<m>/ that holds its file, at any depth,
+            otherwise those directly in the file's own directory. The files
+            for a commit message, --message, --text and the branch name are
+            those of every file that the scanned diffs add lines or paths
+            to; when the scan reads no diff, of every file that the index
+            changes or that HEAD changes since its merge base with --base;
+            and the whole tree when there is no such file. Layer 3 reads the
+            branch name only with --range or --text. The warning names the
+            word and the first term that gives it.
 
 Each hit prints once as `<source>:<line>: <layer> <pattern>: <excerpt>`. The
 source is `commit <sha12>` for a commit message, `<sha12>:<path>` for what one
@@ -58,6 +80,7 @@ when a marked branch has no .scratch/<slug>/outward-terms.txt (it may hold only
 comments); otherwise 0.
 """
 import argparse
+import collections
 import json
 import os
 from pathlib import Path
@@ -81,6 +104,13 @@ HUNK = re.compile(r'@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@')
 OBJECT_HEADER = re.compile(rb'[0-9a-f]{40,64} (\w+) (\d+)')
 MIN_LITERAL = 6
 MAX_REPRO_BYTES = 4 << 20
+MIN_WORD = 5
+IDENTIFIER = re.compile(r'[A-Za-z0-9_]+')
+LETTERS = re.compile(r'[A-Za-z]+')
+# The parts of a run of letters, split where the case changes: Holder|Count, HTTP|Server.
+CASE_PART = re.compile(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+')
+GLOB_SPECIAL = re.compile(r'[*?\[\\]')
+WHOLE_TREE = ':(top)'
 
 PROSE_SUFFIXES = frozenset({'.md', '.txt', '.rst', '.adoc'})
 VALUE_SUFFIXES = frozenset({'.yml', '.yaml', '.toml', '.ini', '.cfg', '.conf', '.env', '.properties',
@@ -243,7 +273,12 @@ def prose(path, added, content):
 
 # Sources
 #
-# A record is (source, line number, whole line, [text the public patterns read]).
+# A Record is a line or path the scan reads: its source, line number and whole
+# line, the text the public patterns read, and the path of the file a diff
+# adds it to, or None.
+
+Record = collections.namedtuple('Record', 'source number line texts path')
+
 
 def unquote(field):
     """Decode a C-style quoted path as git prints it."""
@@ -314,12 +349,12 @@ def read_blobs(revision, paths):
 
 def file_records(files, revision, prefix=''):
     blobs = read_blobs(revision, [path for path in files if file_kind(path) == 'code'])
-    return [(prefix + path, number, line, texts) for path, added in files.items()
+    return [Record(prefix + path, number, line, texts, path) for path, added in files.items()
             for number, line, texts in prose(path, added, blobs.get(path))]
 
 
 def path_records(paths, prefix=''):
-    return [(prefix + path, 0, path, [path]) for path in paths]
+    return [Record(prefix + path, 0, path, [path], path) for path in paths]
 
 
 def range_records(start, end):
@@ -350,7 +385,7 @@ def commit_records(start, end):
     for entry in log.decode('utf-8', 'replace').split('\0'):
         commit, _, body = entry.strip('\n').partition('\n')
         if commit:
-            records += [('commit ' + commit[:12], number, line, [line])
+            records += [Record('commit ' + commit[:12], number, line, [line], None)
                         for number, line in enumerate(body.split('\n'), 1)]
     return records
 
@@ -368,12 +403,12 @@ def message_records(path):
     for number, line in enumerate(read_file(path).split('\n'), 1):
         if cut.fullmatch(line):
             break
-        records.append((path, number, line, [line]))
+        records.append(Record(path, number, line, [line], None))
     return records
 
 
 def text_records(path):
-    return [(path, number, line, [line]) for number, line in enumerate(read_file(path).split('\n'), 1)]
+    return [Record(path, number, line, [line], None) for number, line in enumerate(read_file(path).split('\n'), 1)]
 
 
 def split_range(revisions):
@@ -392,18 +427,22 @@ def split_range(revisions):
 # the others only the text the public patterns read.
 
 def load_terms(path):
+    """The layer 2 rules of a terms file, and its plain (non-regex) terms."""
     text = read_file(path)
-    terms = []
+    terms, plain = [], []
     for number, raw in enumerate(text.split('\n'), 1):
         term = raw.strip()
         if not term or term.startswith('#'):
             continue
+        regex = term.startswith('re:')
         try:
-            pattern = re.compile(term[3:]) if term.startswith('re:') else re.compile(re.escape(term), re.IGNORECASE)
+            pattern = re.compile(term[3:]) if regex else re.compile(re.escape(term), re.IGNORECASE)
         except re.error as error:
             raise UsageError('%s:%d: invalid regex: %s' % (path, number, error))
         terms.append(('layer2', term, pattern, True))
-    return terms
+        if not regex:
+            plain.append(term)
+    return terms, plain
 
 
 def private_directory(branch, slug):
@@ -446,12 +485,12 @@ def excerpt(text, start, end, room=50):
 
 def hits(records, rules, allow):
     found = {}
-    for source, number, line, texts in records:
+    for record in records:
         for layer, label, pattern, whole in rules:
-            for text in ([line] if whole else texts):
+            for text in ([record.line] if whole else record.texts):
                 for match in pattern.finditer(text):
                     if match.end() > match.start() and not (allow and allow.fullmatch(match.group(0))):
-                        found['%s:%d: %s %s: %s' % (source, number, layer, label,
+                        found['%s:%d: %s %s: %s' % (record.source, record.number, layer, label,
                                                     excerpt(text, match.start(), match.end()))] = None
     return list(found)
 
@@ -459,7 +498,8 @@ def hits(records, rules, allow):
 def copied_literals(literals, records, base, allow):
     """Warnings for repro literals in the added text that base does not have."""
     public, found = {}, {}
-    for source, number, _, texts in records:
+    for record in records:
+        texts = record.texts
         for literal in sorted({literal for text in texts for literal in literals if literal in text}):
             if allow and allow.fullmatch(literal):
                 continue
@@ -469,8 +509,93 @@ def copied_literals(literals, records, base, allow):
             if not public[literal]:
                 text = next(text for text in texts if literal in text)
                 start = text.index(literal)
-                found['warning: %s:%d: layer3 %s: %s' % (source, number, json.dumps(literal),
+                found['warning: %s:%d: layer3 %s: %s' % (record.source, record.number, json.dumps(literal),
                                                          excerpt(text, start, start + len(literal)))] = None
+    return list(found)
+
+
+def term_words(terms):
+    """{word: the first term that gives it} for the parts of five or more
+    letters of each identifier in terms that splits into two or more parts."""
+    words = {}
+    for term in terms:
+        for identifier in IDENTIFIER.findall(term):
+            parts = CASE_PART.findall(identifier)
+            if len(parts) > 1:
+                for part in parts:
+                    if len(part) >= MIN_WORD:
+                        words.setdefault(part.lower(), term)
+    return words
+
+
+def line_words(text):
+    """A match for each run of letters in text and, when the case changes
+    inside the run, for each of its parts."""
+    for run in LETTERS.finditer(text):
+        yield run
+        parts = list(CASE_PART.finditer(text, run.start(), run.end()))
+        if len(parts) > 1:
+            yield from parts
+
+
+def module_pathspec(path):
+    """The base files that a word on path is compared with: those under the
+    internal/modules/<m>/ directory, at any depth, that holds path, otherwise
+    those directly in path's own directory."""
+    parts = path.split('/')[:-1]
+    for i in range(len(parts) - 2):
+        if parts[i:i + 2] == ['internal', 'modules']:
+            return ':(top,literal)%s/' % '/'.join(parts[:i + 3])
+    return ':(top,glob)%s*' % ''.join(GLOB_SPECIAL.sub(r'\\\g<0>', part) + '/' for part in parts)
+
+
+def changed_paths(*args):
+    """The paths a `git diff` command changes, or none when it fails."""
+    result = git(*args, '--no-relative', '-z', '--name-only', '--')
+    if result.returncode:
+        return []
+    return [name for name in result.stdout.decode('utf-8', 'replace').split('\0') if name]
+
+
+def touched_pathspecs(added, base):
+    """The module_pathspec() of each file that the scanned diffs add lines or
+    paths to; when the scan reads no diff, of each file that the index changes
+    or that HEAD changes since its merge base with base; otherwise the whole
+    tree."""
+    if added:
+        paths = {record.path for _, records in added for record in records if record.path is not None}
+    else:
+        paths = set(changed_paths('diff', '--cached'))
+        if base:
+            paths.update(changed_paths('diff', '%s...HEAD' % base))
+    return tuple(sorted({module_pathspec(path) for path in paths})) or (WHOLE_TREE,)
+
+
+def new_words(words, groups, touched, allow):
+    """Warnings for words of the private identifiers in the scanned text that
+    `git grep -i -w` finds nowhere in the base tree: in the module_pathspec()
+    of a line or path a diff adds, otherwise in the touched pathspecs.
+
+    groups is [(base, records)].
+    """
+    used, found = {}, {}
+    for base, records in groups:
+        for record in records:
+            pathspecs = (module_pathspec(record.path),) if record.path is not None else touched
+            seen = set()
+            for match in line_words(record.line):
+                word = match.group(0).lower()
+                if word not in words or word in seen or (allow and allow.fullmatch(match.group(0))):
+                    continue
+                seen.add(word)
+                key = (word, base, pathspecs)
+                if key not in used:
+                    used[key] = base is not None and git(
+                        'grep', '-q', '-F', '-i', '-w', '-e', word, base, '--', *pathspecs).returncode == 0
+                if not used[key]:
+                    found['warning: %s:%d: layer3 word %s from %s: %s' % (
+                        record.source, record.number, json.dumps(word), words[word],
+                        excerpt(record.line, match.start(), match.end()))] = None
     return list(found)
 
 
@@ -491,36 +616,41 @@ def check(args):
     if not (args.revisions or args.staged or args.message or args.text):
         args.revisions = '%s..HEAD' % args.base
 
-    rules = [('layer1', pattern.pattern, pattern, False) for pattern in PUBLIC_PATTERNS]
+    rules, plain = [('layer1', pattern.pattern, pattern, False) for pattern in PUBLIC_PATTERNS], []
     if private:
         rules.append(('layer1', 'slug ' + slug, re.compile(re.escape(slug), re.IGNORECASE), True))
-        rules += load_terms(private / 'outward-terms.txt')
+        terms, plain = load_terms(private / 'outward-terms.txt')
+        rules += terms
 
-    records, added = [], []
-    if branch:
-        records.append(('branch', 1, branch, [branch]))
+    branch_records = [Record('branch', 1, branch, [branch], None)] if branch else []
+    records, added = list(branch_records), []
     if args.revisions:
         start, end = split_range(args.revisions)
         scanned = commit_records(start, end) + range_records(start, end)
         records += scanned
         added.append((start, scanned))
+    base = next((ref for ref in (args.base, 'HEAD') if resolves(ref, 'tree')), None)
     if args.staged:
         scanned = (path_records(names('diff', '--cached', *NAME_OPTIONS, '--'))
                    + file_records(added_lines(git_output('diff', *DIFF_OPTIONS, '--cached', '--')), ':0'))
         records += scanned
-        base = next((ref for ref in (args.base, 'HEAD') if resolves(ref, 'tree')), None)
         added.append((base, scanned))
-    if args.message:
-        records += message_records(args.message)
+    pathless = message_records(args.message) if args.message else []
     for path in args.text:
-        records += text_records(path)
+        pathless += text_records(path)
+    records += pathless
 
     blocking = hits(records, rules, allow)
     warnings = []
     literals = repro_literals(private / 'repro') if private else set()
     if literals:
-        for base, scanned in added:
-            warnings += copied_literals(literals, scanned, base, allow)
+        for diff_base, scanned in added:
+            warnings += copied_literals(literals, scanned, diff_base, allow)
+    words = term_words(plain)
+    if words:
+        branch_words = branch_records if args.revisions or args.text else []
+        groups = added + [(start if args.revisions else base, branch_words + pathless)]
+        warnings += new_words(words, groups, touched_pathspecs(added, base), allow)
     for line in blocking + warnings:
         print(line)
     if blocking:
