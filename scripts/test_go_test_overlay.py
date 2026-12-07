@@ -189,6 +189,33 @@ class GoTestOverlayTests(unittest.TestCase):
 
         self.assertEqual(replace, {self.checkout("widget/extra.go"): ""})
 
+    def test_stderr_names_each_overlaid_file_by_kind(self):
+        self.write("widget/widget.go", VALUE_ON_BRANCH)
+        self.write("widget/extra.go", "package widget\n")
+        self.write("widget/value.go", "package widget\n")
+        self.commit("branch work")
+        source = self.write("private/extra_test.go", "package widget\n", root=self.scratch)
+        tree = self.scratch / "example-slug"
+        self.write("widget/mirrored_test.go", "package widget\n", root=tree)
+        stdout = str(self.out / "overlay.json") + "\n"
+        kept = "every other file, _test.go files included, keeps its working-tree content\n"
+
+        result = self.run_script("--out", str(self.out), "--base", self.base,
+                                 "--add", "widget/extra_test.go=" + str(source), "--tree", str(tree))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, stdout)
+        self.assertEqual(result.stderr, "go-test-overlay: base content: widget/widget.go; "
+                         "deleted: widget/extra.go, widget/value.go; "
+                         "from --add or --tree: widget/extra_test.go, widget/mirrored_test.go; " + kept)
+
+        result = self.run_script("--out", str(self.out), "--add", "widget/extra_test.go=" + str(source))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, stdout)
+        self.assertEqual(result.stderr, "go-test-overlay: base content: none; deleted: none; "
+                         "from --add or --tree: widget/extra_test.go; " + kept)
+
     def test_path_absent_at_base_and_in_the_checkout_is_rejected(self):
         stderr = self.rejected("--out", str(self.out), "--base", self.base, "widget/typo.go")
 

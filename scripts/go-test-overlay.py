@@ -5,8 +5,9 @@ Usage: python3 scripts/go-test-overlay.py [--base REF] [--out DIR]
                                           [--add DEST=SRC ...] [--tree DIR ...] [PATH ...]
 
 The overlay lets a branch's tests run against the production code of a base
-commit, or a test file kept outside the checkout run inside its package,
-without changing any file in the checkout.
+commit, or a file kept outside the checkout, such as a private test or an
+edited copy of production code (scripts/go-mutate.py), compile inside its
+package, without changing any file in the checkout.
 
   --base REF with PATHs   each PATH is replaced by its content at REF; a PATH
                           absent at REF is overlaid with "" (Go treats it as
@@ -25,6 +26,12 @@ without changing any file in the checkout.
                           go. Default: `git rev-parse --git-path go-overlay`,
                           inside the git directory, one per worktree, never
                           matched by ./... and removed with the worktree.
+
+On success the overlay file's path goes to stdout, and stderr gets one line
+that lists the checkout paths the overlay gives their content at REF ("base
+content"), marks as deleted, or fills from an --add or --tree file, and says
+that every other file, _test.go files included, keeps its working-tree
+content.
 
 PATH and DEST are relative to the checkout root, or absolute inside it. SRC
 and DIR are relative to the current directory. The checkout is the git
@@ -241,14 +248,31 @@ def main(argv=None):
     if args.paths and args.base is None:
         parser.error("PATH arguments need --base REF")
     try:
-        print(write_overlay(args))
+        path, summary = write_overlay(args)
     except UsageError as error:
         print("%s: %s" % (PROGRAM, error), file=sys.stderr)
         return 2
     except OSError as error:
         print("%s: %s" % (PROGRAM, error), file=sys.stderr)
         return 1
+    print(path)
+    print(summary, file=sys.stderr)
     return 0
+
+
+def describe(root, replace):
+    """The stderr line naming each checkout path REPLACE overlays, by kind of replacement."""
+    kinds = {"base content": [], "deleted": [], "from --add or --tree": []}
+    for target, replacement in replace.items():
+        if isinstance(replacement, bytes):
+            kind = "base content"
+        elif replacement == "":
+            kind = "deleted"
+        else:
+            kind = "from --add or --tree"
+        kinds[kind].append(os.path.relpath(target, root).replace(os.sep, "/"))
+    listed = "; ".join("%s: %s" % (kind, ", ".join(sorted(paths)) or "none") for kind, paths in kinds.items())
+    return "%s: %s; every other file, _test.go files included, keeps its working-tree content" % (PROGRAM, listed)
 
 
 def write_overlay(args):
@@ -331,6 +355,7 @@ def write_overlay(args):
         overlay(relative, source)
     if not replace:
         raise UsageError("nothing to overlay")
+    summary = describe(root, replace)
 
     # Every mapping succeeded: only now replace the previous run's files.
     if args.out:
@@ -351,7 +376,7 @@ def write_overlay(args):
     with open(path, "w") as handle:
         json.dump({"Replace": replace}, handle, indent=2, sort_keys=True)
         handle.write("\n")
-    return path
+    return path, summary
 
 
 if __name__ == "__main__":

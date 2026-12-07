@@ -49,10 +49,11 @@ overlay=$(python3 scripts/go-test-overlay.py --base origin/main) &&
   go test -overlay "$overlay" -run '^TestName$' -v ./internal/<package>/
 ```
 
-- `--base` swaps in the base version of every changed file in a Go package directory except `_test.go` files, embedded files such as migrations included. Test files keep their working-tree version.
+- `--base` swaps in the base version of every changed file in a Go package directory except `_test.go` files, embedded files such as migrations included. Test files keep their working-tree version. The helper's stderr line lists the files it overlays.
 - The run is red when the `-v` output shows the named test compiling on the base and failing at its own assertion. A build failure or `no tests to run` is not red.
+- A test that calls a name the change adds to production code cannot compile on the base. Show instead that it catches an edit of the code it guards, and quote the edit and its `FAIL` line. `scripts/go-mutate.py` runs `go test` against edited copies of production files, one edit at a time, through `--add` overlays. Write its edits file outside the checkout, run the test once unedited to see it pass, then run `python3 scripts/go-mutate.py [--only NAME] <edits file>`. For a test that only its stage script runs, pass that script an overlay from `--add <path>=<edited copy>`. `scripts/go-test-overlay.py` refuses `--add` on a path that `--base` also overlays.
 - `-overlay` reaches only the go command it is given. `scripts/check-db.sh` passes `go test` flags through. For a stage script that builds binaries first, export `GOFLAGS=-overlay=$overlay`. Docker images and files a test reads at run time still come from the working tree.
-- `--add DEST=SRC` and `--tree DIR` compile a private test, such as a reproduction kept in `.scratch/`, into its package without writing it to the checkout. A `--tree` directory mirrors checkout paths, as in `repro/internal/<package>/<name>_test.go`.
+- `--add DEST=SRC` and `--tree DIR` compile a file kept outside the checkout, such as a private test kept in `.scratch/` or an edited copy of a production file, into its package without writing it to the checkout. A `--tree` directory mirrors checkout paths, as in `repro/internal/<package>/<name>_test.go`.
 
 A `scripts/test_*.py` test has no overlay. Run it by name, `python3 -m unittest discover -v -s scripts -p '<file name>' -k <name>`, whose `-v` output shows which tests ran. Do not run it while `scripts/check-touched.py` runs: the edits below dirty the checkout, and a dirty checkout is not evidence for `HEAD`.
 
