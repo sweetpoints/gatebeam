@@ -314,6 +314,12 @@ func (Compiler) Compile(s app.Snapshot, r edge.RuntimeState) (edge.Artifact, err
 	// fixed structured access fields; master startup/reload errors keep their log.
 	fmt.Fprintf(w, "# snapshot %s runtime %s\nworker_processes 1;\nworker_shutdown_timeout 30s;\npid /tmp/gatebeam-nginx.pid;\nerror_log %s/error.log warn;\nevents { worker_connections 1024; }\nhttp {\nerror_log /dev/null;\nclient_body_temp_path /tmp/gatebeam-body;\nproxy_temp_path /tmp/gatebeam-proxy;\nfastcgi_temp_path /tmp/gatebeam-fastcgi;\nuwsgi_temp_path /tmp/gatebeam-uwsgi;\nscgi_temp_path /tmp/gatebeam-scgi;\nmap $http_upgrade $connection_upgrade { default upgrade; '' close; }\nmap $host $edge_site { default ''; }\nmap $host $edge_route { default 'default'; }\nmap $host $edge_pattern { default '/'; }\nmap $host $edge_target { default ''; }\nmap $request_method $edge_method { default 'OTHER'; GET GET; HEAD HEAD; POST POST; PUT PUT; PATCH PATCH; DELETE DELETE; OPTIONS OPTIONS; CONNECT CONNECT; TRACE TRACE; }\nmap $upstream_status $edge_outcome { default 'error'; '' 'none'; '~^2[0-9][0-9]$' 'success'; '~^3[0-9][0-9]$' 'redirect'; '~^4[0-9][0-9]$' 'client_error'; '~^5[0-9][0-9]$' 'server_error'; }\n", s.Version, r.Generation, logs)
 	fmt.Fprintf(w, "map $host $edge_config { default '%x'; }\n", sha256.Sum256([]byte(s.Version)))
+	// $site_host is the Host sent to a site's upstream when the target sets
+	// no upstream Host (writeLocation). For an absolute-form request line it
+	// is the authority of the request-target, which the target URI is built
+	// from (RFC 9112, section 3.3), with its case and port as sent. For any
+	// other request line it is the Host header, unchanged.
+	w.WriteString(`map $request $site_host { default $http_host; "~^[A-Z_-]+ +[A-Za-z][A-Za-z0-9+.-]*://(?<request_authority>[^/? ]*)" $request_authority; }` + "\n")
 	w.WriteString(`log_format edge escape=json '{"schema_version":1,"site_id":"$edge_site","request_id":"$request_id","time":"$time_iso8601","method":"$edge_method","path_pattern":"$edge_pattern","route":"$edge_route","config_id":"$edge_config","target_id":"$edge_target","upstream_outcome":"$edge_outcome","rate_req":"$limit_req_status","rate_conn":"$limit_conn_status","status":$status,"bytes_sent":$bytes_sent,"request_time":"$request_time"}';` + "\n")
 	fmt.Fprintf(w, "access_log %s/access.log edge;\n", logs)
 	fmt.Fprintf(w, "client_header_timeout %ds;\n", handshake)
@@ -429,6 +435,17 @@ func (Compiler) Compile(s app.Snapshot, r edge.RuntimeState) (edge.Artifact, err
 			}
 			w.WriteString("}\n")
 		}
+		// $site_host_ok_<id> is 1 when $site_host names one of this site's
+		// domains: the whole value is the domain, in any case, followed by an
+		// optional "." and then, optionally, ":" and any number of digits.
+		// Each pattern escapes every dot of the domain. An empty value gives
+		// 0. A location that sends $site_host upstream answers 0 with 421
+		// (writeLocation).
+		fmt.Fprintf(w, "map $site_host $site_host_ok_%s { default 0;\n", id)
+		for _, d := range c.Domains {
+			fmt.Fprintf(w, "%s 1;\n", strconv.Quote("~*^"+regexp.QuoteMeta(strings.ToLower(d))+`\.?(:[0-9]*)?$`))
+		}
+		w.WriteString("}\n")
 
 		if len(c.Access.DenyPaths) > 0 {
 			fmt.Fprintf(w, "map $uri $deny_%s { default 0;\n", id)
@@ -648,9 +665,11 @@ func writeLocation(w *strings.Builder, id string, i int, siteRate app.RatePolicy
 		w.WriteString("return 503;\n}\n")
 		return nil
 	}
-	host := "$http_host"
+	host := "$site_host"
 	if t.config.HTTPHost != "" {
 		host = t.config.HTTPHost
+	} else {
+		fmt.Fprintf(w, "if ($site_host_ok_%s = 0) { return 421; }\n", id)
 	}
 	fmt.Fprintf(w, "proxy_set_header Host %s;\nproxy_set_header X-Real-IP $remote_addr;\nproxy_set_header X-Forwarded-For $remote_addr;\nproxy_set_header X-Forwarded-Proto $scheme;\nproxy_set_header CF-Connecting-IP '';\nproxy_set_header Forwarded '';\nproxy_http_version 1.1;\nproxy_next_upstream off;\nproxy_connect_timeout %ds;\nproxy_read_timeout %ds;\nproxy_send_timeout %ds;\n", host, c.ConnectTimeoutSeconds, c.ReadTimeoutSeconds, c.SendTimeoutSeconds)
 	if c.WebSocket {
