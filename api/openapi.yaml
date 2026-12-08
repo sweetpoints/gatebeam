@@ -1305,7 +1305,7 @@ paths:
   /releases/{id}/prepare-historical:
     post:
       summary: Prepare a fresh candidate from a verified historical logical version
-      description: Source must have verified succeeded state. Selected logical configurations come from the historical source; expected keys guard current heads. Current groups and security bindings remain authoritative, deleted resources cannot revive, and current draft/published domain claims cannot be reclaimed. Select resources explicitly with site:<uuid> and target:<uuid> revision keys. Other sites and targets retain published versions. Current credential and complete draft/published reference permissions are checked; full snapshots never appear in the response. Required TLS materials are unavailable until the certificate provider is implemented.
+      description: Source must have verified succeeded state. Selected logical configurations come from the historical source; expected keys guard current heads. Current groups and security bindings remain authoritative, deleted resources cannot revive, and current draft/published domain claims cannot be reclaimed. Select resources explicitly with site:<uuid> and target:<uuid> revision keys. Other sites and targets retain published versions. Current credential and complete draft/published reference permissions are checked, and the caller needs Publish over the source release's current reference closure; full snapshots never appear in the response. Required TLS materials are unavailable until the certificate provider is implemented.
       security: [{session: []}, {bearer: []}]
       parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}, {$ref: '#/components/parameters/CSRF'}]
       requestBody:
@@ -1388,7 +1388,7 @@ paths:
   /releases/{id}/publish:
     post:
       summary: Atomically queue a prepared candidate after current revalidation
-      description: Rechecks current credential, grants, references, selected revisions, published base and required security materials. Repeated publication queues this candidate at most once. Queued is not effective; no Nginx apply or published-head advancement occurs here.
+      description: Rechecks current credential, grants, references, selected revisions, published base and required security materials. The caller needs Publish over the candidate's current reference closure and, for a historical candidate, over its source release's. Repeated publication queues this candidate at most once. Queued is not effective; no Nginx apply or published-head advancement occurs here.
       security: [{session: []}, {bearer: []}]
       parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}, {$ref: '#/components/parameters/CSRF'}]
       responses:

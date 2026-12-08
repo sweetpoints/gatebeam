@@ -90,12 +90,19 @@ type fixture struct {
 
 func setup(t *testing.T) *fixture {
 	t.Helper()
+	return setupOn(t, ingresspg.New())
+}
+
+// setupOn is setup with repo as the repository of the ingress service that
+// the identity catalog and the coordinator use.
+func setupOn(t *testing.T, repo ingress.Repository) *fixture {
+	t.Helper()
 	p := testkit.Postgres(t)
 	tx := postgres.NewRunner(p)
 	ids := credential.New()
 	cat := &ingressaccess.Catalog{}
 	ac := access.New(tx, identitypg.New(), audit.New(), ids, cat, time.Now)
-	in := ingress.New(tx, ingresspg.New(), ingressaccess.Authorizer{Identity: ac}, audit.New(), ids)
+	in := ingress.New(tx, repo, ingressaccess.Authorizer{Identity: ac}, audit.New(), ids)
 	cat.Ingress = in
 	r := release.New(releasepg.New(), ids)
 	m := &materials{}
