@@ -46,6 +46,7 @@ import (
 	"gatebeam/internal/platform/tlsidentity"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/labstack/echo/v5"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -149,8 +150,9 @@ func runAPI(ctx context.Context, cfg bootstrap.Config) error {
 			listener.Close()
 			return err
 		}
+		hint := &tlsFloorHint{log: os.Stderr}
 		observeReadiness(ctx, lifecycle.Management, func(c context.Context) error {
-			if e := loader.Ready(); e != nil {
+			if e := hint.probe(lifecycle.FromContext(ctx), loader, time.Now()); e != nil {
 				return e
 			}
 			return verifyRoleHistory(c, cfg, p)
@@ -178,6 +180,42 @@ func runAPI(ctx context.Context, cfg bootstrap.Config) error {
 		<-done
 		return e
 	}
+}
+
+// tlsFloorDetail is the management role's readiness detail that carries the
+// private mTLS revocation floor's hint.
+const tlsFloorDetail = "tls_revocation_floor"
+
+// tlsFloorLoader is what tlsFloorHint reads from the private mTLS loader.
+type tlsFloorLoader interface {
+	Ready() error
+	RevocationFloorNearLimit() bool
+}
+
+// tlsFloorHint shows that the private mTLS revocation floor is near its
+// limit, without changing readiness.
+type tlsFloorHint struct {
+	log    io.Writer
+	logged time.Time
+}
+
+// probe returns loader.Ready's result. After that call, it sets state's
+// tls_revocation_floor detail to "near_limit" while
+// loader.RevocationFloorNearLimit reports the floor, and to "" otherwise. When
+// it sets "near_limit" and no line was written in the minute before now, it
+// writes one line to h.log.
+func (h *tlsFloorHint) probe(state *lifecycle.State, loader tlsFloorLoader, now time.Time) error {
+	e := loader.Ready()
+	value := ""
+	if loader.RevocationFloorNearLimit() {
+		value = "near_limit"
+		if h.logged.IsZero() || now.Sub(h.logged) >= time.Minute {
+			fmt.Fprintln(h.log, "private API mTLS revocation floor holds three quarters of its entry limit or more")
+			h.logged = now
+		}
+	}
+	state.SetDetail(tlsFloorDetail, value)
+	return e
 }
 
 // newAPIHandler is the sole live assembly: the catalog callback is set before
