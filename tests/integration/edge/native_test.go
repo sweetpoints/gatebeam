@@ -25,7 +25,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -285,37 +284,19 @@ func TestHTTPContracts(t *testing.T) {
 	if _, e = io.ReadFull(reader, frame); e != nil || !bytes.Equal(frame, []byte{0x81, 2, 'o', 'k'}) {
 		t.Fatalf("WS frame %v %v", frame, e)
 	}
-	probeSSE := func(path string) time.Duration {
+	probe := func(path string) time.Duration {
 		t.Helper()
-		response, e := client.Get("https://http.test" + path)
+		event, e := probeSSE(client, "https://http.test"+path)
 		if e != nil {
-			t.Fatal(e)
+			t.Fatalf("%s: %v", path, e)
 		}
-		defer response.Body.Close()
-		if response.StatusCode != http.StatusOK || !strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
-			t.Fatal("SSE response contract", response.StatusCode, response.Header)
-		}
-		stream := bufio.NewReader(response.Body)
-		idLine, e := stream.ReadString('\n')
-		if e != nil || !strings.HasPrefix(idLine, "id: ") {
-			t.Fatalf("SSE emission id %q %v", idLine, e)
-		}
-		emitted, e := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(idLine, "id: ")), 10, 64)
-		if e != nil {
-			t.Fatal("invalid owned SSE emission timestamp", e)
-		}
-		line, e := stream.ReadString('\n')
-		latency := time.Since(time.Unix(0, emitted))
-		if e != nil || line != "data: first\n" || latency < 0 {
-			t.Fatalf("SSE first event %q latency=%s %v", line, latency, e)
-		}
-		t.Logf("owned SSE %s emission-to-receive latency=%s", path, latency)
-		return latency
+		t.Logf("SSE %s first event %s", path, event)
+		return event.latency()
 	}
-	if latency := probeSSE("/sse"); latency > 300*time.Millisecond {
+	if latency := probe("/sse"); latency > 300*time.Millisecond {
 		t.Fatalf("SSE buffering latency=%s", latency)
 	}
-	if latency := probeSSE("/sse-buffered"); latency <= 300*time.Millisecond {
+	if latency := probe("/sse-buffered"); latency <= 300*time.Millisecond {
 		t.Fatalf("SSE probe accepted deliberately buffered headers/body latency=%s", latency)
 	}
 }
