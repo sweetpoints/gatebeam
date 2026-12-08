@@ -8,8 +8,10 @@ import (
 	"gatebeam/internal/modules/certificates/infrastructure/ocspcache"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -208,19 +210,73 @@ func TestStatusLookupsRefusedWhenTheClockReadsBeforeAFetchEnded(t *testing.T) {
 	}
 }
 
-// recordingStore records the times the service hands to the on-disk store.
+// recordingStore records the times the service hands to the on-disk store,
+// and when each floor write starts, by the real clock. While fail is set, a
+// floor write fails without reaching the on-disk store. While refuse names a
+// certificate key, a floor write that carries it returns
+// statuscache.ErrRevocationRefused without reaching the on-disk store. When
+// recording is set, each floor write sends on it, if it can, as it starts.
+// When loading is set, each Load calls it before it reads.
 type recordingStore struct {
 	*ocspcache.Store
-	mu     sync.Mutex
-	checks []time.Time
-	saves  []time.Time
+	fail      atomic.Bool
+	recording chan struct{}
+	loading   func()
+	mu        sync.Mutex
+	refuse    string
+	records   []time.Time
+	saves     []time.Time
+	attempts  []time.Time
 }
 
-func (s *recordingStore) Check(ctx context.Context, key string, now time.Time, revoked bool) (bool, error) {
+var errFloorWrite = errors.New("floor write failed")
+
+func (s *recordingStore) Record(ctx context.Context, at time.Time, revoked []string) error {
 	s.mu.Lock()
-	s.checks = append(s.checks, now)
+	s.records = append(s.records, at)
+	s.attempts = append(s.attempts, time.Now())
+	refused := s.refuse != "" && slices.Contains(revoked, s.refuse)
 	s.mu.Unlock()
-	return s.Store.Check(ctx, key, now, revoked)
+	if s.recording != nil {
+		select {
+		case s.recording <- struct{}{}:
+		default:
+		}
+	}
+	if s.fail.Load() {
+		return errFloorWrite
+	}
+	if refused {
+		return statuscache.ErrRevocationRefused
+	}
+	return s.Store.Record(ctx, at, revoked)
+}
+
+// refuseRevocationOf makes floor writes that carry the certificate key of
+// request return statuscache.ErrRevocationRefused.
+func (s *recordingStore) refuseRevocationOf(t *testing.T, verifier statuscache.Verifier, request []byte) {
+	t.Helper()
+	id, err := verifier.Request(statuscache.Request{DER: request})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.refuse = id.CertKey
+	s.mu.Unlock()
+}
+
+func (s *recordingStore) Load(ctx context.Context, key string) (domain.CachedStatus, error) {
+	if s.loading != nil {
+		s.loading()
+	}
+	return s.Store.Load(ctx, key)
+}
+
+// floorWrites returns when each floor write so far started.
+func (s *recordingStore) floorWrites() []time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.attempts)
 }
 
 func (s *recordingStore) Save(ctx context.Context, key string, status domain.CachedStatus) error {
@@ -242,6 +298,42 @@ func (v *recordingVerifier) Verify(r statuscache.Request, der []byte, now time.T
 	v.verifies = append(v.verifies, now)
 	v.mu.Unlock()
 	return v.Verifier.Verify(r, der, now)
+}
+
+// recordedCache is a responder whose service is built by statuscache.New over
+// recording wrappers of the on-disk store and verifier.
+type recordedCache struct {
+	root      string
+	store     *recordingStore
+	verifier  *recordingVerifier
+	responder *statusResponder
+}
+
+func newRecordedCache(t *testing.T, upstream statuscache.Fetcher, cas ...*statusCA) *recordedCache {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "cache")
+	store, err := ocspcache.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := ocspcache.NewVerifier(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &recordedCache{root: root, store: &recordingStore{Store: store}, verifier: &recordingVerifier{Verifier: verifier}}
+	service, err := statuscache.New(c.store, c.verifier, upstream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issuers [][]byte
+	for _, ca := range cas {
+		issuers = append(issuers, ca.cert.Raw)
+	}
+	if err = service.AddIssuers(issuers); err != nil {
+		t.Fatal(err)
+	}
+	c.responder = &statusResponder{service: service, handler: ocspcache.Handler(service)}
+	return c
 }
 
 func TestStatusCacheHandsOnlyWallClockTimesToItsStoreAndVerifier(t *testing.T) {
@@ -280,7 +372,7 @@ func TestStatusCacheHandsOnlyWallClockTimesToItsStoreAndVerifier(t *testing.T) {
 	for _, recorded := range []struct {
 		name  string
 		times []time.Time
-	}{{"Store.Check", recordedStore.checks}, {"Store.Save ObservedAt", recordedStore.saves}, {"Verifier.Verify", recordedVerifier.verifies}} {
+	}{{"Store.Record", recordedStore.records}, {"Store.Save ObservedAt", recordedStore.saves}, {"Verifier.Verify", recordedVerifier.verifies}} {
 		if len(recorded.times) == 0 {
 			t.Fatalf("service handed no time to %s", recorded.name)
 		}
@@ -289,5 +381,106 @@ func TestStatusCacheHandsOnlyWallClockTimesToItsStoreAndVerifier(t *testing.T) {
 				t.Fatalf("service handed %s a time with a monotonic reading: %s", recorded.name, at)
 			}
 		}
+	}
+}
+
+func TestStatusCacheHandsOnlyWallClockTimesFromHitsRefusalsAndObservations(t *testing.T) {
+	if !strings.Contains(time.Now().String(), "m=") {
+		t.Fatal("time.Now carries no monotonic reading, so this test cannot tell")
+	}
+	fetched, revoked, observed := newIssuedCert(t, "fetched issuer", 46), newIssuedCert(t, "revoked issuer", 47), newIssuedCert(t, "observed issuer", 48)
+	upstream := newStatusUpstream()
+	upstream.answer(fetched.request, fetched.good)
+	upstream.answer(revoked.request, revoked.revokedResponse(t))
+	c := newRecordedCache(t, upstream, fetched.ca, revoked.ca, observed.ca)
+	service := c.responder.service
+	// The clock reads time.Now, moved on by ahead; Add keeps the monotonic
+	// reading of the value it moves.
+	var ahead atomic.Int64
+	service.SetClock(func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) })
+
+	if _, err := service.Lookup(t.Context(), statuscache.Request{DER: fetched.request}); err != nil {
+		t.Fatalf("cache miss: %v", err)
+	}
+	for i := range 3 {
+		ahead.Add(int64(600 * time.Millisecond))
+		if _, err := service.Lookup(t.Context(), statuscache.Request{DER: fetched.request}); err != nil {
+			t.Fatalf("cache hit %d: %v", i, err)
+		}
+	}
+	if n := upstream.fetches(fetched.request); n != 1 {
+		t.Fatalf("upstream fetched the cached status %d times, want 1", n)
+	}
+	for _, kind := range []string{"lookup fetching a revoked status", "lookup for a revoked certificate"} {
+		if _, err := service.Lookup(t.Context(), statuscache.Request{DER: revoked.request}); err == nil {
+			t.Fatalf("%s answered good", kind)
+		}
+	}
+	if err := service.Observe(t.Context(), statuscache.Request{DER: observed.request}, observed.good); err != nil {
+		t.Fatal(err)
+	}
+	c.store.mu.Lock()
+	records, saves := slices.Clone(c.store.records), slices.Clone(c.store.saves)
+	c.store.mu.Unlock()
+	c.verifier.mu.Lock()
+	verifies := slices.Clone(c.verifier.verifies)
+	c.verifier.mu.Unlock()
+	for _, recorded := range []struct {
+		name  string
+		times []time.Time
+	}{{"Store.Record", records}, {"Store.Save ObservedAt", saves}, {"Verifier.Verify", verifies}} {
+		if len(recorded.times) == 0 {
+			t.Fatalf("service handed no time to %s", recorded.name)
+		}
+		for _, at := range recorded.times {
+			if strings.Contains(at.String(), "m=") {
+				t.Fatalf("service handed %s a time with a monotonic reading: %s", recorded.name, at)
+			}
+		}
+	}
+}
+
+func TestStatusLookupsAreAnsweredWhenTheClockAdvancesDuringOnesCacheRead(t *testing.T) {
+	ca := newStatusCA(t, "client issuer")
+	cert := ca.issue(t, 92)
+	answers := upstreamAnswers(cert)
+	var fromCache atomic.Bool
+	c := newRecordedCache(t, upstreamFunc(func(ctx context.Context, issuer string, request []byte) ([]byte, error) {
+		if fromCache.Load() {
+			return unreachable(ctx, issuer, request)
+		}
+		return answers(ctx, issuer, request)
+	}), ca)
+	clock := newTestClock()
+	c.responder.service.SetClock(clock.Now)
+	// The first cache read waits until the test lets it read.
+	reading, letRead := make(chan struct{}), make(chan struct{})
+	var held atomic.Bool
+	c.store.loading = func() {
+		if held.CompareAndSwap(false, true) {
+			close(reading)
+			<-letRead
+		}
+	}
+
+	firstDone := make(chan statusAnswer, 1)
+	go func() { firstDone <- c.responder.lookup(cert.request) }()
+	select {
+	case <-reading:
+	case <-time.After(5 * time.Second):
+		close(letRead)
+		t.Fatal("the first lookup never read the cache")
+	}
+	clock.advance(time.Second)
+	second := c.responder.lookup(cert.request)
+	// From here every good answer comes from the cache.
+	fromCache.Store(true)
+	close(letRead)
+	first := <-firstDone
+	if !first.answersGood(cert.good) {
+		t.Fatalf("lookup whose cache read started first answered %d, want 200 with its response", first.code)
+	}
+	if !second.answersGood(cert.good) {
+		t.Fatalf("lookup started after the clock advanced answered %d, want 200 with its response", second.code)
 	}
 }
