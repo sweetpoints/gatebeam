@@ -23,7 +23,16 @@ func (s *scope) Context() context.Context { return s.ctx }
 
 type Runner struct{ pool *pgxpool.Pool }
 
+// endTimeout bounds the commit or the rollback that ends a transaction. Each
+// runs on a context of its own, created just before it.
+const endTimeout = 5 * time.Second
+
 func NewRunner(p *pgxpool.Pool) *Runner { return &Runner{p} }
+
+// Within runs fn in one transaction. Begin and fn's adapter calls use ctx. Once
+// fn has returned nil, the commit does not depend on ctx's cancellation or
+// deadline: cancelling ctx, or its deadline passing, cannot stop it, and
+// endTimeout bounds it instead.
 func (r *Runner) Within(ctx context.Context, fn func(transaction.Scope) error) error {
 	tx, e := r.pool.Begin(ctx)
 	if e != nil {
@@ -34,7 +43,7 @@ func (r *Runner) Within(ctx context.Context, fn func(transaction.Scope) error) e
 		s.mu.Lock()
 		s.active = false
 		s.mu.Unlock()
-		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		c, cancel := context.WithTimeout(context.Background(), endTimeout)
 		defer cancel()
 		_ = tx.Rollback(c)
 	}()
@@ -44,7 +53,9 @@ func (r *Runner) Within(ctx context.Context, fn func(transaction.Scope) error) e
 	s.mu.Lock()
 	s.active = false
 	s.mu.Unlock()
-	return tx.Commit(ctx)
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), endTimeout)
+	defer cancel()
+	return tx.Commit(c)
 }
 
 // Use validates the opaque scope and holds it exclusively during an adapter call.

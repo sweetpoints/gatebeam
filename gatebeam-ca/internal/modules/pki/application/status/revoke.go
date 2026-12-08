@@ -39,7 +39,7 @@ func (s *Management) Revoke(ctx context.Context, actor ActorRef, issuerID, seria
 		if _, e = s.repo.Principal(sc, owner.PrincipalID); e != nil {
 			return e
 		}
-		rev, e := revokeWithin(sc, s.repo, domain.IssuerID(issuerID), domain.Serial(serial), reason, s.now())
+		rev, e := checkedRevocation(sc, s.repo, domain.IssuerID(issuerID), domain.Serial(serial), reason, s.now())
 		if e != nil {
 			return e
 		}
@@ -48,10 +48,18 @@ func (s *Management) Revoke(ctx context.Context, actor ActorRef, issuerID, seria
 			return e
 		}
 		payload, _ := json.Marshal(map[string]any{"issuer_id": issuerID, "serial": serial, "reason": rev.Reason})
-		return s.audit.Append(sc, audit.Event{ID: id, ActorID: actor.UserID, Action: "pki.certificate.revoked", Payload: payload})
+		if e = s.audit.Append(sc, audit.Event{ID: id, ActorID: actor.UserID, Action: "pki.certificate.revoked", Payload: payload}); e != nil {
+			return e
+		}
+		return s.repo.Revoke(sc, domain.IssuerID(issuerID), rev)
 	})
 }
-func revokeWithin(sc transaction.Scope, repo Repository, issuer domain.IssuerID, serial domain.Serial, reason int, now time.Time) (domain.Revocation, error) {
+
+// checkedRevocation returns the revocation to store for a certificate whose
+// status is good, or an error: ErrDenied for an unknown certificate,
+// domain.ErrAlreadyRevoked for a revoked one, or the error of
+// domain.NewRevocation or of reading the status.
+func checkedRevocation(sc transaction.Scope, repo Repository, issuer domain.IssuerID, serial domain.Serial, reason int, now time.Time) (domain.Revocation, error) {
 	r, e := domain.NewRevocation(serial, reason, now)
 	if e != nil {
 		return r, e
@@ -66,7 +74,7 @@ func revokeWithin(sc transaction.Scope, repo Repository, issuer domain.IssuerID,
 	if old.State == domain.StatusRevoked {
 		return r, domain.ErrAlreadyRevoked
 	}
-	return r, repo.Revoke(sc, issuer, r)
+	return r, nil
 }
 
 type Request struct {
@@ -151,7 +159,10 @@ func (s *Service) RevokeCertificate(ctx context.Context, in Request) error {
 				}
 			}
 		}
-		_, e = revokeWithin(sc, s.repo, issuer, serial, in.Reason, s.now())
-		return e
+		rev, e := checkedRevocation(sc, s.repo, issuer, serial, in.Reason, s.now())
+		if e != nil {
+			return e
+		}
+		return s.repo.Revoke(sc, issuer, rev)
 	})
 }
