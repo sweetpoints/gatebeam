@@ -111,6 +111,8 @@ unlink, checks the exact closed inode/fingerprint/size, fsyncs the directory,
 then retires its logical identity. Crash recovery completes the intent; inode
 reuse gets a fresh incarnation and cannot resume the retired cursor. Active,
 unread or unarchived sources are retained. No copytruncate is supported.
+Reader discovery's entry and byte limits do not stop retirement, which lists
+the whole volume in bounded pages and applies neither limit.
 Spool reconciliation takes the same process-shared lock as persist plus cursor
 commit, scans a bounded number of entries and removes only unreferenced local
 Parquet/pending files. Crash orphans count against capacity until reconciled.

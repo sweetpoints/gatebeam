@@ -25,8 +25,8 @@ type retirementFixture struct {
 	finished int
 }
 
-func (f *retirementFixture) Discover(context.Context) ([]domain.Segment, error) {
-	if f.stage == "discover" {
+func (f *retirementFixture) RetirementCandidates(context.Context) ([]domain.Segment, error) {
+	if f.stage == "candidates" {
 		return nil, f.failure
 	}
 	return []domain.Segment{{Closed: true}}, nil
@@ -69,7 +69,7 @@ func (f *retirementFixture) FinishRetirement(transaction.Scope, string) error {
 	return nil
 }
 func TestRetirementStagesPropagateUnexpectedFailures(t *testing.T) {
-	for _, stage := range []string{"open", "discover", "begin", "list", "remove", "sync", "finish", "close", "incomplete"} {
+	for _, stage := range []string{"open", "candidates", "begin", "list", "remove", "sync", "finish", "close", "incomplete"} {
 		t.Run(stage, func(t *testing.T) {
 			failure := errors.New("SECRET source path and backend error")
 			f := &retirementFixture{stage: stage, failure: failure}
