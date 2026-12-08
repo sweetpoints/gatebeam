@@ -13,10 +13,12 @@ import (
 	"time"
 )
 
+// PendingWithin returns the node's oldest batch that is not locally cleaned
+// and has no manifest yet.
 func (s *Store) PendingWithin(sc transaction.Scope) (b domain.Batch, found bool, err error) {
 	err = platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
 		var raw []byte
-		e := tx.QueryRow(ctx, `SELECT id,objects,node_id FROM observability_batches WHERE NOT local_cleaned AND node_id=$1 ORDER BY committed_at,id LIMIT 1`, s.nodeID).Scan(&b.ID, &raw, &b.NodeID)
+		e := tx.QueryRow(ctx, `SELECT b.id,b.objects,b.node_id FROM observability_batches b WHERE NOT b.local_cleaned AND b.node_id=$1 AND NOT EXISTS(SELECT 1 FROM observability_manifests m WHERE m.batch_id=b.id) ORDER BY b.committed_at,b.id LIMIT 1`, s.nodeID).Scan(&b.ID, &raw, &b.NodeID)
 		if errors.Is(e, pgx.ErrNoRows) {
 			return nil
 		}
@@ -25,6 +27,33 @@ func (s *Store) PendingWithin(sc transaction.Scope) (b domain.Batch, found bool,
 		}
 		found = true
 		return json.Unmarshal(raw, &b.Objects)
+	})
+	return
+}
+
+// CleanableWithin returns up to limit of the node's batches, oldest first,
+// that have a committed manifest, are not locally cleaned and have no object
+// that a local query may still read (heldKeys). CleanupWithin checks the last
+// condition again under the lifecycle lock.
+func (s *Store) CleanableWithin(sc transaction.Scope, limit int) (out []domain.Batch, err error) {
+	err = platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
+		rows, e := tx.Query(ctx, `WITH held(key) AS (`+heldKeys+`) SELECT b.id,b.objects,b.node_id FROM observability_batches b WHERE NOT b.local_cleaned AND b.node_id=$1 AND EXISTS(SELECT 1 FROM observability_manifests m WHERE m.batch_id=b.id AND m.state='committed') AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(b.objects) o JOIN held ON held.key=o->>'Key') ORDER BY b.committed_at,b.id LIMIT $2`, s.nodeID, limit)
+		if e != nil {
+			return e
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var b domain.Batch
+			var raw []byte
+			if e = rows.Scan(&b.ID, &raw, &b.NodeID); e != nil {
+				return e
+			}
+			if e = json.Unmarshal(raw, &b.Objects); e != nil {
+				return e
+			}
+			out = append(out, b)
+		}
+		return rows.Err()
 	})
 	return
 }
