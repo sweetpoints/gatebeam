@@ -47,7 +47,7 @@ runs:
       shell: bash
       run: |
         python3 -m unittest discover -s scripts -p 'test_*.py'
-        node --test scripts/test_install_pnpm.mjs
+        node --test scripts/test_install_pnpm.mjs scripts/test_install_pnpm_native.mjs
 
     - name: Build fixed local images
       if: inputs.group == 'images'
