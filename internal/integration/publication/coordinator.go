@@ -17,6 +17,7 @@ import (
 	"gatebeam/internal/platform/jobs"
 	"gatebeam/internal/platform/transaction"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -160,9 +161,76 @@ func (c *Coordinator) require(sc transaction.Scope, a ActorRef, action identity.
 func (c *Coordinator) inputs(sc transaction.Scope, a ActorRef, sites []string, expected map[string]int64) (release.PrepareInput, error) {
 	return c.inputsFromSource(sc, a, sites, expected, nil)
 }
+
+// targetKey returns the text after the target: prefix of a key of a release's
+// expected revisions, and whether key has that prefix.
+func targetKey(key string) (string, bool) {
+	return strings.CutPrefix(key, "target:")
+}
+
+// validSelection returns domain.ErrInvalid unless sites are distinct
+// well-formed IDs, as ingressdomain.IDs requires, and each key of expected is
+// site:<id> for an id in sites or target:<id> for an id that
+// ingressdomain.ValidID accepts. It reads no stored state, so its answer does
+// not depend on the caller. Prepare and PrepareHistorical call it before they
+// open their transaction.
+func validSelection(sites []string, expected map[string]int64) error {
+	ids, e := ingressdomain.IDs(sites)
+	if e != nil {
+		return domain.ErrInvalid
+	}
+	selected := map[string]bool{}
+	for _, id := range ids {
+		selected[id] = true
+	}
+	for key := range expected {
+		if id, ok := strings.CutPrefix(key, "site:"); ok {
+			if !selected[id] {
+				return domain.ErrInvalid
+			}
+		} else if id, ok := targetKey(key); !ok || !ingressdomain.ValidID(id) {
+			return domain.ErrInvalid
+		}
+	}
+	return nil
+}
+
+// requireSelection checks Publish on each site in sites and on the affected
+// sites (referrers) of the target of each target: key of expected, and Manage
+// when such a target has no affected site. It denies the caller when sites and
+// those affected sites are all empty, as require does. inputsFromSource calls
+// it first.
+func (c *Coordinator) requireSelection(sc transaction.Scope, a ActorRef, sites []string, expected map[string]int64) error {
+	targets := []string{}
+	for key := range expected {
+		if id, ok := targetKey(key); ok {
+			targets = append(targets, id)
+		}
+	}
+	sitesByTarget, e := c.referrers(sc, targets)
+	if e != nil {
+		return e
+	}
+	ids := append([]string{}, sites...)
+	unreferenced := false
+	for _, id := range targets {
+		ids = append(ids, sitesByTarget[id]...)
+		unreferenced = unreferenced || len(sitesByTarget[id]) == 0
+	}
+	if e = c.require(sc, a, identity.Publish, ids); e != nil {
+		return e
+	}
+	if unreferenced {
+		return c.identity.RequireWithin(sc, actor(a), identity.Manage, nil)
+	}
+	return nil
+}
 func (c *Coordinator) inputsFromSource(sc transaction.Scope, a ActorRef, sites []string, expected map[string]int64, source *release.Candidate) (release.PrepareInput, error) {
 	var in ingress.ReleaseInputs
 	var e error
+	if e = c.requireSelection(sc, a, sites, expected); e != nil {
+		return release.PrepareInput{}, e
+	}
 	if source == nil {
 		in, e = c.ingress.ReadForReleaseWithin(sc, sites, expected)
 	} else {
@@ -277,6 +345,9 @@ func view(v release.Candidate) CandidateView {
 	return CandidateView{ID: v.ID, InputDigest: v.InputDigest, AffectedSiteIDs: v.AffectedSiteIDs, Changes: v.Changes, State: v.State, Effective: v.Effective, ObservedVersion: v.ObservedVersion, RestoredVersion: v.RestoredVersion}
 }
 func (c *Coordinator) Prepare(ctx context.Context, a ActorRef, sites []string, expected map[string]int64) (out CandidateView, err error) {
+	if err = validSelection(sites, expected); err != nil {
+		return CandidateView{}, err
+	}
 	err = c.within(ctx, a, func(sc transaction.Scope) error {
 		in, e := c.inputs(sc, a, sites, expected)
 		if e != nil {
@@ -298,6 +369,9 @@ func (c *Coordinator) Prepare(ctx context.Context, a ActorRef, sites []string, e
 // PrepareHistorical creates a fresh candidate from a verified logical version;
 // current heads guard concurrency, while current identity and refs govern ACL.
 func (c *Coordinator) PrepareHistorical(ctx context.Context, a ActorRef, sourceID string, sites []string, expected map[string]int64) (out CandidateView, err error) {
+	if err = validSelection(sites, expected); err != nil {
+		return CandidateView{}, err
+	}
 	err = c.within(ctx, a, func(sc transaction.Scope) error {
 		source, e := c.releases.ReadWithin(sc, sourceID)
 		if e != nil {
@@ -413,8 +487,8 @@ func (c *Coordinator) Publish(ctx context.Context, a ActorRef, id string) (resul
 func references(v release.Candidate) []string {
 	resources := []string{}
 	for key := range v.Expected {
-		if len(key) > 7 && key[:7] == "target:" {
-			resources = append(resources, key[7:])
+		if id, ok := targetKey(key); ok && id != "" {
+			resources = append(resources, id)
 		}
 	}
 	for _, s := range v.Snapshot.Sites {
