@@ -310,3 +310,12 @@ func (q *Queries) Session(ctx context.Context, tokenHash string) (IdentitySessio
 	)
 	return i, err
 }
+
+const touchIdentity = `-- name: TouchIdentity :exec
+UPDATE identity_watermark SET id=id WHERE id=1
+`
+
+func (q *Queries) TouchIdentity(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, touchIdentity)
+	return err
+}

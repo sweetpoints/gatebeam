@@ -33,6 +33,9 @@ func account(a dbgen.IdentityAccount) domain.Account {
 func (r *Repository) Lock(sc transaction.Scope) error {
 	return use(sc, func(c context.Context, q *dbgen.Queries) error { return q.LockIdentity(c) })
 }
+func (r *Repository) Touch(sc transaction.Scope) error {
+	return use(sc, func(c context.Context, q *dbgen.Queries) error { return q.TouchIdentity(c) })
+}
 func (r *Repository) Empty(sc transaction.Scope) (bool, error) {
 	var v bool
 	e := use(sc, func(c context.Context, q *dbgen.Queries) error { var e error; v, e = q.EmptyAccounts(c); return e })

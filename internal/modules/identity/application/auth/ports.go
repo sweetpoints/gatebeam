@@ -10,6 +10,9 @@ import (
 
 type Repository interface {
 	Lock(transaction.Scope) error
+	// Touch rewrites the row that Lock locks, leaving its contents unchanged,
+	// in the scope's transaction.
+	Touch(transaction.Scope) error
 	Empty(transaction.Scope) (bool, error)
 	AccountByName(transaction.Scope, string) (domain.Account, error)
 	AccountByID(transaction.Scope, string) (domain.Account, error)
