@@ -105,7 +105,7 @@ paths:
   /log-queries/{id}/download:
     get:
       summary: Download the bounded completed JSON result
-      description: Current exact credential/site access is rechecked on every page before writing response bytes. No signed URL or token can bypass current authorization. Only succeeded jobs; Cache-Control no-store.
+      description: The job must belong to the exact credential that made the request; that credential and its current site access are checked again in the same transaction that reads the stored result, before any response bytes are written. No signed URL or token can bypass current authorization. Only succeeded jobs; Cache-Control no-store.
       security: [{session: []}, {bearer: []}]
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}

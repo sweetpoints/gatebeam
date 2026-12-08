@@ -13,14 +13,18 @@ import (
 	"gatebeam/internal/modules/observability/domain"
 	"gatebeam/internal/modules/observability/infrastructure/logfile"
 	observabilitypg "gatebeam/internal/modules/observability/infrastructure/postgres"
+	observabilityhttp "gatebeam/internal/modules/observability/transport/http"
 	"gatebeam/internal/platform/postgres"
 	"gatebeam/internal/platform/testkit"
 	"gatebeam/internal/platform/transaction"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/labstack/echo/v5"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -181,6 +185,99 @@ func TestLocalQueryPartsCannotBeClaimedByPeer(t *testing.T) {
 	}
 	if e = runner.Within(ctx, func(sc transaction.Scope) error { return stores[0].CompleteWithin(sc, active, nil, "") }); e == nil {
 		t.Fatal("cancelled local result accepted")
+	}
+}
+
+func TestLogQueryReadsFinalizeOverdueLocalQuery(t *testing.T) {
+	pool := testkit.Postgres(t)
+	ctx := t.Context()
+	runner := postgres.NewRunner(pool)
+	a, b := "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	site := "33333333-3333-4333-8333-333333333333"
+	now := time.Now().UTC().Truncate(time.Hour)
+	for i, node := range []string{a, b} {
+		segment := fmt.Sprintf("%064x", i+1)
+		object := domain.Object{NodeID: node, SchemaVersion: 2, SiteID: site, Hour: now.Format("2006-01-02/15"), Key: site + "/" + now.Format("2006-01-02/15") + "/" + node + "/" + segment + "-0-1.parquet", Checksum: strings.Repeat("a", 64), Rows: 1, Bytes: 10, MinTime: now, MaxTime: now}
+		body, _ := json.Marshal([]domain.Object{object})
+		if _, e := pool.Exec(ctx, `INSERT INTO observability_segments(id,physical_id,fingerprint,source_name,node_id) VALUES($1,$1,'owned','access.log',$2)`, segment, node); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := pool.Exec(ctx, `INSERT INTO observability_batches(id,segment_id,start_offset,end_offset,source_checksum,objects,invalid_count,schema_count,oversize_count,node_id) VALUES($1,$1,0,1,'owned',$2,0,0,0,$3)`, segment, body, node); e != nil {
+			t.Fatal(e)
+		}
+	}
+	service := query.New(runner, nodeQuerySecurity{}, observabilitypg.New())
+	service.SetNodes(nodeQueryTargets{{NodeID: a, Epoch: 1}, {NodeID: b, Epoch: 1}})
+	actor := query.ActorRef{UserID: "owned"}
+	routes := echo.New()
+	observabilityhttp.Register(routes, nil, service, func(*echo.Context, bool) (query.ActorRef, error) { return actor, nil })
+	get := func(path string) *httptest.ResponseRecorder {
+		res := httptest.NewRecorder()
+		routes.ServeHTTP(res, httptest.NewRequest("GET", path, nil))
+		return res
+	}
+	stores := []*observabilitypg.Store{observabilitypg.NewNodeScope(a, 1), observabilitypg.NewNodeScope(b, 1)}
+	rows := []domain.QueryRow{{NodeID: b, Time: now.Format(time.RFC3339Nano), SiteID: site, RequestID: strings.Repeat("b", 32)}}
+	// coordinating submits a local query whose part on B completes with rows
+	// while its part on A stays claimed, and returns the job's ID.
+	coordinating := func() string {
+		t.Helper()
+		job, e := service.Submit(ctx, actor, query.Filter{Source: "local", SiteIDs: []string{site}, From: now.Add(-time.Minute), To: now.Add(time.Hour)})
+		if e != nil {
+			t.Fatal(e)
+		}
+		claims := []query.Input{}
+		for _, store := range stores {
+			var in query.Input
+			var found bool
+			if e = runner.Within(ctx, func(sc transaction.Scope) (e error) { in, found, e = store.ClaimWithin(sc); return }); e != nil || !found || in.Job.ID != job.ID {
+				t.Fatal("local part of the new job not claimed", found, e)
+			}
+			claims = append(claims, in)
+		}
+		if e = runner.Within(ctx, func(sc transaction.Scope) error { return stores[1].CompleteWithin(sc, claims[1], rows, "") }); e != nil {
+			t.Fatal(e)
+		}
+		return job.ID
+	}
+	// overdue moves job id's creation past the coordination window and checks
+	// that it is still coordinating.
+	overdue := func(id string) {
+		t.Helper()
+		var state string
+		if e := pool.QueryRow(ctx, `UPDATE observability_queries SET created_at=clock_timestamp()-interval '2 minutes' WHERE id=$1 RETURNING state`, id).Scan(&state); e != nil || state != "coordinating" {
+			t.Fatal("overdue job not coordinating", state, e)
+		}
+	}
+	finalized := func(route, id string) {
+		t.Helper()
+		var state, coverage string
+		if e := pool.QueryRow(ctx, `SELECT state,coverage FROM observability_queries WHERE id=$1`, id).Scan(&state, &coverage); e != nil || state != "succeeded" || coverage != "local_incomplete" {
+			t.Errorf("after the %s, the job is %s with coverage %s (%v), want succeeded with local_incomplete", route, state, coverage, e)
+		}
+	}
+
+	downloaded := coordinating()
+	overdue(downloaded)
+	res := get("/log-queries/" + downloaded + "/download")
+	var got []domain.QueryRow
+	if json.Unmarshal(res.Body.Bytes(), &got) != nil || res.Code != 200 || !slices.Equal(got, rows) {
+		t.Errorf("download of an overdue coordinating job returned %d %s, want 200 with B's rows", res.Code, res.Body.String())
+	}
+	finalized("download", downloaded)
+
+	fetched := coordinating()
+	overdue(fetched)
+	res = get("/log-queries/" + fetched)
+	var page query.Page
+	if json.Unmarshal(res.Body.Bytes(), &page) != nil || res.Code != 200 || !slices.Equal(page.Rows, rows) || page.Job.State != "succeeded" || page.Job.Coverage != "local_incomplete" {
+		t.Errorf("page of an overdue coordinating job returned %d %s, want 200 with B's rows, succeeded and local_incomplete", res.Code, res.Body.String())
+	}
+	finalized("page", fetched)
+
+	pending := coordinating()
+	if res = get("/log-queries/" + pending + "/download"); res.Code != 409 {
+		t.Errorf("download of a coordinating job inside its window returned %d %s, want 409", res.Code, res.Body.String())
 	}
 }
 

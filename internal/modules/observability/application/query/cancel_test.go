@@ -37,6 +37,16 @@ func (j *cancelJobs) FetchWithin(transaction.Scope, string) (Input, []domain.Que
 	defer j.mu.Unlock()
 	return j.in, nil, nil
 }
+func (j *cancelJobs) JobWithin(transaction.Scope, string) (Input, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.in, nil
+}
+func (j *cancelJobs) ResultWithin(transaction.Scope, string, int, int) (Result, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return Result{Job: j.in.Job}, nil
+}
 func (j *cancelJobs) ClaimWithin(transaction.Scope) (Input, bool, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
