@@ -92,3 +92,30 @@ func TestRetirementNeverDeletesActiveOrChangedSource(t *testing.T) {
 		t.Fatal("closed source not removed")
 	}
 }
+
+func TestDiscoverRefusesVolumeJustOverEitherBudget(t *testing.T) {
+	dir := t.TempDir()
+	closed := "access.20261107T120000.000000000.log"
+	for name, content := range map[string]string{"access.log": "active\n", closed: "closed\n", closed + ".closed": ""} {
+		if e := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	s, e := logfile.Open(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	bytes, entries := int64(len("active\n")+len("closed\n")), 3
+	for _, budget := range []struct {
+		maxBytes int64
+		maxFiles int
+		over     bool
+	}{{bytes, entries, false}, {bytes - 1, entries, true}, {bytes, entries - 1, true}} {
+		s.MaxBytes, s.MaxFiles = budget.maxBytes, budget.maxFiles
+		segments, e := s.Discover(t.Context())
+		if budget.over && (!errors.Is(e, domain.ErrCapacity) || segments != nil) || !budget.over && (e != nil || len(segments) != 2) {
+			t.Fatal("budget", budget, segments, e)
+		}
+	}
+}

@@ -167,7 +167,7 @@ func runArchiveWorker(ctx context.Context, c bootstrap.Config, p *pgxpool.Pool) 
 }
 
 type retirementSource interface {
-	Discover(context.Context) ([]domain.Segment, error)
+	RetirementCandidates(context.Context) ([]domain.Segment, error)
 	RemoveRetired(domain.Segment) error
 	Close() error
 }
@@ -185,7 +185,7 @@ func retireSources(ctx context.Context, tx transaction.Runner, r retirementStore
 		return err
 	}
 	defer func() { err = errors.Join(err, source.Close()) }()
-	segments, err := source.Discover(ctx)
+	segments, err := source.RetirementCandidates(ctx)
 	if err != nil {
 		return err
 	}

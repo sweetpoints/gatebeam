@@ -1,10 +1,66 @@
 package logfile
 
 import (
+	"context"
 	"errors"
 	"gatebeam/internal/modules/observability/domain"
+	"io"
 	"os"
+	"sort"
 )
+
+// RetirementCandidates returns the closed segments of the volume for
+// archive-confirmed retirement. Unlike Discover, it applies neither the byte
+// nor the entry budget: it reads the whole directory in pages of at most
+// MaxFiles+1 entries.
+func (s *Source) RetirementCandidates(ctx context.Context) ([]domain.Segment, error) {
+	return s.retirementCandidates(ctx, func() (directory, error) { return s.root.Open(".") })
+}
+
+// directory reads a directory in pages, as *os.File does.
+type directory interface {
+	ReadDir(n int) ([]os.DirEntry, error)
+	Close() error
+}
+
+func (s *Source) retirementCandidates(ctx context.Context, open func() (directory, error)) ([]domain.Segment, error) {
+	page := s.MaxFiles + 1
+	if page < 1 {
+		return nil, domain.ErrInvalid
+	}
+	d, e := open()
+	if e != nil {
+		return nil, e
+	}
+	defer d.Close()
+	out := []domain.Segment{}
+	for {
+		if e = ctx.Err(); e != nil {
+			return nil, e
+		}
+		entries, err := d.ReadDir(page)
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if e = ctx.Err(); e != nil {
+				return nil, e
+			}
+			v, ok, e := s.segment(entry.Name())
+			if e != nil {
+				return nil, e
+			}
+			if ok && v.Closed {
+				out = append(out, v)
+			}
+		}
+		if err == io.EOF || len(entries) == 0 {
+			break
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
 
 // RemoveRetired accepts only the exact closed identity approved by the owner.
 // Missing-source recovery still removes its marker and syncs the directory;

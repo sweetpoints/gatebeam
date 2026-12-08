@@ -13,7 +13,6 @@ import (
 	"os"
 	"regexp"
 	"sort"
-	"strings"
 	"syscall"
 )
 
@@ -98,39 +97,52 @@ func (s *Source) Discover(ctx context.Context) ([]domain.Segment, error) {
 		if e = ctx.Err(); e != nil {
 			return nil, e
 		}
-		if !names.MatchString(entry.Name()) {
-			continue
-		}
-		f, e := s.open(entry.Name())
+		v, ok, e := s.segment(entry.Name())
 		if e != nil {
 			return nil, e
 		}
-		closed := false
-		if entry.Name() != "access.log" {
-			st, e := s.root.Lstat(entry.Name() + ".closed")
-			closed = e == nil && st.Mode().IsRegular() && st.Size() == 0
-		}
-		v, e := s.identity(f, closed)
-		f.Close()
-		if errors.Is(e, io.ErrUnexpectedEOF) {
+		if !ok {
 			continue
-		}
-		if e != nil {
-			return nil, e
 		}
 		size += v.Size
 		if size > s.MaxBytes {
 			return nil, domain.ErrCapacity
 		}
-		v.Path = entry.Name()
-		if strings.HasPrefix(v.Path, "access.") && v.Path != "access.log" {
-			st, e := s.root.Lstat(v.Path + ".closed")
-			v.Closed = e == nil && st.Mode().IsRegular() && st.Size() == 0
-		}
 		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
+}
+
+// segment identifies the volume entry name. ok is false for a name that is
+// not an access log, or when reading its identity fails with
+// io.ErrUnexpectedEOF.
+func (s *Source) segment(name string) (v domain.Segment, ok bool, err error) {
+	if !names.MatchString(name) {
+		return v, false, nil
+	}
+	f, e := s.open(name)
+	if e != nil {
+		return v, false, e
+	}
+	closed := name != "access.log" && s.marked(name)
+	v, e = s.identity(f, closed)
+	f.Close()
+	if errors.Is(e, io.ErrUnexpectedEOF) {
+		return v, false, nil
+	}
+	if e != nil {
+		return v, false, e
+	}
+	v.Path = name
+	v.Closed = closed
+	return v, true, nil
+}
+
+// marked reports whether name has its zero-byte .closed marker.
+func (s *Source) marked(name string) bool {
+	st, e := s.root.Lstat(name + ".closed")
+	return e == nil && st.Mode().IsRegular() && st.Size() == 0
 }
 func anchor(f *os.File, end int64) (string, error) {
 	if end == 0 {
