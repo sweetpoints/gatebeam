@@ -1,4 +1,5 @@
 """check-db.sh reuses a running shared fixture only where sharing is safe, and never touches containers it does not own."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -16,8 +17,11 @@ OTHER_IMAGE = 'postgres:17@sha256:' + '1' * 64
 SHARED = 'gatebeam-test-db'
 BATCH_DATABASE = re.compile(r'^gatebeam_\d+_\d+_[0-9a-f]{8}$')
 
-# Stateful stand-in for the docker CLI. It refuses what PostgreSQL refuses, so a
-# script that only works against a lenient fake fails here too.
+# Stateful stand-in for the docker CLI. Like Docker, it refuses an inspect, exec
+# or port call on a container it does not hold, a second container with the
+# same name, and an exec on a stopped container; like PostgreSQL, it refuses a
+# CREATE DATABASE of an existing database and a DROP DATABASE of the open one.
+# It answers the in-use query of --stop-shared without checking its SQL.
 FAKE_DOCKER = r'''#!/usr/bin/env python3
 import json, os, re, sys
 state_path, log_path = os.environ['FAKE_DOCKER_STATE'], os.environ['FAKE_DOCKER_LOG']
@@ -79,8 +83,51 @@ elif cmd == 'run':
     print('0' * 64)
 elif cmd == 'exec':
     c = state.get(args[1]) or missing(args[1])
+    if not c['running']:
+        print('Error response from daemon: container %s is not running' % args[1], file=sys.stderr)
+        sys.exit(1)
     if 'pg_isready' in args and not c.get('ready', True):
         sys.exit(2)
+    if any('pg_stat_activity' in a for a in args):
+        # The in-use query of --stop-shared. Its rows: one per batch-named
+        # database with the client connections to it ('connections', default
+        # 0), then the client connections other than the query's own: those to
+        # batch databases plus 'clients' (default 0). It prints them as psql
+        # does: unaligned only under -A, without header and row count only
+        # under -t. FAKE_DOCKER_PSQL=fail|timeout makes it exit as psql does
+        # on a failed statement or as bounded-command.py does at its deadline;
+        # =empty makes it print nothing, and =aligned ignore -A and -t.
+        mode = os.environ.get('FAKE_DOCKER_PSQL')
+        if mode == 'fail':
+            print('ERROR:  canceling statement due to statement timeout', file=sys.stderr)
+            sys.exit(1)
+        if mode == 'timeout':
+            print('bounded command exceeded deadline', file=sys.stderr)
+            sys.exit(124)
+        if mode == 'empty':
+            sys.exit(0)
+        options = set()
+        for a in args[args.index('psql') + 1:]:
+            if re.fullmatch(r'-[A-Za-z]+', a):
+                options.update(a[1:])
+        if mode == 'aligned':
+            options -= {'A', 't'}
+        connections = c.get('connections', {})
+        batches = [d for d in c.get('databases', []) if re.fullmatch(BATCH_DATABASE_PATTERN, d)]
+        rows = [('database', d, str(connections.get(d, 0))) for d in batches]
+        rows.append(('clients', '', str(c.get('clients', 0) + sum(connections.get(d, 0) for d in batches))))
+        header = [] if 't' in options else [('?column?', 'datname', 'count')]
+        if 'A' in options:
+            lines = ['|'.join(r) for r in header + rows]
+        else:
+            widths = [max(len(r[i]) for r in header + rows) for i in range(3)]
+            lines = [' %s | %s | %s' % (r[0].ljust(widths[0]), r[1].ljust(widths[1]), r[2].rjust(widths[2])) for r in header + rows]
+            if header:
+                lines.insert(1, '-' + '-+-'.join('-' * w for w in widths) + '-')
+        if header:
+            lines.append('(%d row%s)' % (len(rows), '' if len(rows) == 1 else 's'))
+        print('\n'.join(lines))
+        sys.exit(0)
     target = args[args.index('-d') + 1] if '-d' in args else None
     dbs = c.setdefault('databases', [])
     for a in args:
@@ -113,7 +160,7 @@ elif cmd == 'logs':
 else:
     print('fake docker: unsupported command ' + cmd, file=sys.stderr)
     sys.exit(3)
-'''
+'''.replace('BATCH_DATABASE_PATTERN', repr(BATCH_DATABASE.pattern))
 
 # Records the database environment that the test process actually receives.
 FAKE_TEST_PROCESS = r'''#!/usr/bin/env python3
@@ -155,12 +202,17 @@ class CheckDbTests(unittest.TestCase):
         read = lambda name: [json.loads(l) for l in (stubs / name).read_text().splitlines()] if (stubs / name).exists() else []
         return read('docker.log'), read('go.log'), json.loads((stubs / 'state.json').read_text())
 
+    def run_in(self, td, environment, *args):
+        """Runs check-db.sh with the stubs in td. Returns its result with the docker
+        calls, test runs and container state recorded so far."""
+        result = subprocess.run(['sh', 'scripts/check-db.sh', *args], cwd=ROOT, env=environment, capture_output=True, text=True)
+        return (result, *self.outcome(td))
+
     def run_check_db(self, containers, *args, env=None):
         with tempfile.TemporaryDirectory() as td:
             environment = self.stub_environment(td, containers, env)
             argv = [str(Path(td) / 'multinode-binary') if a == '<multinode-binary>' else a for a in args]
-            result = subprocess.run(['sh', 'scripts/check-db.sh', *argv], cwd=ROOT, env=environment, capture_output=True, text=True)
-            return (result, *self.outcome(td))
+            return self.run_in(td, environment, *argv)
 
     def shared(self, image=IMAGE, running=True, labels=None, ready=True):
         return {SHARED: {'running': running, 'labels': {'gatebeam.test-db': 'shared'} if labels is None else labels,
@@ -197,6 +249,35 @@ class CheckDbTests(unittest.TestCase):
 
     def without_shared(self, state):
         return {k: v for k, v in state.items() if k != SHARED}
+
+    @contextlib.contextmanager
+    def batch_at_its_tests(self, td, containers, shell='sh'):
+        """Returns a context manager. On entry, it starts a check-db.sh batch with the
+        stubs in td, waits up to 30 seconds for the batch to reach its tests (the fake
+        go has started), failing the test if it has not, and yields the batch's
+        environment. On exit, it sends SIGINT to the batch's process group if the
+        batch still runs, waits for it to exit and, unless the block raised, asserts
+        that it exited 130."""
+        started = Path(td) / 'started'
+        environment = self.stub_environment(td, containers, {'FAKE_GO_STARTED': str(started)})
+        batch = subprocess.Popen([shell, 'scripts/check-db.sh', './internal/platform/jobs/...'], cwd=ROOT,
+                                 env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                 text=True, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 30
+            while not started.exists() and batch.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(started.exists(), 'the batch never reached its tests')
+            yield environment
+        finally:
+            if batch.poll() is None:
+                os.killpg(batch.pid, signal.SIGINT)
+            _, stderr = batch.communicate(timeout=30)
+        self.assertEqual(batch.returncode, 130, stderr)
+
+    def batch_database(self, age):
+        """Returns a name as check-db.sh gives a batch database created `age` seconds ago."""
+        return 'gatebeam_%d_4242_0123abcd' % (int(time.time()) - age)
 
     # Batches
 
@@ -239,6 +320,7 @@ class CheckDbTests(unittest.TestCase):
         result, docker, tests, state = self.run_check_db(self.shared(image=OTHER_IMAGE), './internal/platform/jobs/...')
         self.assert_owned_fixture(result, docker, tests, self.without_shared(state))
         self.assertIn('--stop-shared', result.stderr)
+        self.assertIn('--stop-shared --force', result.stderr)
         self.assertEqual(state[SHARED], self.shared(image=OTHER_IMAGE)[SHARED])
 
     def test_a_stopped_or_unlabelled_container_with_the_shared_name_is_not_used(self):
@@ -264,18 +346,8 @@ class CheckDbTests(unittest.TestCase):
         for shell in shells:
             for containers in ({}, self.shared()):
                 with self.subTest(shell=shell, shared=bool(containers)), tempfile.TemporaryDirectory() as td:
-                    started = Path(td) / 'started'
-                    environment = self.stub_environment(td, containers, {'FAKE_GO_STARTED': str(started)})
-                    process = subprocess.Popen([shell, 'scripts/check-db.sh', './internal/platform/jobs/...'], cwd=ROOT,
-                                               env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                               text=True, start_new_session=True)
-                    deadline = time.monotonic() + 30
-                    while not started.exists() and process.poll() is None and time.monotonic() < deadline:
-                        time.sleep(0.05)
-                    self.assertTrue(started.exists(), 'the batch never reached its tests')
-                    os.killpg(process.pid, signal.SIGINT)
-                    _, stderr = process.communicate(timeout=30)
-                    self.assertEqual(process.returncode, 130, stderr)
+                    with self.batch_at_its_tests(td, containers, shell):
+                        pass
                     docker, _, state = self.outcome(td)
                     if containers:
                         self.assertEqual(self.removed(docker), [])
@@ -300,6 +372,7 @@ class CheckDbTests(unittest.TestCase):
         self.assertEqual(run[run.index('max_connections=400') - 1], '-c')
         self.assertNotIn('--cpus', run)
         self.assertEqual(tests, [])
+        self.assertIn('--stop-shared --force', result.stderr)
         for secret in ('postgres://', 'test-only', 'PASSWORD'):
             self.assertNotIn(secret, result.stdout + result.stderr)
 
@@ -327,26 +400,27 @@ class CheckDbTests(unittest.TestCase):
         result, docker, _, state = self.run_check_db(self.shared(image=OTHER_IMAGE), '--start-shared')
         self.assertEqual(result.returncode, 1)
         self.assertIn('--stop-shared', result.stderr)
+        self.assertIn('--stop-shared --force', result.stderr)
         self.assertEqual((self.created(docker), self.removed(docker)), ([], []))
         self.assertEqual(state, self.shared(image=OTHER_IMAGE))
 
     def test_shared_fixture_commands_never_touch_a_foreign_container_with_the_same_name(self):
         foreign = self.shared(labels={})
-        for mode in ('--start-shared', '--stop-shared'):
-            result, docker, _, state = self.run_check_db(foreign, mode)
+        for mode in (['--start-shared'], ['--stop-shared'], ['--stop-shared', '--force']):
+            result, docker, _, state = self.run_check_db(foreign, *mode)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual((self.created(docker), self.removed(docker)), ([], []))
             self.assertEqual(state, foreign)
 
     def test_shared_fixture_commands_change_nothing_when_docker_does_not_answer(self):
-        for mode in ('--start-shared', '--stop-shared'):
-            result, docker, _, state = self.run_check_db(self.shared(), mode, env={'FAKE_DOCKER_QUERY': 'timeout'})
+        for mode in (['--start-shared'], ['--stop-shared'], ['--stop-shared', '--force']):
+            result, docker, _, state = self.run_check_db(self.shared(), *mode, env={'FAKE_DOCKER_QUERY': 'timeout'})
             self.assertEqual(result.returncode, 1)
             self.assertIn('nothing was changed', result.stderr)
             self.assertEqual((self.created(docker), self.removed(docker)), ([], []))
             self.assertEqual(state, self.shared())
 
-    def test_stop_shared_removes_its_own_fixture_in_any_state(self):
+    def test_stop_shared_removes_its_own_idle_fixture_running_stopped_or_on_another_pin(self):
         for containers in (self.shared(), self.shared(running=False), self.shared(image=OTHER_IMAGE)):
             result, docker, _, state = self.run_check_db(containers, '--stop-shared')
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -357,6 +431,109 @@ class CheckDbTests(unittest.TestCase):
         result, docker, _, _ = self.run_check_db({}, '--stop-shared')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.removed(docker), [])
+
+    def test_stop_shared_refuses_while_the_server_holds_a_batch_database(self):
+        database = self.batch_database(2 * 3600 + 5 * 60 + 30)
+        for image in (IMAGE, OTHER_IMAGE):
+            for connections in (0, 3):
+                with self.subTest(image=image, connections=connections):
+                    containers = self.shared(image=image)
+                    containers[SHARED].update(databases=[database], connections={database: connections})
+                    result, docker, _, state = self.run_check_db(containers, '--stop-shared')
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(self.removed(docker), [])
+                    self.assertEqual(state, containers)
+                    self.assertIn('Batch database %s: created 2h05m ago, client connections: %d\n' % (database, connections),
+                                  result.stderr)
+                    self.assertIn('--stop-shared --force', result.stderr)
+
+    def test_stop_shared_refuses_while_another_client_is_connected_and_removes_an_idle_server(self):
+        for image in (IMAGE, OTHER_IMAGE):
+            with self.subTest(image=image):
+                containers = self.shared(image=image)
+                containers[SHARED].update(clients=2)
+                result, docker, _, state = self.run_check_db(containers, '--stop-shared')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(self.removed(docker), [])
+                self.assertEqual(state, containers)
+                self.assertIn("Client connections other than this check's: 2\n", result.stderr)
+                self.assertIn('--stop-shared --force', result.stderr)
+                containers[SHARED].update(clients=0)
+                result, docker, _, state = self.run_check_db(containers, '--stop-shared')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.removed(docker), [SHARED])
+                self.assertEqual(state, {})
+
+    def test_stop_shared_changes_nothing_when_it_cannot_tell_whether_the_server_is_in_use(self):
+        for image in (IMAGE, OTHER_IMAGE):
+            for psql in ('fail', 'timeout', 'empty', 'aligned'):
+                with self.subTest(image=image, psql=psql):
+                    containers = self.shared(image=image)
+                    result, docker, _, state = self.run_check_db(containers, '--stop-shared', env={'FAKE_DOCKER_PSQL': psql})
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn('Could not tell whether a batch uses', result.stderr)
+                    self.assertIn('--stop-shared --force', result.stderr)
+                    self.assertEqual(self.removed(docker), [])
+                    self.assertEqual(state, containers)
+
+    def test_stop_shared_refuses_and_lists_batch_databases_with_a_zero_padded_future_or_overlong_epoch(self):
+        padded = 'gatebeam_0%d_4242_0123abcd' % (int(time.time()) - (2 * 3600 + 5 * 60 + 30))
+        future, overlong = 'gatebeam_9999999999_1_0123abcd', 'gatebeam_%s_1_0123abcd' % ('9' * 20)
+        containers = self.shared()
+        containers[SHARED].update(databases=[padded, future, overlong])
+        result, docker, _, state = self.run_check_db(containers, '--stop-shared')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.removed(docker), [])
+        self.assertEqual(state, containers)
+        self.assertIn('Batch database %s: created 2h05m ago, client connections: 0\n' % padded, result.stderr)
+        for database in (future, overlong):
+            self.assertIn('Batch database %s: its name gives no past creation time, client connections: 0\n' % database,
+                          result.stderr)
+        self.assertIn('--stop-shared --force', result.stderr)
+
+    def test_stop_shared_force_removes_a_server_in_use_without_querying_it(self):
+        database = self.batch_database(60)
+        for image in (IMAGE, OTHER_IMAGE):
+            for usage in ({'databases': [database], 'connections': {database: 1}}, {'clients': 1}):
+                with self.subTest(image=image, usage=usage):
+                    containers = self.shared(image=image)
+                    containers[SHARED].update(usage)
+                    result, docker, _, state = self.run_check_db(containers, '--stop-shared', '--force')
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual([c for c in docker if c[0] == 'exec'], [])
+                    self.assertEqual(self.removed(docker), [SHARED])
+                    self.assertEqual(state, {})
+
+    def test_stop_shared_removes_a_stopped_server_without_querying_it(self):
+        database = self.batch_database(60)
+        containers = self.shared(running=False)
+        containers[SHARED].update(databases=[database], connections={database: 1}, clients=1)
+        result, docker, _, state = self.run_check_db(containers, '--stop-shared')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c for c in docker if c[0] == 'exec'], [])
+        self.assertEqual(self.removed(docker), [SHARED])
+        self.assertEqual(state, {})
+
+    def test_stop_shared_refuses_while_a_batch_runs_its_tests_and_removes_the_server_once_the_batch_dropped_its_database(self):
+        with tempfile.TemporaryDirectory() as td:
+            with self.batch_at_its_tests(td, self.shared()) as environment:
+                _, _, state = self.outcome(td)
+                [database] = state[SHARED]['databases']
+                result, docker, _, state = self.run_in(td, environment, '--stop-shared')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('Batch database %s: created 0h00m ago, client connections: 0\n' % database, result.stderr)
+                self.assertEqual(self.removed(docker), [])
+                self.assertEqual((state[SHARED]['running'], state[SHARED]['databases']), (True, [database]))
+            _, _, state = self.outcome(td)
+            self.assertEqual(state[SHARED]['databases'], [])
+            result, docker, _, state = self.run_in(td, environment, '--stop-shared')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.removed(docker), [SHARED])
+            self.assertEqual(state, {})
+
+    def test_the_usage_offers_force_to_stop_shared_and_not_to_start_shared(self):
+        header = (ROOT / 'scripts/check-db.sh').read_text().split('\nset -eu\n')[0]
+        self.assertIn('\n#   scripts/check-db.sh --start-shared\n#   scripts/check-db.sh --stop-shared [--force]\n', header)
 
 
 if __name__ == '__main__':
