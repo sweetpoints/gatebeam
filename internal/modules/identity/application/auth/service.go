@@ -44,6 +44,10 @@ func New(tx transaction.Runner, r Repository, a Audit, p Password, o TOTP, se Se
 	if now == nil {
 		now = time.Now
 	}
+	// BeginLogin and Recover verify dummy, and discard the result, when the
+	// account lookup finds no account for the name and when they refuse an
+	// account without verifying its own hash, so that each such request makes
+	// one derivation.
 	dummy, _ := p.Hash("unusable dummy authentication password")
 	return &Service{tx: tx, repo: r, audit: a, password: p, otp: o, secrets: se, now: now, dummy: dummy, credentials: credentials}
 }
@@ -225,6 +229,7 @@ func (s *Service) BeginLogin(ctx context.Context, name, password string) (LoginC
 		}
 		now := s.now()
 		if now.Before(a.LockedUntil) {
+			s.password.Verify(s.dummy, password)
 			return ErrDenied
 		}
 		ok, upgrade := s.password.Verify(a.PasswordHash, password)
@@ -342,6 +347,7 @@ func (s *Service) Recover(ctx context.Context, name, password, recoveryCode stri
 		}
 		now := s.now()
 		if a.CanRecover() != nil || now.Before(a.LockedUntil) {
+			s.password.Verify(s.dummy, password)
 			return ErrDenied
 		}
 		ok, _ := s.password.Verify(a.PasswordHash, password)
