@@ -87,7 +87,6 @@ func TestReloadAndRevocationFloor(t *testing.T) {
 		if err := loader.load(requestTime); err != nil {
 			t.Fatalf("signed CRL issued while request was in flight: %v", err)
 		}
-		loader.nextFetch = time.Time{}
 		loader.cfg.FetchCRL = func(context.Context) ([]byte, error) {
 			return x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
 				Number: big.NewInt(3), ThisUpdate: now.Add(time.Minute), NextUpdate: now.Add(20 * time.Minute),
@@ -184,7 +183,7 @@ func TestReloadAndRevocationFloor(t *testing.T) {
 		t.Fatal("removed root still trusted by live listener")
 	}
 	// Loss of the active certificate after its expiry cannot report readiness.
-	l.pair.Leaf.NotAfter = time.Now().Add(-time.Second)
+	l.current.Load().served.Load().cert.Leaf.NotAfter = time.Now().Add(-time.Second)
 	write("key", []byte("no valid replacement"))
 	if l.Ready() == nil {
 		t.Fatal("expired retained identity reported ready")

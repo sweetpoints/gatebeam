@@ -12,10 +12,12 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"maps"
 	"math/big"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,16 +35,72 @@ type statusFloor struct {
 	Numbers map[string]string
 	Revoked map[string]bool
 }
+
+// Loader serves the role's TLS identity and, with client names, checks client
+// certificates against the CRL in use and the revocation floor.
+//
+// Each call of Config, Ready or TLSConfig's GetConfigForClient reads the
+// files that readInput reads without a lock. It judges every validity window
+// against its own reading of the clock. Only a call that reads changed files,
+// or a CRL that FetchCRL returned since, parses them, one call at a time.
+//
+// With client names, New fetches the CRL when FetchCRL is set, and saves the
+// floor, before it returns. After that, a call starts in the background a
+// fetch once one is due (see fetch), a save when a CRL raises the floor, and a
+// save once the time in the saved floor is refreshInterval old. A call whose
+// read of a CRL file raises the floor succeeds only once that floor is saved.
+// After a failed save, a call made retryGap or more after the last attempt
+// started starts another, and Config and Ready return ErrUnavailable until a
+// save succeeds of the floor in memory when that save ends.
 type Loader struct {
-	mu         sync.Mutex
-	cfg        Config
-	pair       *tls.Certificate
-	pool       *x509.CertPool
-	issuers    []*x509.Certificate
-	crls       map[string]*x509.RevocationList
-	floor      statusFloor
-	fetchedCRL []byte
-	nextFetch  time.Time
+	cfg   Config
+	hooks hooks
+
+	// current is the material parsed from the bytes that the last parse read.
+	current atomic.Pointer[material]
+	// parsing is held while a call parses bytes that differ from current.
+	parsing sync.Mutex
+	// fetched is the body of the last call of FetchCRL that returned no error,
+	// when the clock read after the call was not behind the one read before it.
+	fetched atomic.Pointer[fetchedCRL]
+	// seen is the latest of the time in the state file that New read and every
+	// reading of the clock that the loader took, in Unix nanoseconds.
+	seen atomic.Int64
+
+	// mu guards the fields below. It is held only for work in memory.
+	mu sync.Mutex
+	// floor is the floor in memory. Its At is the time of the last saved
+	// floor. A change replaces its maps rather than changing them, so that a
+	// save in flight encodes the floor as it was when the save started.
+	floor statusFloor
+	// crls are the CRLs last admitted, by issuer fingerprint.
+	crls map[string]*x509.RevocationList
+	// version counts the changes to the floor's numbers and revocations, and
+	// saved is the version of the last saved floor.
+	version, saved uint64
+	// saving is the save in flight, or nil.
+	saving *saveRound
+	// failed is set by a failed save and cleared by a save of the floor at
+	// the current version.
+	failed bool
+	// attempted is when the last save started, by the monotonic clock.
+	attempted time.Time
+	// fetching is set while a background fetch runs, and nextFetch is when the
+	// next fetch is due.
+	fetching  bool
+	nextFetch time.Time
+}
+
+// hooks are the clock that the loader reads and the points where its tests
+// hold or count its work. New uses the defaults.
+type hooks struct {
+	// now reads the clock that the loader's validity checks, the clock check,
+	// the fetch schedule and the time in the saved floor use.
+	now func() time.Time
+	// save runs each attempt to save the floor, and write writes the files.
+	save func(write func() error) error
+	// read runs at the start of each call of readInput.
+	read func()
 }
 
 const (
@@ -56,6 +114,16 @@ const (
 	// most 20 octets, 40 hex digits (RFC 5280), with 1 KiB for the node ID, the
 	// time and the JSON around the two maps.
 	stateLimit = floorRevokedLimit*(len(`"/":true,`)+2*sha256.Size+40) + floorNumbersLimit*(len(`"":"",`)+2*sha256.Size+40) + 1<<10
+	// refreshInterval is how long after the clock reading taken when a CRL
+	// fetch returns the next one is due, and the age at which the time in the
+	// saved floor is saved again.
+	refreshInterval = 30 * time.Second
+	// fetchTimeout is the deadline of the context passed to each call of
+	// Config.FetchCRL.
+	fetchTimeout = 2 * time.Second
+	// retryGap is the least time between the starts of two attempts to save
+	// the floor while Loader.failed is set.
+	retryGap = time.Second
 )
 
 func read(path string) ([]byte, error) { return readUpTo(path, 1<<20) }
@@ -72,7 +140,15 @@ func fingerprint(cert *x509.Certificate) string {
 	h := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 	return hex.EncodeToString(h[:])
 }
-func New(c Config) (*Loader, error) {
+func New(c Config) (*Loader, error) { return newLoader(c, hooks{}) }
+
+func newLoader(c Config, h hooks) (*Loader, error) {
+	if h.now == nil {
+		h.now = func() time.Time { return time.Now().UTC() }
+	}
+	if h.save == nil {
+		h.save = func(write func() error) error { return write() }
+	}
 	if c.ServerName == "" {
 		if raw, e := read(c.CertificateFile); e == nil {
 			if block, _ := pem.Decode(raw); block != nil {
@@ -82,7 +158,7 @@ func New(c Config) (*Loader, error) {
 			}
 		}
 	}
-	l := &Loader{cfg: c, floor: statusFloor{NodeID: c.NodeID, Numbers: map[string]string{}, Revoked: map[string]bool{}}}
+	l := &Loader{cfg: c, hooks: h, floor: statusFloor{NodeID: c.NodeID, Numbers: map[string]string{}, Revoked: map[string]bool{}}}
 	if len(c.ClientNames) > 0 {
 		if c.CRLFile == "" || c.StateFile == "" || c.NodeID == "" {
 			return nil, ErrUnavailable
@@ -105,7 +181,14 @@ func New(c Config) (*Loader, error) {
 			}
 		}
 	}
-	if _, e := l.Config(); e != nil {
+	now := h.now()
+	if now.Before(l.floor.At) {
+		return nil, ErrUnavailable
+	}
+	if l.floor.At.After(time.Unix(0, 0)) {
+		l.seen.Store(l.floor.At.UnixNano())
+	}
+	if e := l.load(now); e != nil {
 		return nil, e
 	}
 	return l, nil
@@ -127,16 +210,13 @@ func (f statusFloor) encode() ([]byte, error) {
 	return raw, nil
 }
 
-// save replaces neither the state file nor its .minimum file, and leaves the
-// floor's time as it was, unless encode accepts the floor.
-func (l *Loader) save(now time.Time) error {
-	floor := l.floor
-	floor.At = now
+// save writes floor to the state file and its .minimum file. It replaces
+// neither file unless encode accepts the floor.
+func (l *Loader) save(floor statusFloor) error {
 	raw, e := floor.encode()
 	if e != nil {
 		return e
 	}
-	l.floor.At = now
 	dir := filepath.Dir(l.cfg.StateFile)
 	st, e := os.Lstat(dir)
 	if e != nil || !st.IsDir() || st.Mode().Perm() != 0700 {
@@ -176,226 +256,702 @@ func (l *Loader) save(now time.Time) error {
 	defer d.Close()
 	return d.Sync()
 }
-func (l *Loader) load(now time.Time) error {
-	previous := l.pair
-	// A partial certificate/key update cannot displace a valid active pair.
-	certificatePath := l.cfg.CertificateFile
-	if l.cfg.RenewedCertificateFile != "" {
-		if raw, e := read(l.cfg.RenewedCertificateFile); e == nil {
-			if key, e := read(l.cfg.KeyFile); e == nil {
-				if pair, e := tls.X509KeyPair(raw, key); e == nil && len(pair.Certificate) > 0 {
-					if leaf, e := x509.ParseCertificate(pair.Certificate[0]); e == nil && !now.Before(leaf.NotBefore) && now.Before(leaf.NotAfter) {
-						certificatePath = l.cfg.RenewedCertificateFile
-					}
-				}
-				clear(key)
-			}
+
+// saveRound is one attempt to save the floor. done is closed when it ends.
+type saveRound struct{ done chan struct{} }
+
+// startSave starts saving the floor in memory in the background. l.mu is
+// held and no save is in flight.
+func (l *Loader) startSave() *saveRound {
+	r := l.beginSave()
+	go l.runSave(r, l.floor, l.version)
+	return r
+}
+
+// beginSave records a save that starts now. l.mu is held.
+func (l *Loader) beginSave() *saveRound {
+	r := &saveRound{done: make(chan struct{})}
+	l.saving = r
+	l.attempted = time.Now()
+	return r
+}
+
+// runSave saves floor, the floor at the given version, at the clock's time, or
+// at seen when the clock is behind it. It then records the result. When the
+// floor changed while it ran, it starts a save of the new floor unless failed
+// is set.
+func (l *Loader) runSave(r *saveRound, floor statusFloor, version uint64) error {
+	floor.At = l.hooks.now()
+	if seen := l.seen.Load(); floor.At.UnixNano() < seen {
+		floor.At = time.Unix(0, seen).UTC()
+	}
+	l.observe(floor.At)
+	e := l.hooks.save(func() error { return l.save(floor) })
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.saving = nil
+	if e != nil {
+		l.failed = true
+	} else {
+		l.floor.At = floor.At
+		l.saved = max(l.saved, version)
+		if l.saved == l.version {
+			l.failed = false
 		}
 	}
-	if cert, e := read(certificatePath); e == nil {
-		if key, e := read(l.cfg.KeyFile); e == nil {
-			p, e := tls.X509KeyPair(cert, key)
-			clear(key)
-			if e == nil && len(p.Certificate) > 0 {
-				leaf, e := x509.ParseCertificate(p.Certificate[0])
-				if e == nil && !leaf.IsCA && !now.Before(leaf.NotBefore) && now.Before(leaf.NotAfter) {
-					if l.cfg.ServerName == "" && len(leaf.DNSNames) > 0 {
-						l.cfg.ServerName = leaf.DNSNames[0]
-					}
-					valid := false
-					for _, usage := range leaf.ExtKeyUsage {
-						valid = valid || usage == x509.ExtKeyUsageServerAuth
-					}
-					if valid && leaf.VerifyHostname(l.cfg.ServerName) == nil {
-						p.Leaf = leaf
-						l.pair = &p
-					}
-				}
-			}
-		}
+	close(r.done)
+	if !l.failed && l.saved < l.version {
+		l.startSave()
 	}
-	if l.pair == nil || now.Before(l.pair.Leaf.NotBefore) || !now.Before(l.pair.Leaf.NotAfter) {
-		return ErrUnavailable
+	return e
+}
+
+// saveNow saves the floor in memory before it returns, after any save in
+// flight.
+func (l *Loader) saveNow() error {
+	l.mu.Lock()
+	for l.saving != nil {
+		r := l.saving
+		l.mu.Unlock()
+		<-r.done
+		l.mu.Lock()
 	}
-	if raw, e := read(l.cfg.TrustFile); e == nil {
-		pool := x509.NewCertPool()
-		var issuers []*x509.Certificate
-		valid := true
-		for len(bytes.TrimSpace(raw)) > 0 {
-			block, rest := pem.Decode(raw)
-			if block == nil || block.Type != "CERTIFICATE" {
-				valid = false
-				break
-			}
-			cert, e := x509.ParseCertificate(block.Bytes)
-			if e != nil || !cert.IsCA {
-				valid = false
-				break
-			}
-			issuers = append(issuers, cert)
-			if cert.CheckSignatureFrom(cert) == nil {
-				pool.AddCert(cert)
-			}
-			raw = rest
-		}
-		if valid && len(issuers) > 0 {
-			l.pool = pool
-			l.issuers = issuers
-		}
-	}
-	if l.cfg.TrustFile != "" && l.pool == nil {
-		return ErrUnavailable
-	}
-	if l.cfg.TrustFile != "" {
-		if l.pool == nil {
+	r := l.beginSave()
+	floor, version := l.floor, l.version
+	l.mu.Unlock()
+	return l.runSave(r, floor, version)
+}
+
+// awaitSaved returns once a save of the floor at version v or later has
+// succeeded, or ErrUnavailable once a save fails. l.mu is held on entry and on
+// return, and released while it waits.
+func (l *Loader) awaitSaved(v uint64) error {
+	for l.saved < v {
+		if l.failed {
 			return ErrUnavailable
 		}
-		intermediates := x509.NewCertPool()
-		for _, issuer := range l.issuers {
-			if issuer.CheckSignatureFrom(issuer) != nil {
-				intermediates.AddCert(issuer)
-			}
+		r := l.saving
+		if r == nil {
+			r = l.startSave()
 		}
-		for _, der := range l.pair.Certificate[1:] {
-			cert, e := x509.ParseCertificate(der)
-			if e != nil {
-				return ErrUnavailable
-			}
-			intermediates.AddCert(cert)
+		l.mu.Unlock()
+		<-r.done
+		l.mu.Lock()
+	}
+	return nil
+}
+
+// tend starts the fetch and the save that are due at now. l.mu is held.
+func (l *Loader) tend(now time.Time) {
+	if l.cfg.FetchCRL != nil && !l.fetching && !now.Before(l.nextFetch) {
+		l.fetching = true
+		go l.fetch()
+	}
+	if l.saving != nil {
+		return
+	}
+	if l.failed {
+		if time.Since(l.attempted) >= retryGap {
+			l.startSave()
 		}
-		if _, e := l.pair.Leaf.Verify(x509.VerifyOptions{Roots: l.pool, Intermediates: intermediates, CurrentTime: now, DNSName: l.cfg.ServerName, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); e != nil {
-			if previous == nil {
-				return ErrUnavailable
-			}
-			oldIntermediates := x509.NewCertPool()
-			for _, issuer := range l.issuers {
-				if issuer.CheckSignatureFrom(issuer) != nil {
-					oldIntermediates.AddCert(issuer)
-				}
-			}
-			for _, raw := range previous.Certificate[1:] {
-				cert, e := x509.ParseCertificate(raw)
-				if e != nil {
-					return ErrUnavailable
-				}
-				oldIntermediates.AddCert(cert)
-			}
-			if _, e = previous.Leaf.Verify(x509.VerifyOptions{Roots: l.pool, Intermediates: oldIntermediates, CurrentTime: now, DNSName: l.cfg.ServerName, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); e != nil {
-				return ErrUnavailable
-			}
-			l.pair = previous
+		return
+	}
+	if l.saved < l.version || !now.Before(l.floor.At.Add(refreshInterval)) {
+		l.startSave()
+	}
+}
+
+// fetchedCRL is the body of a call of FetchCRL that returned no error.
+type fetchedCRL struct{ body []byte }
+
+// callFetch calls FetchCRL with a context whose deadline is fetchTimeout away,
+// and returns its reply and a clock reading taken after it returned.
+func (l *Loader) callFetch() ([]byte, time.Time, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
+	defer cancel()
+	body, e := l.cfg.FetchCRL(ctx)
+	return body, l.hooks.now(), e
+}
+
+// fetch calls FetchCRL and keeps its body when it returns no error. The next
+// call applies it. The next fetch is due refreshInterval after the clock
+// reading taken when the call returns. When that reading is behind the one
+// taken before the call, fetch discards the body, and calls fail the clock
+// check while the clock is behind that earlier reading.
+func (l *Loader) fetch() {
+	requested := l.hooks.now()
+	l.observe(requested)
+	body, received, e := l.callFetch()
+	if !received.Before(requested) {
+		l.observe(received)
+		if e == nil {
+			l.fetched.Store(&fetchedCRL{body: body})
 		}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.fetching = false
+	l.nextFetch = received.Add(refreshInterval)
+}
+
+// load checks the files that readInput reads at requestTime and, with client
+// names, saves the floor before it returns. New calls it. With client names and
+// FetchCRL, it first fetches the CRL and checks at the clock reading taken
+// when the fetch returned instead, so that a CRL signed while the request was
+// in flight is accepted, and it fails when that reading is behind
+// requestTime.
+func (l *Loader) load(requestTime time.Time) error {
+	now := requestTime
+	if len(l.cfg.ClientNames) > 0 && l.cfg.FetchCRL != nil {
+		body, received, e := l.callFetch()
+		if received.Before(requestTime) {
+			return ErrUnavailable
+		}
+		now = received
+		l.mu.Lock()
+		l.nextFetch = received.Add(refreshInterval)
+		l.mu.Unlock()
+		if e == nil {
+			l.fetched.Store(&fetchedCRL{body: body})
+		}
+	}
+	l.observe(now)
+	if _, _, e := l.checkAt(now, l.fetched.Load(), false); e != nil {
+		return e
 	}
 	if len(l.cfg.ClientNames) == 0 {
 		return nil
 	}
-	raw, e := read(l.cfg.CRLFile)
-	if l.cfg.FetchCRL != nil {
-		if !now.Before(l.nextFetch) {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			fresh, fetchErr := l.cfg.FetchCRL(ctx)
-			cancel()
-			// The authority may sign the CRL while this request is in flight.
-			receivedAt := time.Now().UTC()
-			if receivedAt.Before(now) {
-				return ErrUnavailable
-			}
-			now = receivedAt
-			l.nextFetch = now.Add(30 * time.Second)
-			if fetchErr == nil {
-				l.fetchedCRL = fresh
-			}
-		}
-		if len(l.fetchedCRL) > 0 {
-			raw = l.fetchedCRL
-			e = nil
+	return l.saveNow()
+}
+
+// observe raises seen to t.
+func (l *Loader) observe(t time.Time) {
+	n := t.UnixNano()
+	for {
+		seen := l.seen.Load()
+		if n <= seen || l.seen.CompareAndSwap(seen, n) {
+			return
 		}
 	}
+}
+
+// clock reads the clock and fails when the reading is behind seen as it was
+// just before the read.
+func (l *Loader) clock() (time.Time, error) {
+	seen := l.seen.Load()
+	now := l.hooks.now()
+	if now.UnixNano() < seen {
+		return now, ErrUnavailable
+	}
+	l.observe(now)
+	return now, nil
+}
+
+// source identifies the bytes that one call read: the certificate, renewed
+// certificate, trust and CRL files, or the fetched CRL in place of the CRL
+// file, and whether it read the key file and the key's digest.
+type source struct {
+	cert, renewed, trustRaw, crl []byte
+	keyRead                      bool
+	keyDigest                    [sha256.Size]byte
+	fetched                      bool
+}
+
+func (s *source) equal(o *source) bool {
+	return bytes.Equal(s.cert, o.cert) && bytes.Equal(s.renewed, o.renewed) && s.keyRead == o.keyRead && s.keyDigest == o.keyDigest &&
+		bytes.Equal(s.trustRaw, o.trustRaw) && s.fetched == o.fetched && bytes.Equal(s.crl, o.crl)
+}
+
+// input is what one call read: its source and the key file's bytes.
+type input struct {
+	source
+	key []byte
+}
+
+func (l *Loader) readInput(f *fetchedCRL) *input {
+	if l.hooks.read != nil {
+		l.hooks.read()
+	}
+	in := &input{}
+	in.cert, _ = read(l.cfg.CertificateFile)
+	if l.cfg.RenewedCertificateFile != "" {
+		in.renewed, _ = read(l.cfg.RenewedCertificateFile)
+	}
+	if key, e := read(l.cfg.KeyFile); e == nil {
+		in.key, in.keyRead, in.keyDigest = key, true, sha256.Sum256(key)
+	}
+	in.trustRaw, _ = read(l.cfg.TrustFile)
+	if len(l.cfg.ClientNames) > 0 {
+		if l.cfg.FetchCRL != nil && f != nil && len(f.body) > 0 {
+			in.crl, in.fetched = f.body, true
+		} else {
+			in.crl, _ = read(l.cfg.CRLFile)
+		}
+	}
+	return in
+}
+
+// material is what one parse made of an input.
+type material struct {
+	// source is the source of the input that the parse read.
+	source
+
+	serverName string
+	// primary and renewedPair are the pairs that the certificate file and
+	// the renewed certificate file form with the key file, or nil.
+	primary, renewedPair *pair
+	// retained is the pair served before this material was parsed, or nil.
+	retained *pair
+	// served is the pair last served from this material.
+	served atomic.Pointer[pair]
+	// trust is parsed from the trust file, or kept from the previous
+	// material when the trust file is not valid.
+	trust *trust
+	// status is the CRL in use, nil without client names.
+	status *revocations
+}
+
+type trust struct {
+	pool          *x509.CertPool
+	issuers       []*x509.Certificate
+	intermediates []*x509.Certificate
+}
+
+func parseTrust(raw []byte) *trust {
+	t := &trust{pool: x509.NewCertPool()}
+	for len(bytes.TrimSpace(raw)) > 0 {
+		block, rest := pem.Decode(raw)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return nil
+		}
+		cert, e := x509.ParseCertificate(block.Bytes)
+		if e != nil || !cert.IsCA {
+			return nil
+		}
+		t.issuers = append(t.issuers, cert)
+		if cert.CheckSignatureFrom(cert) == nil {
+			t.pool.AddCert(cert)
+		} else {
+			t.intermediates = append(t.intermediates, cert)
+		}
+		raw = rest
+	}
+	if len(t.issuers) == 0 {
+		return nil
+	}
+	return t
+}
+
+// pair is a certificate and key with what checking its chain needs.
+type pair struct {
+	cert *tls.Certificate
+	// eligible is set when the leaf is not a CA, is for server
+	// authentication and names the server.
+	eligible      bool
+	intermediates *x509.CertPool
+	badChain      bool
+	// chains are the chains a verification found.
+	chains atomic.Pointer[[][]*x509.Certificate]
+}
+
+func parsePair(cert, key []byte) *tls.Certificate {
+	if cert == nil || key == nil {
+		return nil
+	}
+	p, e := tls.X509KeyPair(cert, key)
+	if e != nil || len(p.Certificate) == 0 {
+		return nil
+	}
+	leaf, e := x509.ParseCertificate(p.Certificate[0])
 	if e != nil {
+		return nil
+	}
+	p.Leaf = leaf
+	return &p
+}
+
+func newPair(c *tls.Certificate, t *trust, serverName string) *pair {
+	if c == nil {
+		return nil
+	}
+	p := &pair{cert: c}
+	leaf := c.Leaf
+	serverAuth := false
+	for _, usage := range leaf.ExtKeyUsage {
+		serverAuth = serverAuth || usage == x509.ExtKeyUsageServerAuth
+	}
+	p.eligible = !leaf.IsCA && serverAuth && leaf.VerifyHostname(serverName) == nil
+	if t != nil {
+		p.intermediates = x509.NewCertPool()
+		for _, issuer := range t.intermediates {
+			p.intermediates.AddCert(issuer)
+		}
+		for _, der := range c.Certificate[1:] {
+			cert, e := x509.ParseCertificate(der)
+			if e != nil {
+				p.badChain = true
+				break
+			}
+			p.intermediates.AddCert(cert)
+		}
+	}
+	return p
+}
+
+// within reports whether now is in the leaf's validity window, NotAfter
+// excluded.
+func within(leaf *x509.Certificate, now time.Time) bool {
+	return !now.Before(leaf.NotBefore) && now.Before(leaf.NotAfter)
+}
+
+// chainValidAt reports whether now is in cert's validity window as
+// x509.Certificate.Verify judges it, NotAfter included.
+func chainValidAt(cert *x509.Certificate, now time.Time) bool {
+	return !now.Before(cert.NotBefore) && !now.After(cert.NotAfter)
+}
+
+// parse parses in at now. A pair or trust file that is not valid does not
+// displace the pair served from prev or the trust of prev.
+func (l *Loader) parse(prev *material, in *input, now time.Time) *material {
+	m := &material{source: in.source, serverName: l.cfg.ServerName}
+	if prev != nil {
+		m.serverName, m.trust = prev.serverName, prev.trust
+	}
+	if t := parseTrust(in.trustRaw); t != nil {
+		m.trust = t
+	}
+	primary, renewed := parsePair(in.cert, in.key), parsePair(in.renewed, in.key)
+	if m.serverName == "" {
+		chosen := primary
+		if renewed != nil && within(renewed.Leaf, now) {
+			chosen = renewed
+		}
+		if chosen != nil && !chosen.Leaf.IsCA && within(chosen.Leaf, now) && len(chosen.Leaf.DNSNames) > 0 {
+			m.serverName = chosen.Leaf.DNSNames[0]
+		}
+	}
+	m.primary, m.renewedPair = newPair(primary, m.trust, m.serverName), newPair(renewed, m.trust, m.serverName)
+	if prev != nil {
+		last := prev.served.Load()
+		if last == nil {
+			last = prev.retained
+		}
+		if last != nil {
+			m.retained = newPair(last.cert, m.trust, m.serverName)
+		}
+	}
+	if len(l.cfg.ClientNames) > 0 {
+		var issuers []*x509.Certificate
+		if m.trust != nil {
+			issuers = m.trust.issuers
+		}
+		m.status = parseCRLs(in.crl, in.fetched, issuers)
+	}
+	return m
+}
+
+// verify checks the pair's chain to the trust at now. It reuses a chain that
+// an earlier verification found when every certificate in it is valid at now.
+func (m *material) verify(p *pair, now time.Time) error {
+	if p.badChain {
 		return ErrUnavailable
 	}
-	lists := map[string]*x509.RevocationList{}
+	if chains := p.chains.Load(); chains != nil {
+		for _, chain := range *chains {
+			valid := true
+			for _, cert := range chain {
+				valid = valid && chainValidAt(cert, now)
+			}
+			if valid {
+				return nil
+			}
+		}
+	}
+	chains, e := p.cert.Leaf.Verify(x509.VerifyOptions{Roots: m.trust.pool, Intermediates: p.intermediates, CurrentTime: now, DNSName: m.serverName, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})
+	if e != nil {
+		return e
+	}
+	p.chains.Store(&chains)
+	return nil
+}
+
+// identity returns the pair to serve at now. That is the renewed certificate
+// while it forms a pair with the key that is valid at now, else the certificate
+// file, when the one chosen forms an eligible pair with the key that is valid at
+// now and, with a trust file, has a chain that verifies. Otherwise it is the pair last served from m or,
+// before m served one, the pair served before m was parsed, when that pair is
+// valid at now and, with a trust file, has a chain that verifies.
+func (l *Loader) identity(m *material, now time.Time) (*pair, error) {
+	chosen := m.primary
+	if m.renewedPair != nil && within(m.renewedPair.cert.Leaf, now) {
+		chosen = m.renewedPair
+	}
+	last := m.served.Load()
+	if last == nil {
+		last = m.retained
+	}
+	first := last
+	if chosen != nil && chosen.eligible && within(chosen.cert.Leaf, now) {
+		first = chosen
+	}
+	if first == nil || !within(first.cert.Leaf, now) {
+		return nil, ErrUnavailable
+	}
+	if l.cfg.TrustFile == "" {
+		return first, nil
+	}
+	if m.trust == nil {
+		return nil, ErrUnavailable
+	}
+	if m.verify(first, now) == nil {
+		return first, nil
+	}
+	if last == nil || last == first || !within(last.cert.Leaf, now) || m.verify(last, now) != nil {
+		return nil, ErrUnavailable
+	}
+	return last, nil
+}
+
+// issuedCRL is a CRL and the fingerprint of the trusted issuer that signed it.
+type issuedCRL struct {
+	list   *x509.RevocationList
+	issuer string
+	// number is the CRL number as the floor records it.
+	number string
+	// revoked are the floor's keys for the serials the CRL lists.
+	revoked []string
+}
+
+// revocations is what one parse made of the CRL in use.
+type revocations struct {
+	fetched  bool
+	lists    []issuedCRL
+	byIssuer map[string]*x509.RevocationList
+	// err is set when the CRL is refused whatever the time.
+	err error
+	// latest is the latest ThisUpdate and revocation time, and earliest the
+	// earliest NextUpdate.
+	latest, earliest time.Time
+	// admitted is set once the floor holds the CRL's numbers and serials.
+	// Loader.mu guards it.
+	admitted bool
+}
+
+// parseCRLs checks everything about raw that does not depend on the time.
+func parseCRLs(raw []byte, fetched bool, issuers []*x509.Certificate) *revocations {
+	s := &revocations{fetched: fetched, byIssuer: map[string]*x509.RevocationList{}, err: ErrUnavailable}
+	if raw == nil {
+		return s
+	}
 	if len(raw) > 0 && raw[0] != '-' {
 		raw = pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: raw})
 	}
 	for len(bytes.TrimSpace(raw)) > 0 {
 		block, rest := pem.Decode(raw)
 		if block == nil || block.Type != "X509 CRL" {
-			return ErrUnavailable
+			return s
 		}
 		r, e := x509.ParseRevocationList(block.Bytes)
-		if e != nil || r.Number == nil || r.Number.Sign() < 0 || r.ThisUpdate.After(now) || !now.Before(r.NextUpdate) || !r.NextUpdate.After(r.ThisUpdate) {
-			return ErrUnavailable
+		if e != nil || r.Number == nil || r.Number.Sign() < 0 || !r.NextUpdate.After(r.ThisUpdate) {
+			return s
 		}
 		for _, extension := range r.Extensions {
 			if extension.Critical {
-				return ErrUnavailable
+				return s
 			}
 		}
 		for _, entry := range r.RevokedCertificateEntries {
 			for _, extension := range entry.Extensions {
 				if extension.Critical {
-					return ErrUnavailable
+					return s
 				}
 			}
 			if entry.ReasonCode == 8 {
-				return ErrUnavailable
+				return s
 			}
 		}
 		matched := false
-		for _, issuer := range l.issuers {
+		for _, issuer := range issuers {
 			if !bytes.Equal(r.RawIssuer, issuer.RawSubject) || r.CheckSignatureFrom(issuer) != nil {
 				continue
 			}
-			id := fingerprint(issuer)
-			if old := l.floor.Numbers[id]; old != "" {
-				n, ok := new(big.Int).SetString(old, 16)
-				if !ok || r.Number.Cmp(n) < 0 {
-					return ErrUnavailable
-				}
-			}
-			l.floor.Numbers[id] = r.Number.Text(16)
+			c := issuedCRL{list: r, issuer: fingerprint(issuer), number: r.Number.Text(16)}
 			for _, entry := range r.RevokedCertificateEntries {
-				if entry.RevocationTime.After(now) {
-					return ErrUnavailable
+				c.revoked = append(c.revoked, c.issuer+"/"+entry.SerialNumber.Text(16))
+				if entry.RevocationTime.After(s.latest) {
+					s.latest = entry.RevocationTime
 				}
-				l.floor.Revoked[id+"/"+entry.SerialNumber.Text(16)] = true
 			}
-			lists[id] = r
+			if r.ThisUpdate.After(s.latest) {
+				s.latest = r.ThisUpdate
+			}
+			if s.earliest.IsZero() || r.NextUpdate.Before(s.earliest) {
+				s.earliest = r.NextUpdate
+			}
+			s.lists = append(s.lists, c)
+			s.byIssuer[c.issuer] = r
 			matched = true
 			break
 		}
 		if !matched {
-			return ErrUnavailable
+			return s
 		}
 		raw = rest
 	}
-	if len(lists) == 0 {
+	if len(s.lists) > 0 {
+		s.err = nil
+	}
+	return s
+}
+
+// admit checks the CRL in use at now and raises the floor to it. It returns
+// ErrUnavailable when it refuses the CRL or while failed is set. Otherwise,
+// with wait set and a floor in memory that is not saved, it starts a save
+// unless one is in flight, and when the CRL is from the CRL file and raised
+// the floor, it returns once that floor is saved, or ErrUnavailable when the
+// save fails. With wait unset, it starts no save.
+func (l *Loader) admit(s *revocations, now time.Time, wait bool) error {
+	if s.err != nil || s.latest.After(now) || !now.Before(s.earliest) {
 		return ErrUnavailable
 	}
-	l.crls = lists
-	return l.save(now)
-}
-func (l *Loader) Config() (*tls.Config, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := time.Now().UTC()
-	if now.Before(l.floor.At) || l.load(now) != nil {
+	numbers, revoked, e := l.merge(s)
+	if e != nil {
+		return e
+	}
+	s.admitted = true
+	l.crls = s.byIssuer
+	if numbers != nil || revoked != nil {
+		if numbers != nil {
+			l.floor.Numbers = numbers
+		}
+		if revoked != nil {
+			l.floor.Revoked = revoked
+		}
+		l.version++
+	}
+	if l.failed {
+		return ErrUnavailable
+	}
+	if l.saved == l.version || !wait {
+		return nil
+	}
+	if l.saving == nil {
+		l.startSave()
+	}
+	if s.fetched || (numbers == nil && revoked == nil) {
+		return nil
+	}
+	return l.awaitSaved(l.version)
+}
+
+// merge returns the floor's numbers and revocations with those of s added, or
+// nil for each that s leaves as it is. It refuses a CRL numbered below the
+// floor. l.mu is held.
+func (l *Loader) merge(s *revocations) (map[string]string, map[string]bool, error) {
+	var numbers map[string]string
+	for _, c := range s.lists {
+		current := l.floor.Numbers[c.issuer]
+		if v, ok := numbers[c.issuer]; ok {
+			current = v
+		}
+		if current == c.number {
+			continue
+		}
+		if current != "" {
+			n, ok := new(big.Int).SetString(current, 16)
+			if !ok || c.list.Number.Cmp(n) < 0 {
+				return nil, nil, ErrUnavailable
+			}
+		}
+		if numbers == nil {
+			numbers = maps.Clone(l.floor.Numbers)
+		}
+		numbers[c.issuer] = c.number
+	}
+	var revoked map[string]bool
+	if !s.admitted {
+		for _, c := range s.lists {
+			for _, key := range c.revoked {
+				if l.floor.Revoked[key] || revoked[key] {
+					continue
+				}
+				if revoked == nil {
+					revoked = maps.Clone(l.floor.Revoked)
+				}
+				revoked[key] = true
+			}
+		}
+	}
+	return numbers, revoked, nil
+}
+
+// check reads the clock, starts the fetch and the save that are due, and
+// checks the identity and the CRL in use.
+func (l *Loader) check() (*material, *pair, error) {
+	f := l.fetched.Load()
+	now, e := l.clock()
+	if e != nil {
+		return nil, nil, e
+	}
+	if len(l.cfg.ClientNames) > 0 {
+		l.mu.Lock()
+		l.tend(now)
+		l.mu.Unlock()
+	}
+	return l.checkAt(now, f, true)
+}
+
+// checkAt checks the identity and, with client names, the CRL in use at now,
+// parsing what the files and f hold when it differs from the current
+// material.
+func (l *Loader) checkAt(now time.Time, f *fetchedCRL, wait bool) (*material, *pair, error) {
+	in := l.readInput(f)
+	m := l.current.Load()
+	if m == nil || !m.equal(&in.source) {
+		l.parsing.Lock()
+		if m = l.current.Load(); m == nil || !m.equal(&in.source) {
+			m = l.parse(m, in, now)
+			l.current.Store(m)
+		}
+		l.parsing.Unlock()
+	}
+	clear(in.key)
+	p, e := l.identity(m, now)
+	if e != nil {
+		return nil, nil, ErrUnavailable
+	}
+	if m.served.Load() != p {
+		m.served.Store(p)
+	}
+	if len(l.cfg.ClientNames) > 0 {
+		if e = l.admit(m.status, now, wait); e != nil {
+			return nil, nil, ErrUnavailable
+		}
+	}
+	return m, p, nil
+}
+
+func (l *Loader) Config() (*tls.Config, error) {
+	m, p, e := l.check()
+	if e != nil {
 		return nil, ErrUnavailable
 	}
-	c := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{*l.pair}, SessionTicketsDisabled: true}
+	c := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{*p.cert}, SessionTicketsDisabled: true}
 	if len(l.cfg.ClientNames) > 0 {
 		c.ClientAuth = tls.RequireAndVerifyClientCert
-		c.ClientCAs = l.pool
+		if m.trust != nil {
+			c.ClientCAs = m.trust.pool
+		}
 		c.VerifyConnection = l.verify
 	}
 	return c, nil
 }
 func (l *Loader) verify(connection tls.ConnectionState) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := time.Now().UTC()
-	if now.Before(l.floor.At) || len(connection.PeerCertificates) == 0 || len(connection.VerifiedChains) == 0 {
+	now, e := l.clock()
+	if e != nil || len(connection.PeerCertificates) == 0 || len(connection.VerifiedChains) == 0 {
 		return ErrUnavailable
 	}
 	authorized := false
@@ -405,6 +961,8 @@ func (l *Loader) verify(connection tls.ConnectionState) error {
 	if !authorized {
 		return ErrUnavailable
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	for _, chain := range connection.VerifiedChains {
 		good := len(chain) > 1
 		for i := 0; i+1 < len(chain); i++ {
