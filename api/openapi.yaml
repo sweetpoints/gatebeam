@@ -91,6 +91,7 @@ paths:
         '400': {description: Invalid cursor}
         '403': {description: Unknown job or current access denied}
         '409': {description: Expired query}
+        '503': {description: Service unavailable}
   /log-queries/{id}/cancel:
     post:
       summary: Cancel this credential's queued/running query
@@ -117,6 +118,7 @@ paths:
               schema: {type: array, maxItems: 10000, items: {$ref: '#/components/schemas/LogQueryRow'}}
         '403': {description: Unknown job or current authority denied}
         '409': {description: 'Unfinished, failed, cancelled or expired job'}
+        '503': {description: Service unavailable}
   /backups:
     get:
       summary: Read delivery receipts and last local recovery command report

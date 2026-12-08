@@ -193,3 +193,30 @@ func TestMigrationPreflightDocumentsReadOnlyPOST(t *testing.T) {
 		t.Fatal("session POST requires CSRF")
 	}
 }
+
+// GET /log-queries/{id} and GET /log-queries/{id}/download each list a 503
+// response that has a description and neither a $ref nor content.
+func TestLogQueryResultReadsDocumentUnavailable(t *testing.T) {
+	spec := readSpec(t)
+	for _, path := range []string{"/log-queries/{id}", "/log-queries/{id}/download"} {
+		var op struct {
+			Responses map[string]struct {
+				Ref         string     `yaml:"$ref"`
+				Description string     `yaml:"description"`
+				Content     *yaml.Node `yaml:"content"`
+			}
+		}
+		node := spec.Paths[path]["get"]
+		if e := node.Decode(&op); e != nil {
+			t.Fatal(e)
+		}
+		unavailable, ok := op.Responses["503"]
+		if !ok {
+			t.Errorf("GET %s lists no 503 response", path)
+			continue
+		}
+		if unavailable.Ref != "" || unavailable.Content != nil || unavailable.Description == "" {
+			t.Errorf("GET %s 503 response has $ref %q and content %t, want a description without either", path, unavailable.Ref, unavailable.Content != nil)
+		}
+	}
+}
