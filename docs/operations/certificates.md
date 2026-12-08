@@ -194,6 +194,23 @@ and expected-revision checks, with audit in the owner transaction. GET never con
 TOTP. Lists are bounded to 1000 current resources; version metadata is bounded to the
 latest 100 versions. No private material reference is returned.
 
+A site draft save, a site creation or a target save that adds a reference to a
+target, certificate spec or trust that no site other than a deleted one
+references, in its draft or published configuration, directly or through a target
+it uses, needs an interactive global administrator; an API token is refused. A
+save that keeps a reference the site's or target's draft or published
+configuration already holds needs no authority beyond the save's own, so editors
+can re-save what an administrator attached, and a site's publishers can prepare
+and publish a release that carries it under the same rules as any other
+reference. A site draft save or site creation may also add a reference to a
+target, spec or trust that a site other than a deleted one already references,
+with no authority beyond the save's own. A target save that adds a spec or trust
+ID that neither the target's draft nor its published configuration holds needs
+edit on every site other than a deleted one that references that material, or
+an interactive global administrator when none does; an `Idempotency-Key` replay
+of the save checks the same against the current references. A new revision of
+an ID the target already holds adds no reference.
+
 The console distinguishes the **current stored version** of the current management
 spec revision from the exact **last verified native material binding**. Migration
 00016 adds public binding metadata to the deployment-owned current runtime receipt.

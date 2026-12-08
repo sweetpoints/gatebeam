@@ -4,7 +4,7 @@
 
 网关 worker 的 provider account 选择 `internal-client`，服务端账号选择 `internal-server`。两者固定映射 operator bootstrap `ca_origin` 下的 `/acme/client/directory` 和 `/acme/server/directory`。API 不接受自定义目录、CSR 签发通道、profile 或私有请求头。一次性 EAB grant 的名称、用途和目录必须匹配；client spec 必须有显式 trust revision，不能回退到公开 CA。worker 使用原版 lego，`certificate_acme_transport_trust_file` 是内部 ACME HTTPS 的公开信任文件；不填时采用系统 HTTPS 信任。业务服务器自行持有自己的 ACME account/leaf 私钥与独立持久化 state。
 
-worker 只持有 provider 私有 age identity 和 leaf 公钥 recipient。新客户端私钥加密给 edge leaf recipient，edge 仅解密当前授权版本；API 仅持有两种公钥 recipient。实际 key identity 必须不同，不能靠不同文件名共用密钥。先准备 certificate/trust，再引用到 target 的 `client_certificate`，并人工发布所选草稿。
+worker 只持有 provider 私有 age identity 和 leaf 公钥 recipient。新客户端私钥加密给 edge leaf recipient，edge 仅解密当前授权版本；API 仅持有两种公钥 recipient。实际 key identity 必须不同，不能靠不同文件名共用密钥。先准备 certificate/trust，再引用到 target 的 `client_certificate`，并人工发布所选草稿。新准备的 certificate/trust 尚无站点引用，加入这一引用的 target 保存需要交互式全局管理员，API token 会被拒绝；规则见[证书运维](certificates.md#management-console-and-public-receipts)。
 
 ## 独立 TLS 名称、SNI 与 HTTP Host
 
