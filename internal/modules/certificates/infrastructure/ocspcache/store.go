@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"gatebeam/internal/modules/certificates/application/statuscache"
 	"gatebeam/internal/modules/certificates/domain"
 	"io"
 	"os"
@@ -20,13 +21,36 @@ import (
 
 var errUnsafe = errors.New("local OCSP cache unavailable")
 
+// floorFiles are the floor and its minimum companion. A write replaces both
+// with the same state, minimum.json first, and a read merges the two, so
+// restoring an older floor.json on its own drops no revocation.
+var floorFiles = [2]string{"floor.json", "minimum.json"}
+
+// Store keeps responses and the floor in one directory. Load and Floor read
+// without this store's writer slot or the lock on cache.lock, and list no
+// directory. Save and Record, and the sweep that opening a store runs, hold
+// the cross-process lock on cache.lock; a store's writers wait for it one at
+// a time.
 type Store struct {
-	root string
-	mu   sync.Mutex
+	root   string
+	writer chan struct{}
+
+	viewMu sync.RWMutex
+	view   *floorView
 }
 type floor struct {
 	At      time.Time
 	Revoked map[string]bool
+}
+
+// floorView is the floor as last read from both floor files, merged. It keeps
+// the files it read open, so a file that replaces one cannot take its inode
+// number, and a replacement always shows.
+type floorView struct {
+	at      time.Time
+	revoked map[string]bool
+	files   [2]*os.File
+	infos   [2]os.FileInfo
 }
 
 func NewStore(root string) (*Store, error) {
@@ -42,7 +66,7 @@ func NewStore(root string) (*Store, error) {
 	if err := owned(root, true); err != nil {
 		return nil, err
 	}
-	s := &Store{root: root}
+	s := &Store{root: root, writer: make(chan struct{}, 1)}
 	if created {
 		if err := s.write("minimum.json", floor{Revoked: map[string]bool{}}); err != nil {
 			return nil, err
@@ -64,6 +88,9 @@ func NewStore(root string) (*Store, error) {
 			return nil, errUnsafe
 		}
 	}
+	if err := s.sweep(); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 func owned(path string, directory bool) error {
@@ -71,6 +98,9 @@ func owned(path string, directory bool) error {
 	if err != nil {
 		return err
 	}
+	return ownedInfo(info, directory)
+}
+func ownedInfo(info os.FileInfo, directory bool) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || int(stat.Uid) != os.Geteuid() || info.Mode().Perm()&0077 != 0 || (directory && !info.IsDir()) || (!directory && !info.Mode().IsRegular()) {
 		return errUnsafe
@@ -81,72 +111,93 @@ func validKey(key string) bool {
 	b, err := hex.DecodeString(key)
 	return err == nil && len(b) == 32 && strings.ToLower(key) == key
 }
+
+// validFloor reports whether a decoded floor file is one a write can produce.
+func validFloor(state floor) bool {
+	if state.Revoked == nil || len(state.Revoked) > 4096 {
+		return false
+	}
+	for key, revoked := range state.Revoked {
+		if !validKey(key) || !revoked {
+			return false
+		}
+	}
+	return true
+}
+
+// locked takes this store's writer slot and then the cross-process lock on
+// cache.lock. Both waits end when ctx does.
 func (s *Store) locked(ctx context.Context) (func(), error) {
-	s.mu.Lock()
+	select {
+	case s.writer <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	release := func() { <-s.writer }
 	if err := ctx.Err(); err != nil {
-		s.mu.Unlock()
+		release()
 		return nil, err
 	}
 	file, err := os.OpenFile(filepath.Join(s.root, "cache.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
-		s.mu.Unlock()
+		release()
 		return nil, err
 	}
 	for {
 		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
-			unlock := func() { _ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN); _ = file.Close(); s.mu.Unlock() }
-			// No other writer holds the cross-process lock now. Abandoned
-			// temp files carry no authority and must not accumulate after crashes.
-			entries, err := os.ReadDir(s.root)
-			if err != nil {
-				unlock()
-				return nil, err
-			}
-			removed := false
-			for _, entry := range entries {
-				if !strings.HasPrefix(entry.Name(), ".status-") {
-					continue
-				}
-				path := filepath.Join(s.root, entry.Name())
-				if err := owned(path, false); err != nil {
-					unlock()
-					return nil, err
-				}
-				if err := os.Remove(path); err != nil {
-					unlock()
-					return nil, err
-				}
-				removed = true
-			}
-			if removed {
-				dir, err := os.Open(s.root)
-				if err != nil {
-					unlock()
-					return nil, err
-				}
-				err = dir.Sync()
-				_ = dir.Close()
-				if err != nil {
-					unlock()
-					return nil, err
-				}
-			}
-			return unlock, nil
+			return func() { _ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN); _ = file.Close(); release() }, nil
 		}
 		if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN {
 			file.Close()
-			s.mu.Unlock()
+			release()
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
 			file.Close()
-			s.mu.Unlock()
+			release()
 			return nil, ctx.Err()
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+}
+
+// sweep removes the temp files of writes that never finished. They carry no
+// authority and must not accumulate after crashes.
+func (s *Store) sweep() error {
+	unlock, err := s.locked(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		return err
+	}
+	removed := false
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".status-") {
+			continue
+		}
+		path := filepath.Join(s.root, entry.Name())
+		if err := owned(path, false); err != nil {
+			return err
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+		removed = true
+	}
+	if !removed {
+		return nil
+	}
+	dir, err := os.Open(s.root)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 func (s *Store) read(name string, v any, limit int64) error {
 	path := filepath.Join(s.root, name)
@@ -158,7 +209,10 @@ func (s *Store) read(name string, v any, limit int64) error {
 		return err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	return decode(file, v, limit)
+}
+func decode(r io.Reader, v any, limit int64) error {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil || int64(len(data)) > limit {
 		return errUnsafe
 	}
@@ -203,19 +257,122 @@ func (s *Store) write(name string, value any) error {
 	defer dir.Close()
 	return dir.Sync()
 }
-func (s *Store) Load(ctx context.Context, key string) (domain.CachedStatus, error) {
+
+// Load reads the response stored under key.
+func (s *Store) Load(_ context.Context, key string) (domain.CachedStatus, error) {
 	var status domain.CachedStatus
 	if !validKey(key) {
 		return status, errUnsafe
 	}
-	unlock, err := s.locked(ctx)
-	if err != nil {
-		return status, err
-	}
-	defer unlock()
-	err = s.read(key+".json", &status, 128<<10)
+	err := s.read(key+".json", &status, 128<<10)
 	return status, err
 }
+
+// Floor reports the persisted floor for one certificate key. It looks up
+// both floor files, and reads them again only when either names another file
+// than this store last read, or its size, modification time or mode differs.
+func (s *Store) Floor(_ context.Context, key string) (statuscache.Floor, error) {
+	if !validKey(key) {
+		return statuscache.Floor{}, errUnsafe
+	}
+	view, err := s.currentView()
+	if err != nil {
+		return statuscache.Floor{}, err
+	}
+	return statuscache.Floor{At: view.at, Revoked: view.revoked[key]}, nil
+}
+
+func (s *Store) currentView() (*floorView, error) {
+	var infos [2]os.FileInfo
+	for i, name := range floorFiles {
+		info, err := os.Lstat(filepath.Join(s.root, name))
+		if err != nil {
+			return nil, err
+		}
+		infos[i] = info
+	}
+	s.viewMu.RLock()
+	view := s.view
+	s.viewMu.RUnlock()
+	if view.matches(infos) {
+		return view, nil
+	}
+	s.viewMu.Lock()
+	defer s.viewMu.Unlock()
+	if s.view.matches(infos) {
+		return s.view, nil
+	}
+	next, err := s.readView()
+	if err != nil {
+		return nil, err
+	}
+	s.view.close()
+	s.view = next
+	return next, nil
+}
+
+// matches reports whether the floor files looked up as infos are the ones
+// the view was read from, unchanged.
+func (v *floorView) matches(infos [2]os.FileInfo) bool {
+	if v == nil {
+		return false
+	}
+	for i, info := range infos {
+		held := v.infos[i]
+		if !os.SameFile(held, info) || held.Size() != info.Size() || !held.ModTime().Equal(info.ModTime()) || held.Mode() != info.Mode() {
+			return false
+		}
+	}
+	return true
+}
+
+func (v *floorView) close() {
+	if v == nil {
+		return
+	}
+	for _, file := range v.files {
+		if file != nil {
+			_ = file.Close()
+		}
+	}
+}
+
+func (s *Store) readView() (*floorView, error) {
+	view := &floorView{revoked: map[string]bool{}}
+	for i, name := range floorFiles {
+		file, err := os.OpenFile(filepath.Join(s.root, name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			view.close()
+			return nil, err
+		}
+		view.files[i] = file
+		var state floor
+		info, err := file.Stat()
+		if err == nil {
+			err = ownedInfo(info, false)
+		}
+		if err == nil {
+			err = decode(file, &state, 1<<20)
+		}
+		if err != nil || !validFloor(state) {
+			view.close()
+			return nil, errUnsafe
+		}
+		view.infos[i] = info
+		if view.at.Before(state.At) {
+			view.at = state.At
+		}
+		for key := range state.Revoked {
+			view.revoked[key] = true
+		}
+	}
+	if len(view.revoked) > 4096 {
+		view.close()
+		return nil, errUnsafe
+	}
+	return view, nil
+}
+
 func (s *Store) Save(ctx context.Context, key string, status domain.CachedStatus) error {
 	if !validKey(key) || len(status.DER) == 0 || len(status.DER) > 64<<10 || status.ObservedAt.IsZero() {
 		return errUnsafe
@@ -271,41 +428,52 @@ func (s *Store) Save(ctx context.Context, key string, status domain.CachedStatus
 	}
 	return s.write(key+".json", status)
 }
-func (s *Store) Check(ctx context.Context, key string, now time.Time, revoked bool) (bool, error) {
-	if !validKey(key) || now.IsZero() {
-		return false, errUnsafe
+
+// Record merges at and the revoked keys into both floor files, under the
+// cross-process lock. It refuses an at earlier than either file's time, keeps
+// every key either file holds, and writes only when the merge changes a file.
+func (s *Store) Record(ctx context.Context, at time.Time, revoked []string) error {
+	if at.IsZero() {
+		return errUnsafe
+	}
+	for _, key := range revoked {
+		if !validKey(key) {
+			return errUnsafe
+		}
 	}
 	unlock, err := s.locked(ctx)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer unlock()
-	var state floor
-	if err = s.read("floor.json", &state, 1<<20); err != nil || state.Revoked == nil || now.Before(state.At) {
-		return false, errUnsafe
-	}
-	var minimum floor
-	if err = s.read("minimum.json", &minimum, 1<<20); err != nil || minimum.Revoked == nil || now.Before(minimum.At) || len(minimum.Revoked) > 4096 {
-		return false, errUnsafe
-	}
-	for key, revoked := range minimum.Revoked {
-		if !validKey(key) || !revoked {
-			return false, errUnsafe
+	var files [2]floor
+	next := floor{At: at.UTC(), Revoked: map[string]bool{}}
+	for i, name := range floorFiles {
+		if err = s.read(name, &files[i], 1<<20); err != nil || !validFloor(files[i]) {
+			return errUnsafe
 		}
-		state.Revoked[key] = true
+		if at.Before(files[i].At) {
+			return errUnsafe
+		}
+		for key := range files[i].Revoked {
+			next.Revoked[key] = true
+		}
 	}
-	state.At = now
-	if revoked {
-		state.Revoked[key] = true
+	for _, key := range revoked {
+		next.Revoked[key] = true
 	}
-	if len(state.Revoked) > 4096 {
-		return false, errUnsafe
+	if len(next.Revoked) > 4096 {
+		return statuscache.ErrRevocationRefused
 	}
-	if err = s.write("minimum.json", state); err != nil {
-		return false, err
+	unchanged := true
+	for _, state := range files {
+		unchanged = unchanged && state.At.Equal(next.At) && len(state.Revoked) == len(next.Revoked)
 	}
-	if err = s.write("floor.json", state); err != nil {
-		return false, err
+	if unchanged {
+		return nil
 	}
-	return state.Revoked[key], nil
+	if err = s.write("minimum.json", next); err != nil {
+		return err
+	}
+	return s.write("floor.json", next)
 }
