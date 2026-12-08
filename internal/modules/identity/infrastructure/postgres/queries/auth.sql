@@ -1,5 +1,7 @@
 -- name: LockIdentity :exec
 SELECT id FROM identity_watermark WHERE id=1 FOR UPDATE;
+-- name: TouchIdentity :exec
+UPDATE identity_watermark SET id=id WHERE id=1;
 -- name: EmptyAccounts :one
 SELECT NOT EXISTS(SELECT 1 FROM identity_accounts);
 -- name: AccountByName :one

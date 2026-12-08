@@ -62,6 +62,16 @@ func (s *Service) within(ctx context.Context, fn func(transaction.Scope) error) 
 		return fn(sc)
 	})
 }
+
+// refuseUnchanged verifies password against dummy, discarding the result,
+// and calls Repository.Touch. Every BeginLogin and Recover request refused
+// after the account lookup writes one row and commits its transaction: a
+// refusal that counts a failure writes the account's row, and every other
+// refusal calls refuseUnchanged, whose write changes no data.
+func (s *Service) refuseUnchanged(sc transaction.Scope, password string) error {
+	s.password.Verify(s.dummy, password)
+	return s.repo.Touch(sc)
+}
 func (s *Service) event(sc transaction.Scope, action, id string) error {
 	eid, e := s.credentials.NewID()
 	if e != nil {
@@ -222,15 +232,16 @@ func (s *Service) BeginLogin(ctx context.Context, name, password string) (LoginC
 	e := s.within(ctx, func(sc transaction.Scope) error {
 		a, e := s.repo.AccountByName(sc, name)
 		if e != nil {
-			if errors.Is(e, ErrNotFound) {
-				s.password.Verify(s.dummy, password)
+			if !errors.Is(e, ErrNotFound) {
+				return e
 			}
-			return lookupError(e)
+			denied = true
+			return s.refuseUnchanged(sc, password)
 		}
 		now := s.now()
 		if now.Before(a.LockedUntil) {
-			s.password.Verify(s.dummy, password)
-			return ErrDenied
+			denied = true
+			return s.refuseUnchanged(sc, password)
 		}
 		ok, upgrade := s.password.Verify(a.PasswordHash, password)
 		if !ok || a.CanManage() != nil {
@@ -340,15 +351,16 @@ func (s *Service) Recover(ctx context.Context, name, password, recoveryCode stri
 	e := s.within(ctx, func(sc transaction.Scope) error {
 		a, e := s.repo.AccountByName(sc, name)
 		if e != nil {
-			if errors.Is(e, ErrNotFound) {
-				s.password.Verify(s.dummy, password)
+			if !errors.Is(e, ErrNotFound) {
+				return e
 			}
-			return lookupError(e)
+			denied = true
+			return s.refuseUnchanged(sc, password)
 		}
 		now := s.now()
 		if a.CanRecover() != nil || now.Before(a.LockedUntil) {
-			s.password.Verify(s.dummy, password)
-			return ErrDenied
+			denied = true
+			return s.refuseUnchanged(sc, password)
 		}
 		ok, _ := s.password.Verify(a.PasswordHash, password)
 		if !ok {
