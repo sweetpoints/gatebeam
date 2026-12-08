@@ -2,7 +2,6 @@
 package http
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"gatebeam/internal/modules/observability/application/query"
@@ -12,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"strconv"
-	"time"
 )
 
 type Authenticate func(*echo.Context, bool) (query.ActorRef, error)
@@ -117,24 +115,9 @@ func Register(e *echo.Echo, s *stats.Service, q *query.Service, auth Authenticat
 		return c.NoContent(204)
 	}))
 	e.GET("/log-queries/:id/download", protect(func(c *echo.Context, a query.ActorRef) error {
-		// Recheck identity/current site on every page before writing any response bytes.
-		ctx, cancel := context.WithTimeout(c.Request().Context(), 5*time.Second)
-		defer cancel()
-		var rows []domain.QueryRow
-		cursor := ""
-		for i := 0; i < 100; i++ {
-			out, err := q.Fetch(ctx, a, c.Param("id"), cursor)
-			if err != nil {
-				return fail(c, err)
-			}
-			if out.Job.State != "succeeded" {
-				return fail(c, domain.ErrIncomplete)
-			}
-			rows = append(rows, out.Rows...)
-			cursor = out.Cursor
-			if cursor == "" {
-				break
-			}
+		rows, err := q.Download(c.Request().Context(), a, c.Param("id"))
+		if err != nil {
+			return fail(c, err)
 		}
 		c.Response().Header().Set("Content-Disposition", `attachment; filename="gatebeam-logs.json"`)
 		return c.JSON(200, rows)

@@ -168,12 +168,7 @@ func scanInput(row pgx.Row) (in query.Input, result []domain.QueryRow, err error
 			return
 		}
 	}
-	if in.Job.Coverage == "" {
-		in.Job.Coverage = "archived_only"
-		if in.Filter.Source == "local" {
-			in.Job.Coverage = "local_only"
-		}
-	}
+	defaultCoverage(&in.Job, in.Filter.Source)
 	in.Job.ManifestObjects = len(in.Objects)
 	if len(r) > 0 {
 		err = json.Unmarshal(r, &result)
@@ -181,7 +176,86 @@ func scanInput(row pgx.Row) (in query.Input, result []domain.QueryRow, err error
 	return
 }
 
+// defaultCoverage gives a job stored without coverage the coverage of its source.
+func defaultCoverage(j *query.Job, source string) {
+	if j.Coverage == "" {
+		j.Coverage = "archived_only"
+		if source == "local" {
+			j.Coverage = "local_only"
+		}
+	}
+}
+
 const queryCols = `id::text,state,actor,filter,objects,watermark,scan_bytes,expires_at,error,result,coalesce(lease::text,''),coverage,truncated`
+
+// arrayLengthSQL returns the SQL expression for the length of jsonb column
+// c: 0 when c is NULL, JSON null or any other non-array.
+func arrayLengthSQL(c string) string {
+	return `coalesce(jsonb_path_query_first(` + c + `,'strict $.size()','{}',true)::int,0)`
+}
+
+// jobCols lists the observability_queries columns of a query.Job, in the
+// order of the Scan targets that jobFields returns.
+const jobCols = `id::text,state,watermark,scan_bytes,expires_at,error,coverage,truncated`
+
+// jobFields returns the Scan targets in j for jobCols.
+func jobFields(j *query.Job) []any {
+	return []any{&j.ID, &j.State, &j.Watermark, &j.ScanBytes, &j.ExpiresAt, &j.Error, &j.Coverage, &j.Truncated}
+}
+
+func (s *Store) JobWithin(sc transaction.Scope, id string) (in query.Input, err error) {
+	if _, e := uuid.Parse(id); e != nil {
+		return in, domain.ErrInvalid
+	}
+	err = platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
+		var a, f []byte
+		e := tx.QueryRow(ctx, `SELECT `+jobCols+`,actor,filter,`+arrayLengthSQL("objects")+` FROM observability_queries WHERE id=$1`, id).
+			Scan(append(jobFields(&in.Job), &a, &f, &in.Job.ManifestObjects)...)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return domain.ErrDenied
+		}
+		if e != nil {
+			return e
+		}
+		if e = json.Unmarshal(a, &in.Actor); e != nil {
+			return e
+		}
+		if e = json.Unmarshal(f, &in.Filter); e != nil {
+			return e
+		}
+		defaultCoverage(&in.Job, in.Filter.Source)
+		return nil
+	})
+	return
+}
+func (s *Store) ResultWithin(sc transaction.Scope, id string, offset, limit int) (r query.Result, err error) {
+	if _, e := uuid.Parse(id); e != nil || offset < 0 || limit < 1 {
+		return r, domain.ErrInvalid
+	}
+	err = platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
+		var source string
+		var rows []byte
+		// One statement reads the job's fields with the rows, so both come
+		// from the same version of the job. PostgreSQL cuts the rows out of
+		// the stored result, so only they are sent.
+		e := tx.QueryRow(ctx, `SELECT `+jobCols+`,coalesce(filter->>'source',''),`+arrayLengthSQL("result")+`,jsonb_path_query_array(result,'$[$from to $to]',jsonb_build_object('from',$2::int,'to',$3::int)) FROM observability_queries WHERE id=$1`, id, offset, offset+limit-1).
+			Scan(append(jobFields(&r.Job), &source, &r.Count, &rows)...)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return domain.ErrDenied
+		}
+		if e != nil {
+			return e
+		}
+		defaultCoverage(&r.Job, source)
+		// Lax jsonpath slicing wraps a result that is not an array into one,
+		// so only an array result, which is one with a length, has rows.
+		if r.Count > 0 {
+			return json.Unmarshal(rows, &r.Rows)
+		}
+		return nil
+	})
+	return
+}
 
 func (s *Store) FetchWithin(sc transaction.Scope, id string) (in query.Input, rows []domain.QueryRow, err error) {
 	if _, e := uuid.Parse(id); e != nil {

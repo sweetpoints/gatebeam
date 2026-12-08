@@ -60,6 +60,10 @@ func (s *Service) Submit(ctx context.Context, a ActorRef, f Filter) (Job, error)
 	})
 	return j, e
 }
+
+// Fetch returns a job with the page of at most 100 stored rows that starts at
+// cursor, and the next page's cursor while rows remain. In one transaction it
+// authorizes the caller, then reads that page of the stored result.
 func (s *Service) Fetch(ctx context.Context, a ActorRef, id, cursor string) (Page, error) {
 	offset := 0
 	var e error
@@ -73,40 +77,94 @@ func (s *Service) Fetch(ctx context.Context, a ActorRef, id, cursor string) (Pag
 	defer c()
 	var out Page
 	e = s.tx.Within(ctx, func(sc transaction.Scope) error {
-		in, rows, e := s.jobs.FetchWithin(sc, id)
+		in, e := s.readableWithin(sc, a, id)
 		if e != nil {
 			return e
 		}
-		if in.Actor != a {
-			return domain.ErrDenied
-		}
-		if e = s.security.RequireWithin(sc, a, in.Filter.SiteIDs); e != nil {
-			return e
-		}
-		if expirer, ok := s.jobs.(interface{ ExpireLocalWithin(transaction.Scope) error }); ok && in.Job.State == "coordinating" {
-			if e = expirer.ExpireLocalWithin(sc); e != nil {
-				return e
-			}
-			in, rows, e = s.jobs.FetchWithin(sc, id)
-			if e != nil {
-				return e
-			}
-		}
-		out.Job = in.Job
 		if in.Job.ExpiresAt.Before(time.Now()) {
 			return domain.ErrIncomplete
 		}
-		if offset > len(rows) {
+		r, e := s.jobs.ResultWithin(sc, id, offset, 100)
+		if e != nil {
+			return e
+		}
+		if offset > r.Count {
 			return domain.ErrInvalid
 		}
-		end := min(offset+100, len(rows))
-		out.Rows = rows[offset:end]
-		if end < len(rows) {
+		out.Job = r.Job
+		out.Job.ManifestObjects = in.Job.ManifestObjects
+		out.Rows = r.Rows
+		if end := offset + len(r.Rows); end < r.Count {
 			out.Cursor = strconv.Itoa(end)
 		}
 		return nil
 	})
-	return out, e
+	if e != nil {
+		return Page{}, e
+	}
+	return out, nil
+}
+
+// Download returns every stored row of a succeeded job, in stored order, and
+// an empty slice when it has none. It authorizes the caller as Fetch does,
+// in the same transaction as its one read of the stored result. A job that
+// has not succeeded, or has expired, at the checks or at the read is
+// ErrIncomplete; a job gone by the read is ErrDenied.
+func (s *Service) Download(ctx context.Context, a ActorRef, id string) ([]domain.QueryRow, error) {
+	ctx, c := context.WithTimeout(ctx, 5*time.Second)
+	defer c()
+	var rows []domain.QueryRow
+	e := s.tx.Within(ctx, func(sc transaction.Scope) error {
+		in, e := s.readableWithin(sc, a, id)
+		if e != nil {
+			return e
+		}
+		if !downloadable(in.Job) {
+			return domain.ErrIncomplete
+		}
+		r, e := s.jobs.ResultWithin(sc, id, 0, domain.MaxQueryRows)
+		if e != nil {
+			return e
+		}
+		if !downloadable(r.Job) {
+			return domain.ErrIncomplete
+		}
+		rows = r.Rows
+		return nil
+	})
+	if e != nil {
+		return nil, e
+	}
+	if rows == nil {
+		rows = []domain.QueryRow{}
+	}
+	return rows, nil
+}
+func downloadable(j Job) bool { return j.State == "succeeded" && !j.ExpiresAt.Before(time.Now()) }
+
+// readableWithin reads job id for a without its stored result. The job must
+// belong to a exactly, and a must currently have view access to every site
+// of its filter. For a coordinating job, when the jobs store has
+// ExpireLocalWithin, it then runs it, as the Coordinator does, and reads the
+// job again.
+func (s *Service) readableWithin(sc transaction.Scope, a ActorRef, id string) (Input, error) {
+	in, e := s.jobs.JobWithin(sc, id)
+	if e != nil {
+		return Input{}, e
+	}
+	if in.Actor != a {
+		return Input{}, domain.ErrDenied
+	}
+	if e = s.security.RequireWithin(sc, a, in.Filter.SiteIDs); e != nil {
+		return Input{}, e
+	}
+	if expirer, ok := s.jobs.(interface{ ExpireLocalWithin(transaction.Scope) error }); ok && in.Job.State == "coordinating" {
+		if e = expirer.ExpireLocalWithin(sc); e != nil {
+			return Input{}, e
+		}
+		return s.jobs.JobWithin(sc, id)
+	}
+	return in, nil
 }
 
 // Coordinator is assembled only in worker. No engine or cloud credential enters
