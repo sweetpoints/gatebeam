@@ -39,17 +39,19 @@ type Config struct {
 	StatusOrigin, RootCRLFile, ContinuityFile   string
 }
 type Server struct {
-	handler     http.Handler
-	status      http.Handler
-	root        *pkicrypto.RootStatus
-	rootService *statusapp.RootService
+	handler http.Handler
+	status  http.Handler
+	root    *pkicrypto.RootStatus
 }
 
 func (s *Server) StatusHandler() http.Handler { return s.status }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.handler.ServeHTTP(w, r) }
-func NewServer(cfg Config, db *pgxpool.Pool, issuer pkicrypto.Issuer) (*Server, error) {
-	if db == nil {
+
+// NewServer returns a Server whose ACME handler (ServeHTTP), revocation
+// included, uses db, and whose StatusHandler uses statusDB alone.
+func NewServer(cfg Config, db, statusDB *pgxpool.Pool, issuer pkicrypto.Issuer) (*Server, error) {
+	if db == nil || statusDB == nil {
 		return nil, errors.New("CA database required")
 	}
 	if e := issuer.Validate(time.Now()); e != nil {
@@ -97,16 +99,18 @@ func NewServer(cfg Config, db *pgxpool.Pool, issuer pkicrypto.Issuer) (*Server, 
 	if e != nil {
 		return nil, e
 	}
-	statusService := statusapp.New(tx, repo, pkicrypto.NewStatusSigner(issuer), nil)
-	protocol.SetRevocations(statusService)
+	signer := pkicrypto.NewStatusSigner(issuer)
+	protocol.SetRevocations(statusapp.New(tx, repo, signer, nil))
+	statusTx := platformpg.NewRunner(statusDB)
+	statusService := statusapp.New(statusTx, repo, signer, nil)
 	mux := http.NewServeMux()
-	rootService := statusapp.NewRoot(tx, repo, root)
+	rootService := statusapp.NewRoot(statusTx, repo, root)
 	ocspHandler := ocsptransport.New(statusapp.Responders{Leaf: statusService, Root: rootService})
 	mux.Handle("/ocsp", ocspHandler)
 	mux.Handle("/ocsp/", ocspHandler)
 	mux.Handle("/crl/", crltransport.New(statusService))
 	mux.Handle("/crl/root.der", crltransport.NewRoot(rootService))
-	return &Server{handler: protocol, status: mux, root: root, rootService: rootService}, nil
+	return &Server{handler: protocol, status: mux, root: root}, nil
 }
 func ImportOffline(ctx context.Context, c application.ImportCommand) error {
 	return application.Import(ctx, pkicrypto.Importer{}, c)
@@ -213,7 +217,7 @@ func (s *Server) RegisterStatus(ctx context.Context, db *pgxpool.Pool) error {
 	}); e != nil {
 		return e
 	}
-	_, e := s.rootService.ReadRootCRL(ctx)
+	_, e := statusapp.NewRoot(tx, repo, root).ReadRootCRL(ctx)
 	return e
 }
 
