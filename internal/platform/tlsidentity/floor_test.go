@@ -208,7 +208,8 @@ func (env *floorEnv) startLarge(revoked *big.Int) {
 }
 
 // A saved floor larger than 1 MiB reloads with its revocations and its CRL
-// number.
+// number. The restarts come well within floorRetention of the serials' first
+// sighting, so the serial that the later CRLs no longer list stays revoked.
 func TestFloorStateLargerThanOneMiBReloads(t *testing.T) {
 	env := newFloorEnv(t)
 	revokedSerial := newSerial(t, 20)
@@ -220,9 +221,11 @@ func TestFloorStateLargerThanOneMiBReloads(t *testing.T) {
 	env.refusesLowerCRL(big.NewInt(1))
 }
 
-// A floor at both entry limits, with serials and CRL numbers of 20 octets and
-// a node ID of a UUID and the largest epoch, is saved by the loader and
-// reloads with its revocations and its CRL number.
+// A floor at both entry limits, with serials and CRL numbers of 20 octets, a
+// node ID of a UUID and the largest epoch, and a first-seen time of 19 digits
+// for every serial, is saved by the loader and reloads with its revocations
+// and its CRL number. The restart comes well within floorRetention of the
+// serials' first sighting.
 func TestFloorAtEntryLimitsReloads(t *testing.T) {
 	env := newFloorEnv(t)
 	revokedSerial := newSerial(t, 20)
@@ -245,17 +248,27 @@ func TestFloorAtEntryLimitsReloads(t *testing.T) {
 		l.floor.Numbers[hex.EncodeToString(id)] = newSerial(t, 20).Text(16)
 	}
 	// A CRL with the same number that lists the revoked serial raises the
-	// floor, and Config saves it.
+	// floor, and Config saves it with a first-seen time for every serial.
 	env.crl(number, revokedSerial)
 	if _, err := l.Config(); err != nil {
 		t.Fatal("Config with a floor at the entry limits:", err)
 	}
+	raw := env.contents(env.cfg.StateFile)
 	var saved statusFloor
-	if err := json.Unmarshal(env.contents(env.cfg.StateFile), &saved); err != nil {
+	if err := json.Unmarshal(raw, &saved); err != nil {
 		t.Fatal(err)
 	}
 	if len(saved.Revoked) != 1<<16 || len(saved.Numbers) != 64 || saved.Numbers[issuer] != number.Text(16) {
 		t.Fatalf("precondition: the saved floor has %d serials and %d CRL numbers, %q for the root", len(saved.Revoked), len(saved.Numbers), saved.Numbers[issuer])
+	}
+	var times struct{ FirstSeen map[string]json.Number }
+	if err := json.Unmarshal(raw, &times); err != nil {
+		t.Fatal(err)
+	}
+	for key := range saved.Revoked {
+		if len(times.FirstSeen[key]) != 19 {
+			t.Fatalf("precondition: the saved floor gives serial %s the first-seen time %q, want 19 digits", key, times.FirstSeen[key])
+		}
 	}
 	env.crl(number)
 	env.checkRestart("a CRL with the same number that lists no serial", revoked, other)

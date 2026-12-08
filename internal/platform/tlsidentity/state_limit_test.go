@@ -26,7 +26,7 @@ func TestSaveRefusesFloorOverStateLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	issuer := fingerprint(env.root)
-	for len(l.floor.Revoked) < 60000 {
+	for len(l.floor.Revoked) < 62000 {
 		l.floor.Revoked[issuer+"/"+newSerial(t, 20).Text(16)] = true
 	}
 	env.crl(big.NewInt(2))
@@ -38,7 +38,7 @@ func TestSaveRefusesFloorOverStateLimit(t *testing.T) {
 	grown := l.floor
 	grown.Revoked = maps.Clone(l.floor.Revoked)
 	for i := range long {
-		long[i] = newSerial(t, 400)
+		long[i] = newSerial(t, 500)
 		grown.Revoked[issuer+"/"+long[i].Text(16)] = true
 	}
 	if raw, err := json.Marshal(grown); err != nil || len(raw) <= stateLimit || len(grown.Revoked) > floorRevokedLimit {

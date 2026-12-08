@@ -34,6 +34,26 @@ type statusFloor struct {
 	At      time.Time
 	Numbers map[string]string
 	Revoked map[string]bool
+	// FirstSeen holds, for keys of Revoked, the loader's clock reading at the
+	// call that added the key, the last time it entered Revoked, in Unix
+	// nanoseconds and never negative. prune gives a key without one, as in a
+	// state file saved before this field, the time of the call that runs it. A
+	// decoder that knows only the other fields reads them as before.
+	FirstSeen map[string]int64
+}
+
+// firstSeenAt returns the FirstSeen value for a key that a call at now adds.
+func firstSeenAt(now time.Time) int64 { return max(now.UnixNano(), 0) }
+
+// validFirstSeen reports whether every key of f.FirstSeen is a key of
+// f.Revoked with a time that is not negative.
+func (f statusFloor) validFirstSeen() bool {
+	for key, seen := range f.FirstSeen {
+		if _, ok := f.Revoked[key]; !ok || seen < 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // Loader serves the role's TLS identity and, with client names, checks client
@@ -52,6 +72,15 @@ type statusFloor struct {
 // After a failed save, a call made retryGap or more after the last attempt
 // started starts another, and Config and Ready return ErrUnavailable until a
 // save succeeds of the floor in memory when that save ends.
+//
+// The floor keeps each revoked serial that the CRL in use lists. Any other
+// serial leaves it at New, or at a call of Config, Ready or GetConfigForClient,
+// once floorRetention has passed since the serial's first-seen time, which the
+// state file keeps. Such a call drops serials against the CRL in use when it
+// starts and again against the CRL it then admits, so a serial that it drops
+// first and that the CRL it admits lists is added again, first seen at that
+// call. A call drops such serials before it starts a save, and dropping them
+// starts none.
 type Loader struct {
 	cfg   Config
 	hooks hooks
@@ -89,6 +118,13 @@ type Loader struct {
 	// next fetch is due.
 	fetching  bool
 	nextFetch time.Time
+	// inUse is the CRL last admitted. The floor holds every serial it lists.
+	inUse *revocations
+	// pruned is the CRL in use at the last scan of the floor by prune, and
+	// pruneAt the earliest time at which a serial that pruned does not list
+	// leaves the floor, or zero when no serial is waiting to leave it.
+	pruned  *revocations
+	pruneAt time.Time
 }
 
 // hooks are the clock that the loader reads and the points where its tests
@@ -111,9 +147,18 @@ const (
 	// stateLimit bounds the state file. A state file of stateLimit bytes holds
 	// a floor at both limits whose issuer fingerprints are SHA-256 in hex,
 	// whose serials are positive and whose serials and CRL numbers have at
-	// most 20 octets, 40 hex digits (RFC 5280), with 1 KiB for the node ID, the
-	// time and the JSON around the two maps.
-	stateLimit = floorRevokedLimit*(len(`"/":true,`)+2*sha256.Size+40) + floorNumbersLimit*(len(`"":"",`)+2*sha256.Size+40) + 1<<10
+	// most 20 octets, 40 hex digits (RFC 5280), and whose revoked serials each
+	// have a first-seen time of 19 digits, the most a non-negative int64 has,
+	// with 1 KiB for the node ID, the time and the JSON around the three maps.
+	stateLimit = floorRevokedLimit*(len(`"/":true,`)+len(`"/":,`)+len("9223372036854775807")+2*(2*sha256.Size+40)) + floorNumbersLimit*(len(`"":"",`)+2*sha256.Size+40) + 1<<10
+	// floorRetention is how long a revoked serial that the CRL in use no
+	// longer lists stays in the floor, counted from its first-seen time: the
+	// longest lifetime of a client certificate that the Gatebeam CA issues,
+	// 24 hours, plus an hour.
+	floorRetention = 25 * time.Hour
+	// floorNearLimit is the number of revoked serials, three quarters of
+	// floorRevokedLimit, from which RevocationFloorNearLimit reports the floor.
+	floorNearLimit = floorRevokedLimit / 4 * 3
 	// refreshInterval is how long after the clock reading taken when a CRL
 	// fetch returns the next one is due, and the age at which the time in the
 	// saved floor is saved again.
@@ -158,7 +203,7 @@ func newLoader(c Config, h hooks) (*Loader, error) {
 			}
 		}
 	}
-	l := &Loader{cfg: c, hooks: h, floor: statusFloor{NodeID: c.NodeID, Numbers: map[string]string{}, Revoked: map[string]bool{}}}
+	l := &Loader{cfg: c, hooks: h, floor: statusFloor{NodeID: c.NodeID, Numbers: map[string]string{}, Revoked: map[string]bool{}, FirstSeen: map[string]int64{}}}
 	if len(c.ClientNames) > 0 {
 		if c.CRLFile == "" || c.StateFile == "" || c.NodeID == "" {
 			return nil, ErrUnavailable
@@ -169,8 +214,11 @@ func newLoader(c Config, h hooks) (*Loader, error) {
 			if e != nil || string(minimum) != hex.EncodeToString(h[:]) {
 				return nil, ErrUnavailable
 			}
-			if json.Unmarshal(raw, &l.floor) != nil || l.floor.NodeID != c.NodeID || l.floor.Numbers == nil || l.floor.Revoked == nil {
+			if json.Unmarshal(raw, &l.floor) != nil || l.floor.NodeID != c.NodeID || l.floor.Numbers == nil || l.floor.Revoked == nil || !l.floor.validFirstSeen() {
 				return nil, ErrUnavailable
+			}
+			if l.floor.FirstSeen == nil {
+				l.floor.FirstSeen = map[string]int64{}
 			}
 		} else if !errors.Is(e, os.ErrNotExist) {
 			if _, minimumErr := os.Lstat(c.StateFile + ".minimum"); minimumErr == nil {
@@ -341,8 +389,10 @@ func (l *Loader) awaitSaved(v uint64) error {
 	return nil
 }
 
-// tend starts the fetch and the save that are due at now. l.mu is held.
+// tend prunes the floor and starts the fetch and the save that are due at now.
+// l.mu is held.
 func (l *Loader) tend(now time.Time) {
+	l.prune(now)
 	if l.cfg.FetchCRL != nil && !l.fetching && !now.Before(l.nextFetch) {
 		l.fetching = true
 		go l.fetch()
@@ -719,8 +769,6 @@ type issuedCRL struct {
 	issuer string
 	// number is the CRL number as the floor records it.
 	number string
-	// revoked are the floor's keys for the serials the CRL lists.
-	revoked []string
 }
 
 // revocations is what one parse made of the CRL in use.
@@ -728,19 +776,18 @@ type revocations struct {
 	fetched  bool
 	lists    []issuedCRL
 	byIssuer map[string]*x509.RevocationList
+	// revoked are the floor's keys for the serials that the CRLs list.
+	revoked map[string]bool
 	// err is set when the CRL is refused whatever the time.
 	err error
 	// latest is the latest ThisUpdate and revocation time, and earliest the
 	// earliest NextUpdate.
 	latest, earliest time.Time
-	// admitted is set once the floor holds the CRL's numbers and serials.
-	// Loader.mu guards it.
-	admitted bool
 }
 
 // parseCRLs checks everything about raw that does not depend on the time.
 func parseCRLs(raw []byte, fetched bool, issuers []*x509.Certificate) *revocations {
-	s := &revocations{fetched: fetched, byIssuer: map[string]*x509.RevocationList{}, err: ErrUnavailable}
+	s := &revocations{fetched: fetched, byIssuer: map[string]*x509.RevocationList{}, revoked: map[string]bool{}, err: ErrUnavailable}
 	if raw == nil {
 		return s
 	}
@@ -778,7 +825,7 @@ func parseCRLs(raw []byte, fetched bool, issuers []*x509.Certificate) *revocatio
 			}
 			c := issuedCRL{list: r, issuer: fingerprint(issuer), number: r.Number.Text(16)}
 			for _, entry := range r.RevokedCertificateEntries {
-				c.revoked = append(c.revoked, c.issuer+"/"+entry.SerialNumber.Text(16))
+				s.revoked[c.issuer+"/"+entry.SerialNumber.Text(16)] = true
 				if entry.RevocationTime.After(s.latest) {
 					s.latest = entry.RevocationTime
 				}
@@ -805,33 +852,33 @@ func parseCRLs(raw []byte, fetched bool, issuers []*x509.Certificate) *revocatio
 	return s
 }
 
-// admit checks the CRL in use at now and raises the floor to it. It returns
-// ErrUnavailable when it refuses the CRL or while failed is set. Otherwise,
-// with wait set and a floor in memory that is not saved, it starts a save
-// unless one is in flight, and when the CRL is from the CRL file and raised
-// the floor, it returns once that floor is saved, or ErrUnavailable when the
-// save fails. With wait unset, it starts no save.
+// admit checks the CRL in use at now, raises the floor to it and prunes the
+// floor. It returns ErrUnavailable when it refuses the CRL or while failed is
+// set. Otherwise, with wait set and a floor in memory that is not saved, it
+// starts a save unless one is in flight, and when the CRL is from the CRL file
+// and raised the floor, it returns once that floor is saved, or ErrUnavailable
+// when the save fails. With wait unset, it starts no save.
 func (l *Loader) admit(s *revocations, now time.Time, wait bool) error {
 	if s.err != nil || s.latest.After(now) || !now.Before(s.earliest) {
 		return ErrUnavailable
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	numbers, revoked, e := l.merge(s)
+	numbers, revoked, firstSeen, e := l.merge(s, now)
 	if e != nil {
 		return e
 	}
-	s.admitted = true
-	l.crls = s.byIssuer
+	l.crls, l.inUse = s.byIssuer, s
 	if numbers != nil || revoked != nil {
 		if numbers != nil {
 			l.floor.Numbers = numbers
 		}
 		if revoked != nil {
-			l.floor.Revoked = revoked
+			l.floor.Revoked, l.floor.FirstSeen = revoked, firstSeen
 		}
 		l.version++
 	}
+	l.prune(now)
 	if l.failed {
 		return ErrUnavailable
 	}
@@ -847,10 +894,11 @@ func (l *Loader) admit(s *revocations, now time.Time, wait bool) error {
 	return l.awaitSaved(l.version)
 }
 
-// merge returns the floor's numbers and revocations with those of s added, or
-// nil for each that s leaves as it is. It refuses a CRL numbered below the
+// merge returns the floor's numbers, and its revocations and their first-seen
+// times, with those of s added, or nil for each that s leaves as it is. A
+// serial it adds is first seen at now. It refuses a CRL numbered below the
 // floor. l.mu is held.
-func (l *Loader) merge(s *revocations) (map[string]string, map[string]bool, error) {
+func (l *Loader) merge(s *revocations, now time.Time) (map[string]string, map[string]bool, map[string]int64, error) {
 	var numbers map[string]string
 	for _, c := range s.lists {
 		current := l.floor.Numbers[c.issuer]
@@ -863,7 +911,7 @@ func (l *Loader) merge(s *revocations) (map[string]string, map[string]bool, erro
 		if current != "" {
 			n, ok := new(big.Int).SetString(current, 16)
 			if !ok || c.list.Number.Cmp(n) < 0 {
-				return nil, nil, ErrUnavailable
+				return nil, nil, nil, ErrUnavailable
 			}
 		}
 		if numbers == nil {
@@ -872,20 +920,64 @@ func (l *Loader) merge(s *revocations) (map[string]string, map[string]bool, erro
 		numbers[c.issuer] = c.number
 	}
 	var revoked map[string]bool
-	if !s.admitted {
-		for _, c := range s.lists {
-			for _, key := range c.revoked {
-				if l.floor.Revoked[key] || revoked[key] {
-					continue
-				}
-				if revoked == nil {
-					revoked = maps.Clone(l.floor.Revoked)
-				}
-				revoked[key] = true
+	var firstSeen map[string]int64
+	if s != l.inUse {
+		for key := range s.revoked {
+			if l.floor.Revoked[key] {
+				continue
 			}
+			if revoked == nil {
+				revoked, firstSeen = maps.Clone(l.floor.Revoked), maps.Clone(l.floor.FirstSeen)
+			}
+			revoked[key], firstSeen[key] = true, firstSeenAt(now)
 		}
 	}
-	return numbers, revoked, nil
+	return numbers, revoked, firstSeen, nil
+}
+
+// prune drops from the floor each revoked serial that the CRL in use does not
+// list and whose first-seen time is floorRetention or more before now. First
+// it gives each serial without a first-seen time the time now. It reads the
+// whole floor only when the CRL in use is not the one it last read the floor
+// for, or when pruneAt has come. Like merge, it replaces the floor's maps
+// rather than changing them, and it leaves version as it is, so that the next
+// save that starts saves the pruned floor. l.mu is held.
+func (l *Loader) prune(now time.Time) {
+	s := l.inUse
+	if s == nil || (s == l.pruned && (l.pruneAt.IsZero() || now.Before(l.pruneAt))) {
+		return
+	}
+	revoked, firstSeen := l.floor.Revoked, l.floor.FirstSeen
+	cloned := false
+	clone := func() {
+		if !cloned {
+			revoked, firstSeen, cloned = maps.Clone(revoked), maps.Clone(firstSeen), true
+		}
+	}
+	var next time.Time
+	for key := range l.floor.Revoked {
+		seen, ok := l.floor.FirstSeen[key]
+		if !ok {
+			clone()
+			seen = firstSeenAt(now)
+			firstSeen[key] = seen
+		}
+		if s.revoked[key] {
+			continue
+		}
+		due := time.Unix(0, seen).Add(floorRetention)
+		if now.Before(due) {
+			if next.IsZero() || due.Before(next) {
+				next = due
+			}
+			continue
+		}
+		clone()
+		delete(revoked, key)
+		delete(firstSeen, key)
+	}
+	l.floor.Revoked, l.floor.FirstSeen = revoked, firstSeen
+	l.pruned, l.pruneAt = s, next
 }
 
 // check reads the clock, starts the fetch and the save that are due, and
@@ -983,3 +1075,13 @@ func (l *Loader) TLSConfig() *tls.Config {
 	return &tls.Config{MinVersion: tls.VersionTLS12, SessionTicketsDisabled: true, GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return l.Config() }}
 }
 func (l *Loader) Ready() error { _, e := l.Config(); return e }
+
+// RevocationFloorNearLimit reports whether the floor in memory holds
+// floorNearLimit (49,152) revoked serials or more, as New or the last call of
+// Config, Ready or TLSConfig's GetConfigForClient left it. The floor in memory
+// can hold more than a saved floor may (floorRevokedLimit).
+func (l *Loader) RevocationFloorNearLimit() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.floor.Revoked) >= floorNearLimit
+}
