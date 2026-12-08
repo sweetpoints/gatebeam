@@ -2,12 +2,23 @@
 # Run real-PostgreSQL integration batches.
 #   scripts/check-db.sh [PACKAGE ...] [go test flags]
 #   scripts/check-db.sh --multinode-binary BINARY SCENARIO ...
-#   scripts/check-db.sh --start-shared | --stop-shared
+#   scripts/check-db.sh --start-shared
+#   scripts/check-db.sh --stop-shared [--force]
 # A batch owns a fresh fixture container unless the shared fixture is running.
 # Started once with --start-shared, that server serves batches from every
-# checkout and worktree on this machine until --stop-shared; each batch gets
-# a database of its own on it. Multinode runs and GATEBEAM_TEST_DB=owned
-# always use an owned fixture.
+# checkout and worktree on this machine until --stop-shared removes it; each
+# batch gets a database of its own on it. Before removing a running server,
+# on any image pin, --stop-shared asks it for its batch-named databases
+# (gatebeam_<epoch>_<pid>_<8 hex>) and its client connections other than the
+# query's own. While either exists, it removes nothing, lists each such
+# database with its client connections and, when its name gives a past
+# creation time, its age, prints the count of other client connections, and
+# exits 1. It also removes nothing and exits 1 when the query fails, takes
+# over 15 seconds, or answers in a form it does not read. A batch that has
+# found the server running but not yet created its database, or that finds it
+# running after the query, is not seen. --force skips the query, and a stopped
+# server is removed without the query.
+# Multinode runs and GATEBEAM_TEST_DB=owned always use an owned fixture.
 # Some packages need fixtures beyond PostgreSQL and run in acceptance only
 # through another stage script. Before running a package here, find its stage
 # in scripts/acceptance_stages.py (./internal/composition: in full through
@@ -26,6 +37,8 @@ case "${GATEBEAM_TEST_DB:-}" in
 esac
 image=postgres:18.6@sha256:979bccfde35445db618c65107d27d08c6c21339d8dc3ad4c830c6633947be0e4
 shared=gatebeam-test-db
+# Every message that points to --stop-shared ends with this.
+force_hint='scripts/check-db.sh --stop-shared --force removes it regardless'
 # A signal stops the script after the current command; cleanup runs once,
 # from the EXIT trap, and the exit status reports the signal.
 trap 'exit 129' HUP
@@ -60,11 +73,65 @@ ready() {
   exit 1
  ' -- "$1"
 }
+digits() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
+cannot_tell() {
+ echo "Could not tell whether a batch uses the shared test database $shared; nothing was changed. $force_hint" >&2
+ exit 1
+}
+# On the shared server, a batch creates its database after its readiness check
+# and before go test compiles anything, and drops it from its EXIT trap, so
+# between the two its database, not a connection, marks it. The pattern matches
+# the names that batches give their databases below (database="gatebeam_...).
+refuse_while_shared_in_use() {
+ in_use_sql="SELECT 'database', d.datname, count(a.pid) FROM pg_database d
+  LEFT JOIN pg_stat_activity a ON a.datid = d.oid AND a.backend_type = 'client backend'
+  WHERE d.datname ~ '^gatebeam_[0-9]+_[0-9]+_[0-9a-f]{8}\$' GROUP BY d.datname
+  UNION ALL SELECT 'clients', '', count(*) FROM pg_stat_activity
+  WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()"
+ answer=$(bounded 15 docker exec "$shared" psql -U postgres -d gatebeam -v ON_ERROR_STOP=1 -qAt -c "$in_use_sql") || cannot_tell
+ now=$(date +%s)
+ listing=
+ clients=
+ # The answer is read only when each line is database|gatebeam_<epoch>_...|<n>
+ # or clients||<n>, with digits for each <epoch> and <n>, and exactly one
+ # clients line. Any other answer, an empty one included, removes nothing.
+ while IFS='|' read -r kind datname count; do
+  digits "$count" || cannot_tell
+  case "$kind" in
+   database)
+    epoch=${datname#gatebeam_}
+    epoch=${epoch%%_*}
+    case "$datname" in "gatebeam_${epoch}_"?*) ;; *) cannot_tell ;; esac
+    digits "$epoch" || cannot_tell
+    # Leading zeros would make sh arithmetic read the field as octal, and
+    # past ten digits it can overflow.
+    while [ "${epoch#0}" != "$epoch" ]; do epoch=${epoch#0}; done
+    created='its name gives no past creation time'
+    if [ "${#epoch}" -le 10 ] && [ "${epoch:-0}" -le "$now" ]; then
+     age=$((now - ${epoch:-0}))
+     created=$(printf 'created %dh%02dm ago' $((age / 3600)) $((age % 3600 / 60)))
+    fi
+    listing="$listing Batch database $datname: $created, client connections: $count
+" ;;
+   clients)
+    [ -z "$datname" ] && [ -z "$clients" ] || cannot_tell
+    clients=$count ;;
+   *) cannot_tell ;;
+  esac
+ done <<EOF
+$answer
+EOF
+ [ -n "$clients" ] || cannot_tell
+ if [ -n "$listing" ] || [ "$clients" != 0 ]; then
+  printf '%s\n%s%s\n%s\n' "Shared test database $shared may be in use; nothing was changed." "$listing" " Client connections other than this check's: $clients" "A batch database without connections may belong to a batch that is still running, or be left over from a batch that ended without dropping it. Run scripts/check-db.sh --stop-shared again once the server has no batch database and no other client; $force_hint" >&2
+  exit 1
+ fi
+}
 case "${1:-}" in
  --start-shared)
   case "$(shared_state)" in
    running) echo "Shared test database $shared is already running" >&2; exit 0 ;;
-   outdated) echo "Shared test database $shared runs another image pin and may be serving another checkout; leaving it alone. Once no batch uses it, run scripts/check-db.sh --stop-shared" >&2; exit 1 ;;
+   outdated) echo "Shared test database $shared runs another image pin and may be serving another checkout; leaving it alone. Once no batch uses it, run scripts/check-db.sh --stop-shared, which refuses while the server may be in use; $force_hint" >&2; exit 1 ;;
    foreign) echo "A container named $shared exists without the gatebeam.test-db=shared label; leaving it alone" >&2; exit 1 ;;
    unknown) echo "Docker did not say whether $shared exists; nothing was changed" >&2; exit 1 ;;
    stopped) bounded 15 docker rm -fv "$shared" >/dev/null ;;
@@ -81,15 +148,19 @@ case "${1:-}" in
    exit 1
   fi
   trap - EXIT
-  echo "Shared test database $shared is ready; check-db.sh batches in every checkout now use it. Stop it with scripts/check-db.sh --stop-shared" >&2
+  echo "Shared test database $shared is ready; check-db.sh batches in every checkout now use it. Stop it with scripts/check-db.sh --stop-shared, which refuses while it may be in use; $force_hint" >&2
   exit 0 ;;
  --stop-shared)
-  case "$(shared_state)" in
-   absent) echo "No shared test database to stop" >&2 ;;
+  state=$(shared_state)
+  case "$state" in
+   absent) echo "No shared test database to stop" >&2; exit 0 ;;
    foreign) echo "A container named $shared exists without the gatebeam.test-db=shared label; leaving it alone" >&2; exit 1 ;;
    unknown) echo "Docker did not say whether $shared exists; nothing was changed" >&2; exit 1 ;;
-   *) bounded 15 docker rm -fv "$shared" >/dev/null; echo "Stopped the shared test database $shared" >&2 ;;
   esac
+  # A stopped server serves no batch.
+  if [ "$state" != stopped ] && [ "${2:-}" != --force ]; then refuse_while_shared_in_use; fi
+  bounded 15 docker rm -fv "$shared" >/dev/null
+  echo "Stopped the shared test database $shared" >&2
   exit 0 ;;
 esac
 owned=1
@@ -98,7 +169,7 @@ owned=1
 if [ "${1:-}" != --multinode-binary ] && [ "${GATEBEAM_TEST_DB:-}" != owned ]; then
  case "$(shared_state)" in
   running) owned=0 ;;
-  outdated|stopped) echo "Shared test database $shared is stopped or runs another image pin; using an owned fixture. Once no batch uses it, recreate it with scripts/check-db.sh --stop-shared && scripts/check-db.sh --start-shared" >&2 ;;
+  outdated|stopped) echo "Shared test database $shared is stopped or runs another image pin; using an owned fixture. Once no batch uses it, recreate it with scripts/check-db.sh --stop-shared && scripts/check-db.sh --start-shared; --stop-shared refuses while a running server may be in use, and $force_hint" >&2 ;;
   unknown) echo "Docker did not say whether the shared test database $shared runs; using an owned fixture" >&2 ;;
  esac
 fi
