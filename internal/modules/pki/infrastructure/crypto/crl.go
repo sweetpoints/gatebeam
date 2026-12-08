@@ -67,8 +67,10 @@ func (r RootCRLReader) ReadRootCRL(ctx context.Context) ([]byte, error) {
 	return der, nil
 }
 
-// CheckIssuer is a startup safety check, separate from publishing a correctly
-// signed root CRL (which must still be available when it revokes this issuer).
+// CheckIssuer reads the root CRL as ReadRootCRL does, and refuses one that
+// lists issuer, or that lists any certificate when issuer is nil. It is
+// separate from publishing a correctly signed root CRL, which must still be
+// available when it revokes this issuer.
 func (r RootCRLReader) CheckIssuer(ctx context.Context, issuer *x509.Certificate) error {
 	der, e := r.ReadRootCRL(ctx)
 	if e != nil {

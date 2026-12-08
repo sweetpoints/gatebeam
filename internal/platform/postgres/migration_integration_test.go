@@ -50,7 +50,7 @@ func TestSchemaMigrationWithoutRoleAdministration(t *testing.T) {
 			(SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = 'certificates_http_challenges'::regclass),
 			(SELECT rolcreaterole FROM pg_roles WHERE rolname = session_user)
 	`).Scan(&version, &enforced, &canCreateRoles)
-	if err != nil || version != 31 || !enforced || canCreateRoles {
+	if err != nil || version != 32 || !enforced || canCreateRoles {
 		t.Fatalf("schema migration: version=%d challenge policy enforced=%t role management=%t err=%v", version, enforced, canCreateRoles, err)
 	}
 }
@@ -78,8 +78,8 @@ func TestSchema27UpgradePreservesDataAndInstallsChallengePolicy(t *testing.T) {
 	if err := postgres.Migrate(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.QueryRow(ctx, schemaStatus).Scan(&version, &hasPolicy); err != nil || version != 31 || !hasPolicy {
-		t.Fatalf("expected schema 31 with challenge policy: version=%d policy=%t err=%v", version, hasPolicy, err)
+	if err := p.QueryRow(ctx, schemaStatus).Scan(&version, &hasPolicy); err != nil || version != 32 || !hasPolicy {
+		t.Fatalf("expected schema 32 with challenge policy: version=%d policy=%t err=%v", version, hasPolicy, err)
 	}
 	var revision int64
 	var state, status string
@@ -123,7 +123,7 @@ func TestConcurrentMigratorsSerialize(t *testing.T) {
 		}
 	}
 	var n int
-	if err := p.QueryRow(t.Context(), "SELECT count(*) FROM goose_db_version WHERE version_id=31 AND is_applied").Scan(&n); err != nil || n != 1 {
+	if err := p.QueryRow(t.Context(), "SELECT count(*) FROM goose_db_version WHERE version_id=32 AND is_applied").Scan(&n); err != nil || n != 1 {
 		t.Fatalf("concurrent migration history count=%d err=%v", n, err)
 	}
 }

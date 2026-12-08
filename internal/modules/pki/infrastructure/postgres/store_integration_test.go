@@ -123,7 +123,8 @@ func newCARoleFixture(t *testing.T) *caRoleFixture {
 	f.exec(t, "GRANT INSERT ON pki_serial_reservations TO "+f.role)
 	f.exec(t, "GRANT SELECT ON pki_restore_quarantine TO "+f.role)
 	f.exec(t, "GRANT SELECT,INSERT ON pki_revocations,pki_status_certificates,pki_crl_versions TO "+f.role)
-	f.exec(t, "GRANT UPDATE(number) ON pki_crl_versions TO "+f.role)
+	f.exec(t, "GRANT UPDATE(number,crl,crl_number,crl_this_update,crl_next_update,crl_revocations) ON pki_crl_versions TO "+f.role)
+	f.exec(t, "GRANT SELECT ON pki_revocation_counts TO "+f.role)
 	f.exec(t, "GRANT SELECT,INSERT ON pki_root_crl_state TO "+f.role)
 	f.exec(t, "GRANT UPDATE(number,der,revoked_serials) ON pki_root_crl_state TO "+f.role)
 	f.exec(t, "GRANT SELECT,INSERT ON pki_orders,pki_certificates TO "+f.role)
@@ -176,5 +177,23 @@ func TestCAIssuanceRequiresDeleteOnOrders(t *testing.T) {
 	f.exec(t, "REVOKE DELETE ON pki_orders FROM "+f.role)
 	if err := CheckCARole(f.ctx, f.login); err == nil {
 		t.Fatal("CA accepted a login without DELETE on pki_orders")
+	}
+}
+func TestCARoleRequiresTheStoredCRLPrivileges(t *testing.T) {
+	for _, revoke := range []string{
+		"SELECT ON pki_revocation_counts",
+		"UPDATE(crl) ON pki_crl_versions",
+		"UPDATE(crl_number) ON pki_crl_versions",
+		"UPDATE(crl_this_update) ON pki_crl_versions",
+		"UPDATE(crl_next_update) ON pki_crl_versions",
+		"UPDATE(crl_revocations) ON pki_crl_versions",
+	} {
+		t.Run(revoke, func(t *testing.T) {
+			f := newCARoleFixture(t)
+			f.exec(t, "REVOKE "+revoke+" FROM "+f.role)
+			if err := CheckCARole(f.ctx, f.login); err == nil {
+				t.Fatalf("CA accepted a login without %s", revoke)
+			}
+		})
 	}
 }

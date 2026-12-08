@@ -5,6 +5,9 @@ package recovery
 // Schema23 adds jobs.target_node_id/target_node_epoch to the existing jobs row.
 // Schema22 adds pki_issuers.key_fingerprint to its owner row. pki_leaf_status
 // is a derived view rebuilt by migration, never snapshot data or archive SQL.
+// Schema32 adds each issuer's stored CRL to its pki_crl_versions row.
+// pki_revocation_counts is derived from pki_revocations by a trigger, which
+// rebuilds it as restore inserts the revocations; it is never snapshot data.
 var tables = []string{
 	"jobs",
 	"job_attempts",

@@ -71,11 +71,13 @@ func runCA(ctx context.Context, cfg bootstrap.Config) error {
 	if e = pki.RegisterIssuer(startup, db, issuer); e != nil {
 		return errors.New("CA issuer registration failed")
 	}
-	if e = server.RegisterStatus(startup, db); e != nil {
-		return e
-	}
-	// Validate offline status before exposing either protocol listener.
-	if e = (pkicrypto.RootCRLReader{Root: issuer.Chain[0], Path: cfg.CARootCRLFile}).CheckIssuer(ctx, issuer.Certificate); e != nil {
+	// RegisterStatus accepts the root CRL file before either protocol listener
+	// opens, and has it checked every second while the role runs. A root CRL
+	// that lists the intermediate does not stop the role: status keeps
+	// serving it and ACME issuance answers 503.
+	checking, stopChecking := context.WithCancel(ctx)
+	defer stopChecking()
+	if e = server.RegisterStatus(checking, db); e != nil {
 		return e
 	}
 	loader, e := tlsidentity.New(tlsidentity.Config{RenewedCertificateFile: privateTLSOutput(cfg), CertificateFile: cfg.CATLSCertificateFile, KeyFile: cfg.CATLSKeyFile, TrustFile: cfg.CARootFile, ServerName: cfg.CAHostname})
@@ -109,7 +111,8 @@ func runCA(ctx context.Context, cfg bootstrap.Config) error {
 		if e := verifyRoleHistory(c, cfg, db); e != nil {
 			return e
 		}
-		return (pkicrypto.RootCRLReader{Root: issuer.Chain[0], Path: cfg.CARootCRLFile}).CheckIssuer(c, issuer.Certificate)
+		_, e := (pkicrypto.RootCRLReader{Root: issuer.Chain[0], Path: cfg.CARootCRLFile}).ReadRootCRL(c)
+		return e
 	})
 	srv, statusSrv := makeServer(roleAdmission(ctx, lifecycle.ACME, server)), makeServer(roleAdmission(ctx, lifecycle.Status, server.StatusHandler()))
 	srv.BaseContext = func(net.Listener) context.Context { return ctx }

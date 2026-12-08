@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-const CurrentSchema int64 = 31
+const CurrentSchema int64 = 32
 
 type Contract struct {
 	Version int64
@@ -32,7 +32,7 @@ var addedTables = map[string]int64{
 // contract change and cannot silently authorize arbitrary backup input.
 func SchemaContract(version int64) (Contract, error) {
 	switch version {
-	case 22, 23, 24, 25, 26, 27, 28, 29, 30, CurrentSchema:
+	case 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, CurrentSchema:
 	default:
 		return Contract{}, ErrRecovery
 	}
@@ -76,7 +76,7 @@ func RestoreCompatibility(source, target int64) error {
 	return nil
 }
 func contractByDigest(digest string) (Contract, error) {
-	for _, v := range []int64{22, 23, 24, 25, 26, 27, 28, 29, 30, CurrentSchema} {
+	for _, v := range []int64{22, 23, 24, 25, 26, 27, 28, 29, 30, 31, CurrentSchema} {
 		c, e := SchemaContract(v)
 		if e == nil && c.Digest == digest {
 			return c, nil
@@ -115,6 +115,11 @@ func normalizeArchive(a application.Archive) (application.Archive, error) {
 			case "observability_queries":
 				defaults["coverage"] = json.RawMessage(`""`)
 				defaults["truncated"] = json.RawMessage(`false`)
+			}
+		}
+		if source.Version < 32 && table == "pki_crl_versions" {
+			for _, field := range []string{"crl", "crl_number", "crl_this_update", "crl_next_update", "crl_revocations"} {
+				defaults[field] = json.RawMessage(`null`)
 			}
 		}
 		if len(defaults) == 0 {

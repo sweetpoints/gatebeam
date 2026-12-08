@@ -30,8 +30,13 @@ type PkiCertificate struct {
 }
 
 type PkiCrlVersion struct {
-	IssuerID string
-	Number   int64
+	IssuerID       string
+	Number         int64
+	Crl            []byte
+	CrlNumber      pgtype.Int8
+	CrlThisUpdate  pgtype.Timestamptz
+	CrlNextUpdate  pgtype.Timestamptz
+	CrlRevocations pgtype.Int8
 }
 
 type PkiEab struct {
@@ -89,6 +94,11 @@ type PkiRevocation struct {
 	Serial    string
 	Reason    int32
 	RevokedAt pgtype.Timestamptz
+}
+
+type PkiRevocationCount struct {
+	IssuerID    string
+	Revocations int64
 }
 
 type PkiRootCrlState struct {

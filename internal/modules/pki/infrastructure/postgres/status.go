@@ -3,6 +3,7 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"errors"
 	acme "gatebeam/internal/modules/pki/application/acme"
 	"gatebeam/internal/modules/pki/application/status"
@@ -54,13 +55,27 @@ func (*Store) Revoke(sc transaction.Scope, issuer domain.IssuerID, r domain.Revo
 		return e
 	})
 }
-func (*Store) CRLSnapshot(sc transaction.Scope, issuer domain.IssuerID) (int64, []domain.Revocation, error) {
-	var number int64
+func (*Store) CRLState(sc transaction.Scope, issuer domain.IssuerID) (status.CRLState, error) {
+	var out status.CRLState
+	e := use(sc, func(c context.Context, q *dbgen.Queries) error {
+		v, e := q.StoredCRL(c, string(issuer))
+		if e != nil {
+			return e
+		}
+		out.Counter, out.Revocations = v.Number.Int64, v.Revocations
+		if v.Crl != nil {
+			out.Stored = status.StoredCRL{DER: v.Crl, Number: v.CrlNumber.Int64, ThisUpdate: v.CrlThisUpdate.Time, NextUpdate: v.CrlNextUpdate.Time, Revocations: v.CrlRevocations.Int64}
+		}
+		return nil
+	})
+	return out, e
+}
+func (*Store) CRLRevocations(sc transaction.Scope, issuer domain.IssuerID) (int64, []domain.Revocation, error) {
+	var count int64
 	var out []domain.Revocation
 	e := use(sc, func(c context.Context, q *dbgen.Queries) error {
 		var e error
-		number, e = q.NextCRLNumber(c, string(issuer))
-		if e != nil {
+		if count, e = q.RevocationCount(c, string(issuer)); e != nil {
 			return e
 		}
 		rows, e := q.ListRevocations(c, string(issuer))
@@ -72,27 +87,73 @@ func (*Store) CRLSnapshot(sc transaction.Scope, issuer domain.IssuerID) (int64, 
 		}
 		return nil
 	})
-	return number, out, e
+	return count, out, e
 }
+
+var errCRLNumber = errors.New("CRL does not carry the next CRL number")
+
+func (*Store) StoreCRL(sc transaction.Scope, issuer domain.IssuerID, counter int64, der []byte, revocations int64) (bool, error) {
+	crl, e := x509.ParseRevocationList(der)
+	if e != nil {
+		return false, e
+	}
+	if crl.Number == nil || !crl.Number.IsInt64() || crl.Number.Int64() != counter+1 {
+		return false, errCRLNumber
+	}
+	thisUpdate := pgtype.Timestamptz{Time: crl.ThisUpdate, Valid: true}
+	nextUpdate := pgtype.Timestamptz{Time: crl.NextUpdate, Valid: true}
+	count := pgtype.Int8{Int64: revocations, Valid: true}
+	var n int64
+	e = use(sc, func(c context.Context, q *dbgen.Queries) error {
+		var e error
+		if counter == 0 {
+			n, e = q.StoreFirstCRL(c, dbgen.StoreFirstCRLParams{IssuerID: string(issuer), Crl: der, CrlThisUpdate: thisUpdate, CrlNextUpdate: nextUpdate, CrlRevocations: count})
+		} else {
+			n, e = q.StoreNextCRL(c, dbgen.StoreNextCRLParams{IssuerID: string(issuer), Number: counter, Crl: der, CrlThisUpdate: thisUpdate, CrlNextUpdate: nextUpdate, CrlRevocations: count})
+		}
+		return e
+	})
+	return n == 1, e
+}
+
+// ResponderLockKey is the key of the advisory lock that ReserveResponder
+// takes for a responder whose registration is missing.
+func ResponderLockKey(issuer domain.IssuerID, serial domain.Serial) string {
+	return "gatebeam/pki/responder/" + string(issuer) + "/" + string(serial)
+}
+
+// ReserveResponder reads the responder's registration without a lock. A row
+// with the same DER needs nothing more, and a row with other DER is refused.
+// Only when the row is missing does it take the responder's advisory lock,
+// read the row again, and, only if it is still missing, reserve the serial
+// and insert the row.
 func (s *Store) ReserveResponder(sc transaction.Scope, issuer domain.IssuerID, serial domain.Serial, der []byte) error {
 	return use(sc, func(c context.Context, q *dbgen.Queries) error {
+		registered := func() (bool, error) {
+			existing, e := q.ReadResponder(c, dbgen.ReadResponderParams{IssuerID: string(issuer), Serial: string(serial)})
+			if errors.Is(e, pgx.ErrNoRows) {
+				return false, nil
+			}
+			if e != nil {
+				return false, e
+			}
+			if !bytes.Equal(existing, der) {
+				return false, status.ErrDenied
+			}
+			return true, nil
+		}
+		if ok, e := registered(); ok || e != nil {
+			return e
+		}
 		// Serial-specific advisory lock makes registering one shared delegated cert
 		// idempotent across concurrent requests without accepting a leaf collision.
-		if e := q.LockPrincipalID(c, "gatebeam/pki/responder/"+string(issuer)+"/"+string(serial)); e != nil {
+		if e := q.LockPrincipalID(c, ResponderLockKey(issuer, serial)); e != nil {
 			return e
 		}
-		existing, e := q.ReadResponder(c, dbgen.ReadResponderParams{IssuerID: string(issuer), Serial: string(serial)})
-		if e == nil {
-			if !bytes.Equal(existing, der) {
-				return status.ErrDenied
-			}
-			return nil
-		}
-		// ReadResponder missing is handled without aborting PostgreSQL's transaction.
-		if !errors.Is(e, pgx.ErrNoRows) {
+		if ok, e := registered(); ok || e != nil {
 			return e
 		}
-		if e = q.ReserveSerial(c, dbgen.ReserveSerialParams{IssuerID: string(issuer), Serial: string(serial)}); e != nil {
+		if e := q.ReserveSerial(c, dbgen.ReserveSerialParams{IssuerID: string(issuer), Serial: string(serial)}); e != nil {
 			return e
 		}
 		return q.InsertResponder(c, dbgen.InsertResponderParams{IssuerID: string(issuer), Serial: string(serial), CertificateDer: der})

@@ -41,7 +41,7 @@ sql:
         out: internal/modules/deployment/infrastructure/postgres/dbgen
         sql_package: pgx/v5
   - engine: postgresql
-    schema: [db/migrations/00008_pki.sql, db/migrations/00009_pki_accounts.sql, db/migrations/00010_pki_orders.sql, db/migrations/00011_pki_status.sql]
+    schema: [db/migrations/00008_pki.sql, db/migrations/00009_pki_accounts.sql, db/migrations/00010_pki_orders.sql, db/migrations/00011_pki_status.sql, db/migrations/00032_pki_stored_crl.sql]
     queries: internal/modules/pki/infrastructure/postgres/queries
     gen:
       go:
