@@ -50,6 +50,12 @@ func (s *Server) StatusHandler() http.Handler { return s.status }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.handler.ServeHTTP(w, r) }
 func NewServer(cfg Config, db *pgxpool.Pool, issuer pkicrypto.Issuer) (*Server, error) {
+	return newServer(cfg, db, issuer, nil)
+}
+
+// newServer is NewServer with the services of the status handler passed
+// through wrap first, when wrap is not nil.
+func newServer(cfg Config, db *pgxpool.Pool, issuer pkicrypto.Issuer, wrap func(statusServices) statusServices) (*Server, error) {
 	if db == nil {
 		return nil, errors.New("CA database required")
 	}
@@ -96,11 +102,16 @@ func NewServer(cfg Config, db *pgxpool.Pool, issuer pkicrypto.Issuer) (*Server, 
 	protocol.SetRevocations(statusService)
 	mux := http.NewServeMux()
 	rootService := statusapp.NewRoot(tx, repo, root)
-	ocspHandler := ocsptransport.New(statusapp.Responders{Leaf: statusService, Root: rootService})
+	services := statusServices{ocsp: statusapp.Responders{Leaf: statusService, Root: rootService}, crl: statusService, rootCRL: rootService}
+	if wrap != nil {
+		services = wrap(services)
+	}
+	slots := newStatusCap(db.Config().MaxConns)
+	ocspHandler := ocsptransport.New(cappedOCSP{slots, services.ocsp})
 	mux.Handle("/ocsp", ocspHandler)
 	mux.Handle("/ocsp/", ocspHandler)
-	mux.Handle("/crl/", crltransport.New(statusService))
-	mux.Handle("/crl/root.der", crltransport.NewRoot(rootService))
+	mux.Handle("/crl/", crltransport.New(cappedCRL{slots, services.crl}))
+	mux.Handle("/crl/root.der", crltransport.NewRoot(cappedRootCRL{slots, services.rootCRL}))
 	return &Server{handler: httptransport.NewServerWithACME(protocol), status: mux, root: root, rootService: rootService}, nil
 }
 func ImportOffline(ctx context.Context, c application.ImportCommand) error {
