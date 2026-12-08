@@ -163,6 +163,9 @@ func (s *Service) CreateSite(ctx context.Context, a ActorRef, in CreateSite) (do
 		if e = s.repo.ValidateSite(in.Config); e != nil {
 			return e
 		}
+		if e = s.requireReferenced(sc, a, g, siteReferences(in.Config)); e != nil {
+			return e
+		}
 		if e = refsValid(g, in.Config); e != nil {
 			return e
 		}
@@ -205,6 +208,9 @@ func (s *Service) SaveDraft(ctx context.Context, a ActorRef, in Draft, expected 
 			return e
 		}
 		if e = s.repo.ValidateSite(in.Config); e != nil {
+			return e
+		}
+		if e = s.requireReferenced(sc, a, g, siteReferences(in.Config)); e != nil {
 			return e
 		}
 		if e = refsValid(g, in.Config); e != nil {
@@ -409,6 +415,70 @@ func (s *Service) AffectedSitesWithin(sc transaction.Scope, id string) ([]string
 	}
 	return affected(g, id), nil
 }
+
+// addedReferences returns the IDs in next that none of the current lists holds.
+func addedReferences(next []string, current ...[]string) []string {
+	held := map[string]bool{}
+	for _, ids := range current {
+		for _, id := range ids {
+			held[id] = true
+		}
+	}
+	out := []string{}
+	for _, id := range next {
+		if !held[id] {
+			out = append(out, id)
+		}
+	}
+	return unique(out)
+}
+func materialIDs(refs []domain.MaterialRef) []string {
+	out := []string{}
+	for _, r := range refs {
+		out = append(out, r.ID)
+	}
+	return out
+}
+func siteReferences(c domain.SiteConfig) []string {
+	out := []string{}
+	for _, r := range c.TargetRefs() {
+		out = append(out, r.ID)
+	}
+	return append(out, materialIDs(c.Materials())...)
+}
+
+// requireReferenced requires manage when ids holds a target or material that
+// no live site references in g. A resource that a live site references needs
+// no further authority here.
+func (s *Service) requireReferenced(sc transaction.Scope, a ActorRef, g Graph, ids []string) error {
+	for _, id := range unique(ids) {
+		if len(affected(g, id)) == 0 {
+			return s.require(sc, a, "manage", nil)
+		}
+	}
+	return nil
+}
+
+// requireTargetMaterials authorizes the trust and client certificate
+// references that cfg adds to target id. A material ID that neither the
+// target's draft nor its published config holds needs edit on every site that
+// references the material in g, or manage when no live site does. A new
+// revision of a material ID the target holds adds no reference.
+func (s *Service) requireTargetMaterials(sc transaction.Scope, a ActorRef, g Graph, id string, cfg domain.TargetConfig) error {
+	current := [][]string{}
+	if old, e := target(g, id); e == nil {
+		current = append(current, materialIDs(old.Config.Materials()))
+		if old.Published != nil {
+			current = append(current, materialIDs(old.Published.Materials()))
+		}
+	}
+	for _, m := range addedReferences(materialIDs(cfg.Materials()), current...) {
+		if e := s.require(sc, a, "edit", affected(g, m)); e != nil {
+			return e
+		}
+	}
+	return nil
+}
 func (s *Service) SaveTarget(ctx context.Context, a ActorRef, in domain.TargetGroup, expected int64) (domain.TargetGroup, error) {
 	var out domain.TargetGroup
 	if expected < 0 {
@@ -452,6 +522,11 @@ func (s *Service) SaveTarget(ctx context.Context, a ActorRef, in domain.TargetGr
 		}
 		if e = s.repo.ValidateTarget(in.Config); e != nil {
 			return e
+		}
+		if expected > 0 {
+			if e = s.requireTargetMaterials(sc, a, g, in.ID, in.Config); e != nil {
+				return e
+			}
 		}
 		if expected == 0 {
 			in.Published = nil

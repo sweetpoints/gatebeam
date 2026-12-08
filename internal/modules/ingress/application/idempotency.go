@@ -190,7 +190,16 @@ func (s *Service) authorizeMutation(sc transaction.Scope, a ActorRef, m Mutation
 		return s.require(sc, a, "edit", []string{m.ResourceID})
 	case "site.delete":
 		return s.require(sc, a, "edit", []string{m.ResourceID})
-	case "target.save", "target.delete":
+	case "target.save":
+		if e := s.require(sc, a, "edit", affected(g, m.ResourceID)); e != nil {
+			return e
+		}
+		if m.ResourceID == "" {
+			return nil
+		}
+		// A replay never reaches SaveTarget, so it checks the added materials here.
+		return s.requireTargetMaterials(sc, a, g, m.ResourceID, *m.Target)
+	case "target.delete":
 		return s.require(sc, a, "edit", affected(g, m.ResourceID))
 	default:
 		return s.require(sc, a, "manage", nil)
