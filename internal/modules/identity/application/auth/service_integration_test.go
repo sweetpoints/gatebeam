@@ -35,6 +35,12 @@ import (
 
 func fixture(t *testing.T, writers ...auth.Audit) (*auth.Service, *time.Time, *pgxpool.Pool) {
 	t.Helper()
+	return fixtureWithPassword(t, password.New(), writers...)
+}
+
+// fixtureWithPassword builds the service as fixture does, with pw as its Password port.
+func fixtureWithPassword(t *testing.T, pw auth.Password, writers ...auth.Audit) (*auth.Service, *time.Time, *pgxpool.Pool) {
+	t.Helper()
 	p := testkit.Postgres(t)
 	_, e := p.Exec(context.Background(), "TRUNCATE identity_sessions,identity_challenges,identity_recovery,identity_accounts CASCADE")
 	if e != nil {
@@ -57,7 +63,7 @@ func fixture(t *testing.T, writers ...auth.Audit) (*auth.Service, *time.Time, *p
 	if len(writers) > 0 {
 		writer = writers[0]
 	}
-	s := auth.New(postgres.NewRunner(p), repo.New(), writer, password.New(), otpAdapter.New(), se, func() time.Time { return now }, credential.New())
+	s := auth.New(postgres.NewRunner(p), repo.New(), writer, pw, otpAdapter.New(), se, func() time.Time { return now }, credential.New())
 	return s, &now, p
 }
 func setup(t *testing.T, s *auth.Service, now time.Time) (auth.EnrollmentChallenge, string) {
