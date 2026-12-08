@@ -234,8 +234,7 @@ func TestFloorAtEntryLimitsReloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	issuer := fingerprint(env.root)
-	l.floor.Revoked[issuer+"/"+revokedSerial.Text(16)] = true
-	for len(l.floor.Revoked) < 1<<16 {
+	for len(l.floor.Revoked) < 1<<16-1 {
 		l.floor.Revoked[issuer+"/"+newSerial(t, 20).Text(16)] = true
 	}
 	for len(l.floor.Numbers) < 64 {
@@ -245,6 +244,9 @@ func TestFloorAtEntryLimitsReloads(t *testing.T) {
 		}
 		l.floor.Numbers[hex.EncodeToString(id)] = newSerial(t, 20).Text(16)
 	}
+	// A CRL with the same number that lists the revoked serial raises the
+	// floor, and Config saves it.
+	env.crl(number, revokedSerial)
 	if _, err := l.Config(); err != nil {
 		t.Fatal("Config with a floor at the entry limits:", err)
 	}
@@ -255,7 +257,8 @@ func TestFloorAtEntryLimitsReloads(t *testing.T) {
 	if len(saved.Revoked) != 1<<16 || len(saved.Numbers) != 64 || saved.Numbers[issuer] != number.Text(16) {
 		t.Fatalf("precondition: the saved floor has %d serials and %d CRL numbers, %q for the root", len(saved.Revoked), len(saved.Numbers), saved.Numbers[issuer])
 	}
-	env.checkRestart("the same CRL", revoked, other)
+	env.crl(number)
+	env.checkRestart("a CRL with the same number that lists no serial", revoked, other)
 	env.refusesLowerCRL(new(big.Int).Sub(number, big.NewInt(1)))
 }
 
