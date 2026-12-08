@@ -53,7 +53,12 @@ route configuration labels.
 
 Rejected syntax, unsupported schema and oversized lines produce counts and a
 body-free `LogRecordsRejected` outbox event in the same transaction as the batch,
-statistics and source cursor. No raw quarantine payload is written. Fixed
+statistics and source cursor. A line whose `site_id` is `""` or `management`,
+and that passes every other check of an accepted line, is unattributed:
+ingestion reads it without counting it as rejected, adds it to no statistics
+or spool object, and takes its time as an ingestion-lag observation (O1 in
+`docs/operations/notifications.md`). A line with any other `site_id` value
+that is not a site ID is rejected. No raw quarantine payload is written. Fixed
 `LogIngestFailed` outbox events and rate-limited process diagnostics expose
 operational failures; a database outage can prevent the durable event itself,
 so stderr remains the fallback and never contains raw errors or log records.

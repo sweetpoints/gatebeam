@@ -59,14 +59,8 @@ func (i *Ingestor) ingest(ctx context.Context, segment Segment) (Batch, error) {
 	batch := Batch{NodeID: segment.NodeID, ID: id, SegmentID: segment.ID, SourceChecksum: r.Checksum, Anchor: r.Anchor, Start: cursor.Offset, End: r.End, Dropping: r.Dropping, Invalid: r.Invalid, Schema: r.Schema, Oversize: r.Oversize, Objects: objects, Buckets: domain.Aggregate(r.Events)}
 
 	batch.LagKnown = segment.Size <= r.End
-	if segment.Size > r.End && len(r.Events) > 0 {
+	if newest := r.NewestTime(); segment.Size > r.End && !newest.IsZero() {
 		batch.LagKnown = true
-		newest := r.Events[0].Time
-		for _, event := range r.Events {
-			if event.Time.After(newest) {
-				newest = event.Time
-			}
-		}
 		batch.LagSeconds = max(0, int64(time.Since(newest).Seconds()))
 	}
 	e = i.tx.Within(ctx, func(sc transaction.Scope) error { return i.store.CommitWithin(sc, segment, batch) })

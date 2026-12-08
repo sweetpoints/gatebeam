@@ -218,6 +218,10 @@ func (s *Source) Read(ctx context.Context, seg domain.Segment, c domain.Cursor) 
 			case "":
 				event.NodeID = actual.NodeID
 				out.Events = append(out.Events, event)
+			case "unattributed":
+				if event.Time.After(out.NewestUnattributed) {
+					out.NewestUnattributed = event.Time
+				}
 			case "schema":
 				out.Schema++
 			default:

@@ -349,3 +349,44 @@ func TestManagementPeerFallbackDoesNotReplayWrites(t *testing.T) {
 		t.Fatal("both maintenance APIs silently routed")
 	}
 }
+
+// edgeLogFormat is the compiled edge access-log format, schema_version 1.
+const edgeLogFormat = `log_format edge escape=json '{"schema_version":1,"site_id":"$edge_site","request_id":"$request_id","time":"$time_iso8601","method":"$edge_method","path_pattern":"$edge_pattern","route":"$edge_route","config_id":"$edge_config","target_id":"$edge_target","upstream_outcome":"$edge_outcome","rate_req":"$limit_req_status","rate_conn":"$limit_conn_status","status":$status,"bytes_sent":$bytes_sent,"request_time":"$request_time"}';` + "\n"
+
+func TestCompiledEdgeAccessLogFormatAndSiteLabels(t *testing.T) {
+	s, r, ca, caKey := revocationFixture(t)
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, e := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(4), DNSNames: []string{"console.test"}, NotBefore: r.Now.Add(-time.Minute), NotAfter: r.Now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, ca, &key.PublicKey, caKey)
+	if e != nil {
+		t.Fatal(e)
+	}
+	keyDER, _ := x509.MarshalPKCS8PrivateKey(key)
+	r.LogDirectory = "/var/log/edge"
+	r.Management = &edge.ManagementTLS{Domain: "console.test", APIAddress: netip.MustParseAddrPort("172.30.0.3:8080"), CertificatePEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), KeyPEM: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), TrustPEM: r.Materials["trust"].TrustPEM}
+	a, e := (nginx.Compiler{}).Compile(s, r)
+	if e != nil {
+		t.Fatal(e)
+	}
+	conf := string(a.Files["nginx.conf"])
+	http, format := strings.Index(conf, "http {\n"), strings.Index(conf, edgeLogFormat)
+	accessLog, firstServer := strings.Index(conf, "\naccess_log /var/log/edge/access.log edge;\n"), strings.Index(conf, "server {")
+	if http < 0 || format < http || accessLog < format || firstServer < accessLog {
+		t.Errorf("want the edge log_format line and then access_log /var/log/edge/access.log edge; inside http before any server block")
+	}
+	if !strings.Contains(conf, "\nmap $host $edge_site { default ''; }\n") || strings.Count(conf, "set $edge_site ") != 2 || !strings.Contains(conf, "\nset $edge_site 'site';\n") {
+		t.Errorf("want map $host $edge_site { default ''; }, a set $edge_site 'site'; line and two set $edge_site lines in all")
+	}
+	start := strings.Index(conf, "\n server_name console.test;\n")
+	if start < 0 {
+		t.Fatal("no line server_name console.test; for the management server block")
+	}
+	management := conf[start:]
+	end := strings.Index(management, "\n}\n")
+	if end < 0 {
+		t.Fatal("no closing } line after the management server's server_name")
+	}
+	management = management[:end]
+	if !strings.Contains(management, "\n set $edge_site 'management';\n") {
+		t.Errorf("no line set $edge_site 'management'; between the management server's server_name and its closing }")
+	}
+}
