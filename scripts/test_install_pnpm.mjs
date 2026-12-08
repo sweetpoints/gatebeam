@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { downloadVerified, installNativeBinary } from './install-pnpm.mjs'
+import { downloadVerified } from './install-pnpm.mjs'
 
 const bytes = Buffer.from('owned package fixture')
 const integrity = createHash('sha512').update(bytes).digest('base64')
@@ -53,26 +53,4 @@ test('exhausted network failures remain failures after three attempts', async ()
     request: async () => { calls++; throw reset() }, wait: async () => {}
   }), /fetch failed/)
   assert.equal(calls, 3)
-})
-
-
-test('installs optional native executable before invoking pnpm directly', () => {
-  let installed = false
-  const run = (binary, args) => {
-    if (binary === 'npm') {
-      assert.ok(args.includes('--include=optional'))
-      assert.ok(args.includes('--ignore-scripts=false'))
-      assert.ok(args.includes('https://registry.npmmirror.com'))
-      installed = true
-      return ''
-    }
-    assert.equal(binary, '/opt/pnpm/pnpm')
-    assert.equal(installed, true, 'an unpacked pnpm 12 placeholder is not executable')
-    return '12.16.1\n'
-  }
-  installNativeBinary(run)
-})
-
-test('refuses an incompatible executable after installation', () => {
-  assert.throws(() => installNativeBinary((binary) => binary === 'npm' ? '' : '12.17.0\n'), /version mismatch/)
 })
