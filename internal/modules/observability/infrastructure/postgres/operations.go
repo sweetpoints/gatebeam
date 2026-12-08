@@ -37,8 +37,19 @@ func (s *Store) CancelWithin(sc transaction.Scope, id string) error {
 	})
 }
 
-// CleanupWithin serializes local snapshot admission with unlink. An active
-// local query pins its immutable object until completion/cancellation/expiry.
+// heldKeys selects the key of each spool object that a local query may still
+// read. A query without node parts holds its frozen objects while it is
+// queued, running or coordinating and before it expires. A query with node
+// parts holds an object only while the query is coordinating, before it
+// expires and younger than partWindow, within which a part can still be
+// claimed or completed, and the part whose objects include it is queued or
+// running. An object on a node that has no part in the query is not held.
+const heldKeys = `SELECT obj->>'Key' FROM observability_queries q,jsonb_array_elements(q.objects) obj WHERE q.filter->>'source'='local' AND q.state IN ('queued','running','coordinating') AND q.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM observability_query_parts p WHERE p.query_id=q.id)
+UNION ALL SELECT obj->>'Key' FROM observability_queries q JOIN observability_query_parts p ON p.query_id=q.id,jsonb_array_elements(p.objects) obj WHERE q.filter->>'source'='local' AND q.state='coordinating' AND q.expires_at>clock_timestamp() AND q.created_at>clock_timestamp()-` + partWindow + ` AND p.state IN ('queued','running')`
+
+// CleanupWithin serializes local snapshot admission with unlink. It returns
+// domain.ErrQueryBusy, without running effect, while a local query may still
+// read one of the batch's objects, as heldKeys defines it.
 func (s *Store) CleanupWithin(sc transaction.Scope, b domain.Batch, effect func() error) error {
 	applied := false
 	err := platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
@@ -50,7 +61,7 @@ func (s *Store) CleanupWithin(sc transaction.Scope, b domain.Batch, effect func(
 		for _, o := range b.Objects {
 			keys = append(keys, o.Key)
 		}
-		if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM observability_queries q,jsonb_array_elements(q.objects) obj WHERE q.filter->>'source'='local' AND q.state IN ('queued','running','coordinating') AND q.expires_at>clock_timestamp() AND obj->>'Key'=ANY($1))`, keys).Scan(&busy); e != nil {
+		if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM (`+heldKeys+`) held(key) WHERE key=ANY($1))`, keys).Scan(&busy); e != nil {
 			return e
 		}
 		if busy {

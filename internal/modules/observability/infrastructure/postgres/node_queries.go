@@ -11,6 +11,12 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// partWindow is the SQL interval, counted from a local query's creation,
+// within which its node parts can be claimed, keep a current lease and be
+// completed, and heldKeys can hold their objects. ExpireLocalWithin selects the
+// coordinating queries that have reached it.
+const partWindow = `interval '90 seconds'`
+
 func (s *Store) PrepareLocalWithin(sc transaction.Scope, job query.Job, targets []query.LocalNode) (out query.Job, err error) {
 	err = platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
 		in, _, e := scanInput(tx.QueryRow(ctx, `SELECT `+queryCols+` FROM observability_queries WHERE id=$1 AND state='queued' FOR UPDATE`, job.ID))
@@ -60,7 +66,7 @@ func (s *Store) claimLocalWithin(sc transaction.Scope) (in query.Input, found bo
 		token := uuid.NewString()
 		var id string
 		var objects []byte
-		e := tx.QueryRow(ctx, `UPDATE observability_query_parts p SET state='running',lease=$3,lease_until=clock_timestamp()+interval '75 seconds' WHERE (query_id,node_id,node_epoch)=(SELECT p.query_id,p.node_id,p.node_epoch FROM observability_query_parts p JOIN observability_queries q ON q.id=p.query_id WHERE p.node_id=$1 AND p.node_epoch=$2 AND q.state='coordinating' AND q.created_at>clock_timestamp()-interval '90 seconds' AND q.expires_at>clock_timestamp()+interval '75 seconds' AND (p.state='queued' OR p.state='running' AND p.lease_until<clock_timestamp()) ORDER BY q.created_at LIMIT 1 FOR UPDATE OF p SKIP LOCKED) RETURNING query_id::text,objects`, s.nodeID, int64(s.nodeEpoch), token).Scan(&id, &objects)
+		e := tx.QueryRow(ctx, `UPDATE observability_query_parts p SET state='running',lease=$3,lease_until=clock_timestamp()+interval '75 seconds' WHERE (query_id,node_id,node_epoch)=(SELECT p.query_id,p.node_id,p.node_epoch FROM observability_query_parts p JOIN observability_queries q ON q.id=p.query_id WHERE p.node_id=$1 AND p.node_epoch=$2 AND q.state='coordinating' AND q.created_at>clock_timestamp()-`+partWindow+` AND q.expires_at>clock_timestamp()+interval '75 seconds' AND (p.state='queued' OR p.state='running' AND p.lease_until<clock_timestamp()) ORDER BY q.created_at LIMIT 1 FOR UPDATE OF p SKIP LOCKED) RETURNING query_id::text,objects`, s.nodeID, int64(s.nodeEpoch), token).Scan(&id, &objects)
 		if e == pgx.ErrNoRows {
 			return nil
 		}
@@ -86,7 +92,7 @@ func (s *Store) LeaseCurrentWithin(sc transaction.Scope, in query.Input) (curren
 		return false, domain.ErrDenied
 	}
 	err = platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM observability_query_parts p JOIN observability_queries q ON q.id=p.query_id WHERE p.query_id=$1 AND p.node_id=$2 AND p.node_epoch=$3 AND p.lease=$4 AND p.state='running' AND p.lease_until>clock_timestamp() AND q.state='coordinating' AND q.created_at>clock_timestamp()-interval '90 seconds' AND q.expires_at>clock_timestamp())`, in.Job.ID, s.nodeID, int64(s.nodeEpoch), in.Token).Scan(&current)
+		return tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM observability_query_parts p JOIN observability_queries q ON q.id=p.query_id WHERE p.query_id=$1 AND p.node_id=$2 AND p.node_epoch=$3 AND p.lease=$4 AND p.state='running' AND p.lease_until>clock_timestamp() AND q.state='coordinating' AND q.created_at>clock_timestamp()-`+partWindow+` AND q.expires_at>clock_timestamp())`, in.Job.ID, s.nodeID, int64(s.nodeEpoch), in.Token).Scan(&current)
 	})
 	return
 }
@@ -119,7 +125,7 @@ func (s *Store) completeLocalWithin(sc transaction.Scope, in query.Input, rows [
 	}
 	return platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
 		var id string
-		if e := tx.QueryRow(ctx, `SELECT id::text FROM observability_queries WHERE id=$1 AND state='coordinating' AND created_at>clock_timestamp()-interval '90 seconds' AND expires_at>clock_timestamp() FOR UPDATE`, in.Job.ID).Scan(&id); e != nil {
+		if e := tx.QueryRow(ctx, `SELECT id::text FROM observability_queries WHERE id=$1 AND state='coordinating' AND created_at>clock_timestamp()-`+partWindow+` AND expires_at>clock_timestamp() FOR UPDATE`, in.Job.ID).Scan(&id); e != nil {
 			return domain.ErrIncomplete
 		}
 		result, e := tx.Exec(ctx, `UPDATE observability_query_parts SET state=$5,result=$6,error=$7,lease=NULL,lease_until=NULL WHERE query_id=$1 AND node_id=$2 AND node_epoch=$3 AND lease=$4 AND lease_until>clock_timestamp() AND state='running'`, in.Job.ID, s.nodeID, int64(s.nodeEpoch), in.Token, state, raw, code)
@@ -195,7 +201,7 @@ func aggregateLocal(ctx context.Context, tx pgx.Tx, id string, expired bool) err
 }
 func (s *Store) ExpireLocalWithin(sc transaction.Scope) error {
 	return platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
-		rows, e := tx.Query(ctx, `SELECT id::text FROM observability_queries WHERE state='coordinating' AND created_at<=clock_timestamp()-interval '90 seconds' ORDER BY created_at LIMIT 64 FOR UPDATE SKIP LOCKED`)
+		rows, e := tx.Query(ctx, `SELECT id::text FROM observability_queries WHERE state='coordinating' AND created_at<=clock_timestamp()-`+partWindow+` ORDER BY created_at LIMIT 64 FOR UPDATE SKIP LOCKED`)
 		if e != nil {
 			return e
 		}
