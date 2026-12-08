@@ -5,6 +5,7 @@ import (
 	"gatebeam/internal/modules/observability/domain"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWhitelistAndSchema(t *testing.T) {
@@ -40,5 +41,40 @@ func TestWireDecodeRejectsSchemaAndMalformedFieldsWithoutPayload(t *testing.T) {
 	event, reason := decode([]byte(strings.Replace(line, `"GET"`, `"SECRET"`, 1)))
 	if reason != "" || event.Method != "OTHER" {
 		t.Fatal("unknown method not sanitized", reason)
+	}
+}
+
+// edgeLine has every field of the compiled edge log format, with an empty site_id.
+const edgeLine = `{"schema_version":1,"site_id":"","request_id":"0123456789abcdef0123456789abcdef","time":"2026-11-07T01:00:00+01:00","method":"GET","path_pattern":"/","route":"default","config_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","target_id":"","upstream_outcome":"none","rate_req":"","rate_conn":"","status":200,"bytes_sent":0,"request_time":"0.000"}`
+
+func TestDecodeTreatsEmptyAndManagementSiteAsUnattributed(t *testing.T) {
+	at := time.Date(2026, 11, 7, 0, 0, 0, 0, time.UTC)
+	for _, site := range []string{`""`, `"management"`} {
+		line := strings.Replace(edgeLine, `"site_id":""`, `"site_id":`+site, 1)
+		event, reason := decode([]byte(line))
+		if reason != "unattributed" || event != (domain.Event{Time: at}) {
+			t.Fatalf("site_id %s: reason=%q event=%+v, want unattributed with only the line's UTC time", site, reason, event)
+		}
+	}
+}
+
+func TestDecodeRejectsMalformedLines(t *testing.T) {
+	management := strings.Replace(edgeLine, `"site_id":""`, `"site_id":"management"`, 1)
+	cases := []struct{ name, line, reason string }{
+		{"site_id Management", strings.Replace(edgeLine, `"site_id":""`, `"site_id":"Management"`, 1), "invalid"},
+		{"site_id -", strings.Replace(edgeLine, `"site_id":""`, `"site_id":"-"`, 1), "invalid"},
+		{"site_id space", strings.Replace(edgeLine, `"site_id":""`, `"site_id":" "`, 1), "invalid"},
+		{"invalid JSON", strings.TrimSuffix(edgeLine, "}"), "invalid"},
+		{"schema_version 2", strings.Replace(edgeLine, `"schema_version":1`, `"schema_version":2`, 1), "schema"},
+		{"no site_id key", strings.Replace(edgeLine, `"site_id":"",`, ``, 1), "invalid"},
+		{"site_id null", strings.Replace(edgeLine, `"site_id":""`, `"site_id":null`, 1), "invalid"},
+		{"empty site_id with bad request_id", strings.Replace(edgeLine, `"request_id":"0123456789abcdef0123456789abcdef"`, `"request_id":"0123"`, 1), "invalid"},
+		{"management with bad config_id", strings.Replace(management, `"config_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"`, `"config_id":"0123"`, 1), "invalid"},
+	}
+	for _, c := range cases {
+		event, reason := decode([]byte(c.line))
+		if reason != c.reason || event != (domain.Event{}) {
+			t.Errorf("%s: reason=%q event=%+v, want reason %q and no event", c.name, reason, event, c.reason)
+		}
 	}
 }

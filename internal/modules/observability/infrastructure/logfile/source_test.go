@@ -7,7 +7,9 @@ import (
 	"gatebeam/internal/modules/observability/infrastructure/logfile"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestControlledNamesSymlinksPartialAndClosedTail(t *testing.T) {
@@ -117,5 +119,70 @@ func TestDiscoverRefusesVolumeJustOverEitherBudget(t *testing.T) {
 		if budget.over && (!errors.Is(e, domain.ErrCapacity) || segments != nil) || !budget.over && (e != nil || len(segments) != 2) {
 			t.Fatal("budget", budget, segments, e)
 		}
+	}
+}
+
+// closedSegment writes content as a closed segment in a new log volume and
+// returns the opened source and its one discovered segment.
+func closedSegment(t *testing.T, content string) (*logfile.Source, domain.Segment) {
+	t.Helper()
+	dir := t.TempDir()
+	name := "access.20261107T000000.000000001.log"
+	if e := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(dir, name+".closed"), nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	s, e := logfile.Open(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { s.Close() })
+	segs, e := s.Discover(t.Context())
+	if e != nil || len(segs) != 1 || !segs[0].Closed {
+		t.Fatal(segs, e)
+	}
+	return s, segs[0]
+}
+
+// siteLine is an accepted line.
+const siteLine = `{"schema_version":1,"site_id":"11111111-1111-4111-8111-111111111111","request_id":"0123456789abcdef0123456789abcdef","time":"2026-11-07T00:00:00Z","route":"0","method":"GET","status":200,"bytes_sent":20,"request_time":"0.012"}` + "\n"
+
+// unattributedLine returns a line of the compiled edge log format with the
+// given site_id and time.
+func unattributedLine(site, at string) string {
+	return `{"schema_version":1,"site_id":"` + site + `","request_id":"0123456789abcdef0123456789abcdef","time":"` + at + `","method":"GET","path_pattern":"/","route":"default","config_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","target_id":"","upstream_outcome":"none","rate_req":"","rate_conn":"","status":200,"bytes_sent":0,"request_time":"0.000"}` + "\n"
+}
+
+func TestReadConsumesUnattributedLinesWithoutEventsOrRejections(t *testing.T) {
+	s, seg := closedSegment(t, siteLine+unattributedLine("", "2026-11-07T00:00:01Z")+unattributedLine("management", "2026-11-07T00:00:02Z"))
+	r, e := s.Read(t.Context(), seg, domain.Cursor{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(r.Events) != 1 || r.Events[0].SiteID != "11111111-1111-4111-8111-111111111111" {
+		t.Errorf("events = %+v, want only the site line's event", r.Events)
+	}
+	if r.Invalid != 0 || r.Schema != 0 || r.Oversize != 0 {
+		t.Errorf("invalid=%d schema=%d oversize=%d, want all 0", r.Invalid, r.Schema, r.Oversize)
+	}
+	if r.End != seg.Size {
+		t.Errorf("end = %d, want the segment size %d", r.End, seg.Size)
+	}
+}
+
+func TestReadReportsNewestUnattributedTime(t *testing.T) {
+	s, seg := closedSegment(t, unattributedLine("management", "2026-11-07T00:00:02Z")+unattributedLine("", "2026-11-07T01:00:01+01:00")+strings.Replace(siteLine, "00:00:00Z", "00:00:09Z", 1))
+	r, e := s.Read(t.Context(), seg, domain.Cursor{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if want := time.Date(2026, 11, 7, 0, 0, 2, 0, time.UTC); !r.NewestUnattributed.Equal(want) {
+		t.Errorf("newest unattributed time = %v, want %v", r.NewestUnattributed, want)
+	}
+	s, seg = closedSegment(t, siteLine)
+	if r, e = s.Read(t.Context(), seg, domain.Cursor{}); e != nil || !r.NewestUnattributed.IsZero() {
+		t.Errorf("newest unattributed time = %v (%v), want zero for a read of site lines only", r.NewestUnattributed, e)
 	}
 }
