@@ -8,6 +8,7 @@ import (
 	"gatebeam/internal/modules/pki/infrastructure/postgres/dbgen"
 	"gatebeam/internal/platform/transaction"
 	"github.com/jackc/pgx/v5/pgtype"
+	"time"
 )
 
 func (*Store) InsertOrder(sc transaction.Scope, o domain.Order) error {
@@ -16,7 +17,7 @@ func (*Store) InsertOrder(sc transaction.Scope, o domain.Order) error {
 		return e
 	}
 	return use(sc, func(c context.Context, q *dbgen.Queries) error {
-		return q.InsertOrder(c, dbgen.InsertOrderParams{ID: o.ID, AccountID: o.AccountID, Directory: o.Directory, Names: o.Names, Purpose: string(o.Usage), Status: o.Status, Expires: pgtype.Timestamptz{Time: o.Expires, Valid: true}, Challenges: b, Revision: o.Revision})
+		return q.InsertOrder(c, dbgen.InsertOrderParams{ID: o.ID, AccountID: o.AccountID, Directory: o.Directory, Names: o.Names, Purpose: string(o.Usage), Status: o.Status, Expires: pgtype.Timestamptz{Time: o.Expires, Valid: true}, Challenges: b, Revision: o.Revision, CreatedAt: pgtype.Timestamptz{Time: o.Created, Valid: !o.Created.IsZero()}})
 	})
 }
 func (*Store) Order(sc transaction.Scope, id, account string) (domain.Order, error) {
@@ -26,7 +27,7 @@ func (*Store) Order(sc transaction.Scope, id, account string) (domain.Order, err
 		if e != nil {
 			return e
 		}
-		o = domain.Order{ID: v.ID, AccountID: v.AccountID, Directory: v.Directory, Names: v.Names, Usage: domain.Usage(v.Purpose), Status: v.Status, Expires: v.Expires.Time, Revision: v.Revision}
+		o = domain.Order{ID: v.ID, AccountID: v.AccountID, Directory: v.Directory, Names: v.Names, Usage: domain.Usage(v.Purpose), Status: v.Status, Expires: v.Expires.Time, Revision: v.Revision, Created: v.CreatedAt.Time}
 		return json.Unmarshal(v.Challenges, &o.Challenges)
 	})
 	return o, e
@@ -52,6 +53,33 @@ func (*Store) Orders(sc transaction.Scope, account, after string) ([]string, err
 		return e
 	})
 	return out, e
+}
+func (*Store) OrderCounts(sc transaction.Scope, principal string, createdAfter, pendingAfter time.Time) (int, int, error) {
+	var created, pending int
+	e := use(sc, func(c context.Context, q *dbgen.Queries) error {
+		v, e := q.CountPrincipalOrders(c, dbgen.CountPrincipalOrdersParams{PrincipalID: principal, CreatedAfter: pgtype.Timestamptz{Time: createdAfter, Valid: true}, PendingAfter: pgtype.Timestamptz{Time: pendingAfter, Valid: true}})
+		created, pending = int(v.Created), int(v.Pending)
+		return e
+	})
+	return created, pending, e
+}
+func (*Store) LiveCertificates(sc transaction.Scope, principal string, notAfter time.Time) (int, error) {
+	var n int32
+	e := use(sc, func(c context.Context, q *dbgen.Queries) error {
+		var e error
+		n, e = q.CountPrincipalCertificates(c, dbgen.CountPrincipalCertificatesParams{PrincipalID: principal, NotAfter: pgtype.Timestamptz{Time: notAfter, Valid: true}})
+		return e
+	})
+	return int(n), e
+}
+
+// PruneDeadOrders runs one bounded batch under a transaction-scoped advisory
+// try-lock; a new-order that finds the lock taken skips its batch instead of
+// waiting for it.
+func (*Store) PruneDeadOrders(sc transaction.Scope, createdBefore, now time.Time, limit int) error {
+	return use(sc, func(c context.Context, q *dbgen.Queries) error {
+		return q.PruneDeadOrders(c, dbgen.PruneDeadOrdersParams{CreatedBefore: pgtype.Timestamptz{Time: createdBefore, Valid: true}, ExpiredBy: pgtype.Timestamptz{Time: now, Valid: true}, Batch: int32(limit)})
+	})
 }
 func (*Store) InsertCertificate(sc transaction.Scope, v domain.IssuedCertificate) error {
 	return use(sc, func(c context.Context, q *dbgen.Queries) error {

@@ -11,7 +11,9 @@ func (s *OrderService) Finalize(ctx context.Context, ref AccountRef, id string, 
 	defer cancel()
 	var out domain.Order
 	e := s.tx.Within(ctx, func(sc transaction.Scope) error {
-		o, _, p, e := s.load(sc, ref, id)
+		// One CA-clock reading serves every check and timestamp below.
+		now := s.now()
+		o, _, p, e := s.load(sc, ref, id, now)
 		if e != nil {
 			return e
 		}
@@ -23,12 +25,15 @@ func (s *OrderService) Finalize(ctx context.Context, ref AccountRef, id string, 
 			out = o
 			return nil
 		}
-		if o.Ready(s.now()) != nil || s.signer == nil {
+		if o.Ready(now) != nil || s.signer == nil {
 			return ErrOrderNotReady
 		}
 		policy, e := domain.NewPolicy(p.Names, p.Usage)
 		if e != nil {
 			return ErrDenied
+		}
+		if e = s.limits.admitCertificate(sc, s.repo, p.ID, now); e != nil {
+			return e
 		}
 		issuer, serial, e := s.signer.NewSerial()
 		if e != nil {
@@ -37,7 +42,7 @@ func (s *OrderService) Finalize(ctx context.Context, ref AccountRef, id string, 
 		if e = s.repo.ReserveSerial(sc, issuer, serial); e != nil {
 			return e
 		}
-		cert, e := s.signer.Sign(csr, policy, o.Names, serial, s.now())
+		cert, e := s.signer.Sign(csr, policy, o.Names, serial, now)
 		if e != nil {
 			return e
 		}
@@ -49,7 +54,7 @@ func (s *OrderService) Finalize(ctx context.Context, ref AccountRef, id string, 
 			return e
 		}
 		rev := o.Revision
-		if e = o.Complete(s.now()); e != nil {
+		if e = o.Complete(now); e != nil {
 			return ErrOrderNotReady
 		}
 		if e = s.repo.SaveOrder(sc, o, rev); e != nil {
@@ -68,7 +73,7 @@ func (s *OrderService) Certificate(ctx context.Context, ref AccountRef, id strin
 	defer cancel()
 	var out domain.IssuedCertificate
 	e := s.tx.Within(ctx, func(sc transaction.Scope) error {
-		o, _, _, e := s.load(sc, ref, id)
+		o, _, _, e := s.load(sc, ref, id, s.now())
 		if e != nil {
 			return e
 		}

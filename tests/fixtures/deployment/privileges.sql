@@ -8,6 +8,7 @@ GRANT UPDATE(thumbprint,public_key,status,contacts,revision) ON pki_accounts TO 
 GRANT SELECT,INSERT,DELETE ON pki_nonces TO fixture_pki_ca;
 GRANT SELECT,INSERT ON pki_orders,pki_certificates TO fixture_pki_ca;
 GRANT UPDATE(status,challenges,revision) ON pki_orders TO fixture_pki_ca;
+GRANT DELETE ON pki_orders TO fixture_pki_ca;
 GRANT SELECT,INSERT ON pki_revocations TO fixture_pki_ca;
 GRANT SELECT,INSERT ON pki_status_certificates,pki_crl_versions TO fixture_pki_ca;
 GRANT UPDATE(number) ON pki_crl_versions TO fixture_pki_ca;

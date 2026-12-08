@@ -6,7 +6,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// CheckCARole verifies permissions required by certificate issuance.
+// CheckCARole verifies permissions required by certificate issuance, including
+// DELETE on pki_orders, which new-order uses to delete dead orders.
 func CheckCARole(ctx context.Context, p *pgxpool.Pool) error {
 	var ok bool
 	e := p.QueryRow(ctx, `SELECT pg_catalog.has_table_privilege(current_user,'pki_restore_quarantine','SELECT')
@@ -16,6 +17,7 @@ func CheckCARole(ctx context.Context, p *pgxpool.Pool) error {
  AND pg_catalog.has_table_privilege(current_user,'pki_serial_reservations','INSERT')
  AND pg_catalog.has_table_privilege(current_user,'pki_orders','SELECT')
  AND pg_catalog.has_table_privilege(current_user,'pki_orders','INSERT')
+ AND pg_catalog.has_table_privilege(current_user,'pki_orders','DELETE')
  AND pg_catalog.has_table_privilege(current_user,'pki_certificates','SELECT')
  AND pg_catalog.has_table_privilege(current_user,'pki_certificates','INSERT')
  AND pg_catalog.has_table_privilege(current_user,'pki_revocations','SELECT')

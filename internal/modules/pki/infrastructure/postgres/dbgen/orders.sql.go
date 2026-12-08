@@ -11,6 +11,48 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const countPrincipalCertificates = `-- name: CountPrincipalCertificates :one
+SELECT count(*)::int FROM pki_certificates c JOIN pki_orders o ON o.id=c.order_id JOIN pki_accounts a ON a.id=o.account_id
+WHERE a.principal_id=$1 AND c.not_after>=$2
+`
+
+type CountPrincipalCertificatesParams struct {
+	PrincipalID string
+	NotAfter    pgtype.Timestamptz
+}
+
+func (q *Queries) CountPrincipalCertificates(ctx context.Context, arg CountPrincipalCertificatesParams) (int32, error) {
+	row := q.db.QueryRow(ctx, countPrincipalCertificates, arg.PrincipalID, arg.NotAfter)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const countPrincipalOrders = `-- name: CountPrincipalOrders :one
+SELECT count(*) FILTER (WHERE o.created_at>$1)::int AS created,
+ count(*) FILTER (WHERE o.status IN ('pending','ready') AND o.expires>$2)::int AS pending
+FROM pki_orders o JOIN pki_accounts a ON a.id=o.account_id
+WHERE a.principal_id=$3 AND (o.created_at>$1 OR (o.status IN ('pending','ready') AND o.expires>$2))
+`
+
+type CountPrincipalOrdersParams struct {
+	CreatedAfter pgtype.Timestamptz
+	PendingAfter pgtype.Timestamptz
+	PrincipalID  string
+}
+
+type CountPrincipalOrdersRow struct {
+	Created int32
+	Pending int32
+}
+
+func (q *Queries) CountPrincipalOrders(ctx context.Context, arg CountPrincipalOrdersParams) (CountPrincipalOrdersRow, error) {
+	row := q.db.QueryRow(ctx, countPrincipalOrders, arg.CreatedAfter, arg.PendingAfter, arg.PrincipalID)
+	var i CountPrincipalOrdersRow
+	err := row.Scan(&i.Created, &i.Pending)
+	return i, err
+}
+
 const insertCertificate = `-- name: InsertCertificate :exec
 INSERT INTO pki_certificates(order_id,issuer_id,serial,der,chain,not_before,not_after) VALUES($1,$2,$3,$4,$5,$6,$7)
 `
@@ -39,7 +81,8 @@ func (q *Queries) InsertCertificate(ctx context.Context, arg InsertCertificatePa
 }
 
 const insertOrder = `-- name: InsertOrder :exec
-INSERT INTO pki_orders(id,account_id,directory,names,purpose,status,expires,challenges,revision) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+INSERT INTO pki_orders(id,account_id,directory,names,purpose,status,expires,challenges,revision,created_at)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::timestamptz,clock_timestamp()))
 `
 
 type InsertOrderParams struct {
@@ -52,6 +95,7 @@ type InsertOrderParams struct {
 	Expires    pgtype.Timestamptz
 	Challenges []byte
 	Revision   int64
+	CreatedAt  pgtype.Timestamptz
 }
 
 func (q *Queries) InsertOrder(ctx context.Context, arg InsertOrderParams) error {
@@ -65,6 +109,7 @@ func (q *Queries) InsertOrder(ctx context.Context, arg InsertOrderParams) error 
 		arg.Expires,
 		arg.Challenges,
 		arg.Revision,
+		arg.CreatedAt,
 	)
 	return err
 }
@@ -96,6 +141,30 @@ func (q *Queries) ListOrders(ctx context.Context, arg ListOrdersParams) ([]strin
 		return nil, err
 	}
 	return items, nil
+}
+
+const pruneDeadOrders = `-- name: PruneDeadOrders :exec
+WITH prune_guard AS MATERIALIZED (SELECT pg_try_advisory_xact_lock(hashtextextended('gatebeam/pki/order-cleanup/'||current_schema(),0)) AS locked),
+dead AS MATERIALIZED (
+ SELECT o.id FROM pki_orders o,prune_guard
+ WHERE locked AND o.status<>'valid' AND o.created_at<$1 AND (o.status='invalid' OR o.expires<=$2)
+  AND NOT EXISTS(SELECT 1 FROM pki_certificates c WHERE c.order_id=o.id)
+ ORDER BY o.created_at LIMIT $3 FOR UPDATE OF o SKIP LOCKED)
+DELETE FROM pki_orders WHERE id IN (SELECT id FROM dead)
+`
+
+type PruneDeadOrdersParams struct {
+	CreatedBefore pgtype.Timestamptz
+	ExpiredBy     pgtype.Timestamptz
+	Batch         int32
+}
+
+// The lock key includes the schema: a new-order skips its batch while
+// another new-order in the same schema holds the lock, and deployments in
+// other schemas of the database never skip a batch because of each other.
+func (q *Queries) PruneDeadOrders(ctx context.Context, arg PruneDeadOrdersParams) error {
+	_, err := q.db.Exec(ctx, pruneDeadOrders, arg.CreatedBefore, arg.ExpiredBy, arg.Batch)
+	return err
 }
 
 const readCertificate = `-- name: ReadCertificate :one

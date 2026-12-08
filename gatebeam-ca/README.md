@@ -27,6 +27,10 @@ login. The DBA grants the privileges required by the operations it will
 perform. Audit rows record the authenticated operator login for enrollment,
 EAB issuance, principal disabling and revocation.
 
+The serving login needs DELETE on `pki_orders`: new-order deletes dead orders
+with it, and `serve` refuses to start without it. Grant no DELETE on
+certificates, serial reservations or revocations.
+
 ## Prepare issuer and start
 
 Run the ceremony on the offline machine with two new absolute output paths
@@ -130,6 +134,24 @@ retain its account key for automatic renewal under the enrollment. Use
 `/acme/server/directory` or `/acme/client/directory` under `origin`, matching the
 grant. `disable` denies further use by a principal. Revoke existing leaf
 certificates separately to publish their status through OCSP and CRLs.
+
+All ACME accounts of one principal share its issuance limits. In any 3 hours
+the principal creates at most 300 orders, whatever became of them, and it holds
+at most 300 unexpired pending or ready orders. Finalize issues a certificate
+only while the principal holds fewer than 140 certificates, revoked ones
+included, whose notAfter plus one hour falls in the current second or later. A
+new-order or finalize over a limit gets HTTP 429, without a `Retry-After`
+header, with the ACME problem type `urn:ietf:params:acme:error:rateLimited`, and
+stores no order, certificate or serial reservation. Revocation is never limited.
+The limits are fixed in the CA and no configuration changes them.
+
+A dead order issued no certificate and is invalid, or expired while pending or
+ready. The CA keeps it for 7 days after its creation. After that, a new-order
+that creates an order deletes it: each such new-order deletes up to 128 dead
+orders, and skips this while another new-order's deletion has not yet
+committed. Valid orders, certificates, serial reservations and revocations are
+kept permanently. Watch the CA database size, and `disable` a principal that
+issues more than it needs.
 
 ## Verification
 

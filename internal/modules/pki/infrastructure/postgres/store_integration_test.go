@@ -127,6 +127,7 @@ func newCARoleFixture(t *testing.T) *caRoleFixture {
 	f.exec(t, "GRANT SELECT,INSERT ON pki_root_crl_state TO "+f.role)
 	f.exec(t, "GRANT UPDATE(number,der,revoked_serials) ON pki_root_crl_state TO "+f.role)
 	f.exec(t, "GRANT SELECT,INSERT ON pki_orders,pki_certificates TO "+f.role)
+	f.exec(t, "GRANT DELETE ON pki_orders TO "+f.role)
 	cfg := admin.Config().Copy()
 	cfg.ConnConfig.User = f.role
 	cfg.ConnConfig.Password = "test-only"
@@ -168,5 +169,12 @@ func TestCAIssuanceRejectsMissingPermissions(t *testing.T) {
 	f.exec(t, "REVOKE INSERT ON pki_certificates FROM "+f.role)
 	if err := CheckCARole(f.ctx, f.login); err == nil {
 		t.Fatal("CA accepted a login without certificate insertion permission")
+	}
+}
+func TestCAIssuanceRequiresDeleteOnOrders(t *testing.T) {
+	f := newCARoleFixture(t)
+	f.exec(t, "REVOKE DELETE ON pki_orders FROM "+f.role)
+	if err := CheckCARole(f.ctx, f.login); err == nil {
+		t.Fatal("CA accepted a login without DELETE on pki_orders")
 	}
 }

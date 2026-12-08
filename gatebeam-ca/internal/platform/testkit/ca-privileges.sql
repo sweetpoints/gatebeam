@@ -22,6 +22,9 @@ GRANT SELECT,INSERT,DELETE ON pki_nonces TO fixture_ca_issuer;
 -- P3: only CA can append certificate DER and advance authorized orders.
 GRANT SELECT,INSERT ON pki_orders,pki_certificates TO fixture_ca_issuer;
 GRANT UPDATE(status,challenges,revision) ON pki_orders TO fixture_ca_issuer;
+-- New-order deletes dead orders; the foreign key from pki_certificates keeps
+-- every issued order.
+GRANT DELETE ON pki_orders TO fixture_ca_issuer;
 GRANT SELECT(order_id,issuer_id,serial,not_before,not_after) ON pki_certificates TO fixture_ca_operator;
 
 -- P4: immutable revocation authority is synchronously writable by API and CA.

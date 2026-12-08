@@ -27,7 +27,7 @@ func fleetFixture(count int) (Request, Inventory) {
 		}
 		nodes = append(nodes, n)
 	}
-	return Request{BatchID: "33333333-3333-4333-8333-333333333333", ExecutorInstance: "projects/owned/zones/us-west1-c/instances/operator", Scope: "role", Role: "management", Images: map[string]string{"management": "registry.test/api@sha256:" + strings.Repeat("b", 64)}}, Inventory{Nodes: nodes, Schema: 30, Compatible: true}
+	return Request{BatchID: "33333333-3333-4333-8333-333333333333", ExecutorInstance: "projects/owned/zones/us-west1-c/instances/operator", Scope: "role", Role: "management", Images: map[string]string{"management": "registry.test/api@sha256:" + strings.Repeat("b", 64)}}, Inventory{Nodes: nodes, Schema: 31, Compatible: true}
 }
 func TestDryRunPerformsZeroWrites(t *testing.T) {
 	r, i := fixture()

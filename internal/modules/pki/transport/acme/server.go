@@ -75,6 +75,8 @@ func (s *Server) fail(w http.ResponseWriter, e error) {
 		s.problem(w, 400, "badRevocationReason")
 	case errors.Is(e, statusapp.ErrDenied):
 		s.problem(w, 403, "unauthorized")
+	case errors.Is(e, app.ErrRateLimited):
+		s.problem(w, 429, "rateLimited")
 	case errors.Is(e, app.ErrOrderNotReady):
 		s.problem(w, 403, "orderNotReady")
 	case errors.Is(e, app.ErrBadCSR):

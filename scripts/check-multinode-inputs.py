@@ -35,7 +35,7 @@ for role in roles:
         continue
     result=subprocess.check_output(['docker','run','--rm','--network','none','--read-only','--user','101:101','--cap-drop','ALL','--security-opt','no-new-privileges:true','--memory','64m','--pids-limit','32','--entrypoint','/usr/local/bin/gatebeam',tag,'--runtime-contract'],timeout=15,text=True)
     contract=json.loads(result)
-    if contract.get('configuration_format')!=3 or contract.get('runtime_protocol')!=1 or contract.get('boot_format')!=1 or not (0<contract.get('schema_min',0)<=30<=contract.get('schema_max',0)):
+    if contract.get('configuration_format')!=3 or contract.get('runtime_protocol')!=1 or contract.get('boot_format')!=1 or not (0<contract.get('schema_min',0)<=31<=contract.get('schema_max',0)):
         raise SystemExit('prebuilt role contract does not support this fixture')
 binary=root/'.work/build/gatebeam'
 if not binary.is_file() or hashlib.sha256(binary.read_bytes()).hexdigest()!=manifest.get('binary_sha256'):
