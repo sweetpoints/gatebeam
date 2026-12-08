@@ -45,9 +45,25 @@ type Loader struct {
 	nextFetch  time.Time
 }
 
-func read(path string) ([]byte, error) {
+const (
+	// A saved floor has at most floorRevokedLimit revoked serials and
+	// floorNumbersLimit CRL numbers.
+	floorRevokedLimit = 1 << 16
+	floorNumbersLimit = 64
+	// stateLimit bounds the state file. A state file of stateLimit bytes holds
+	// a floor at both limits whose issuer fingerprints are SHA-256 in hex,
+	// whose serials are positive and whose serials and CRL numbers have at
+	// most 20 octets, 40 hex digits (RFC 5280), with 1 KiB for the node ID, the
+	// time and the JSON around the two maps.
+	stateLimit = floorRevokedLimit*(len(`"/":true,`)+2*sha256.Size+40) + floorNumbersLimit*(len(`"":"",`)+2*sha256.Size+40) + 1<<10
+)
+
+func read(path string) ([]byte, error) { return readUpTo(path, 1<<20) }
+
+// readUpTo reads the regular file at path when it has at most limit bytes.
+func readUpTo(path string, limit int) ([]byte, error) {
 	s, e := os.Lstat(path)
-	if e != nil || !s.Mode().IsRegular() || s.Size() > 1<<20 {
+	if e != nil || !s.Mode().IsRegular() || s.Size() > int64(limit) {
 		return nil, ErrUnavailable
 	}
 	return os.ReadFile(path)
@@ -71,7 +87,7 @@ func New(c Config) (*Loader, error) {
 		if c.CRLFile == "" || c.StateFile == "" || c.NodeID == "" {
 			return nil, ErrUnavailable
 		}
-		if raw, e := read(c.StateFile); e == nil {
+		if raw, e := readUpTo(c.StateFile, stateLimit); e == nil {
 			minimum, e := read(c.StateFile + ".minimum")
 			h := sha256.Sum256(raw)
 			if e != nil || string(minimum) != hex.EncodeToString(h[:]) {
@@ -94,15 +110,33 @@ func New(c Config) (*Loader, error) {
 	}
 	return l, nil
 }
-func (l *Loader) save(now time.Time) error {
-	if len(l.floor.Revoked) > 65536 || len(l.floor.Numbers) > 64 {
-		return ErrUnavailable
+
+// encode returns the state file content for the floor. Content it returns has
+// at most stateLimit bytes, the most New reads from the state file.
+func (f statusFloor) encode() ([]byte, error) {
+	if len(f.Revoked) > floorRevokedLimit || len(f.Numbers) > floorNumbersLimit {
+		return nil, ErrUnavailable
 	}
-	l.floor.At = now
-	raw, e := json.Marshal(l.floor)
+	raw, e := json.Marshal(f)
+	if e != nil {
+		return nil, e
+	}
+	if len(raw) > stateLimit {
+		return nil, ErrUnavailable
+	}
+	return raw, nil
+}
+
+// save replaces neither the state file nor its .minimum file, and leaves the
+// floor's time as it was, unless encode accepts the floor.
+func (l *Loader) save(now time.Time) error {
+	floor := l.floor
+	floor.At = now
+	raw, e := floor.encode()
 	if e != nil {
 		return e
 	}
+	l.floor.At = now
 	dir := filepath.Dir(l.cfg.StateFile)
 	st, e := os.Lstat(dir)
 	if e != nil || !st.IsDir() || st.Mode().Perm() != 0700 {
