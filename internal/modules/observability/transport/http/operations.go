@@ -57,6 +57,11 @@ func decode(c *echo.Context, v any) error {
 	}
 	return nil
 }
+
+// Register adds the statistics and log-query routes to e. A result read,
+// GET /log-queries/:id or GET /log-queries/:id/download, that authenticates
+// then takes a slot of the resultReadAdmission this call creates, and holds
+// it until its handler returns. When admit refuses, refuseBusy answers it at once.
 func Register(e *echo.Echo, s *stats.Service, q *query.Service, auth Authenticate) {
 	protect := func(fn func(*echo.Context, query.ActorRef) error) echo.HandlerFunc {
 		return func(c *echo.Context) error {
@@ -65,6 +70,17 @@ func Register(e *echo.Echo, s *stats.Service, q *query.Service, auth Authenticat
 			if err != nil {
 				return c.JSON(401, map[string]string{"code": "unauthenticated"})
 			}
+			return fn(c, a)
+		}
+	}
+	reads := newResultReadAdmission()
+	admitted := func(fn func(*echo.Context, query.ActorRef) error) func(*echo.Context, query.ActorRef) error {
+		return func(c *echo.Context, a query.ActorRef) error {
+			release, ok := reads.admit(a.UserID)
+			if !ok {
+				return refuseBusy(c)
+			}
+			defer release()
 			return fn(c, a)
 		}
 	}
@@ -101,25 +117,25 @@ func Register(e *echo.Echo, s *stats.Service, q *query.Service, auth Authenticat
 		}
 		return c.JSON(200, map[string]any{"items": out.Items, "has_more": out.HasMore, "next_offset": out.NextOffset, "limit": l, "offset": o})
 	}))
-	e.GET("/log-queries/:id", protect(func(c *echo.Context, a query.ActorRef) error {
+	e.GET("/log-queries/:id", protect(admitted(func(c *echo.Context, a query.ActorRef) error {
 		out, err := q.Fetch(c.Request().Context(), a, c.Param("id"), c.QueryParam("cursor"))
 		if err != nil {
 			return fail(c, err)
 		}
 		return c.JSON(200, out)
-	}))
+	})))
 	e.POST("/log-queries/:id/cancel", protect(func(c *echo.Context, a query.ActorRef) error {
 		if err := q.Cancel(c.Request().Context(), a, c.Param("id")); err != nil {
 			return fail(c, err)
 		}
 		return c.NoContent(204)
 	}))
-	e.GET("/log-queries/:id/download", protect(func(c *echo.Context, a query.ActorRef) error {
+	e.GET("/log-queries/:id/download", protect(admitted(func(c *echo.Context, a query.ActorRef) error {
 		rows, err := q.Download(c.Request().Context(), a, c.Param("id"))
 		if err != nil {
 			return fail(c, err)
 		}
 		c.Response().Header().Set("Content-Disposition", `attachment; filename="gatebeam-logs.json"`)
 		return c.JSON(200, rows)
-	}))
+	})))
 }

@@ -12,6 +12,8 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -89,11 +91,13 @@ func meteredPool(t *testing.T, p *pgxpool.Pool) (*pgxpool.Pool, *wireMeter) {
 	return out, meter
 }
 
-// logQueryReader is an active readonly account with a grant on one site and
-// a bearer token whose only action is view, scoped to that site.
+// logQueryReader is an active readonly account with a grant on one site,
+// and one credential of that account: a bearer token whose only action is
+// view, scoped to that site, or a session when session is set.
 type logQueryReader struct {
-	actor query.ActorRef
-	token string
+	actor   query.ActorRef
+	token   string
+	session string
 }
 
 // newLogQuerySite creates a site with one revision and returns its ID.
@@ -147,6 +151,18 @@ func newLogQueryToken(t *testing.T, p *pgxpool.Pool, account, site string) logQu
 	raw, _ := ids.Random()
 	execSQL(t, p, `INSERT INTO identity_tokens(id,account_id,digest,auth_version,actions,site_ids,expires) VALUES($1,$2,$3,1,ARRAY['view'],ARRAY[$4],now()+interval '1 hour')`, id, account, ids.Digest(raw), site)
 	return logQueryReader{actor: query.ActorRef{UserID: account, CredentialKind: "token", CredentialID: id, AuthVersion: 1}, token: raw}
+}
+
+// newLogQuerySession adds a session to account and returns the account with
+// that session as a logQueryReader.
+func newLogQuerySession(t *testing.T, p *pgxpool.Pool, account string) logQueryReader {
+	t.Helper()
+	ids := credential.New()
+	id, _ := ids.NewID()
+	raw, _ := ids.Random()
+	csrf, _ := ids.Random()
+	execSQL(t, p, `INSERT INTO identity_sessions(id,account_id,token_hash,csrf_hash,auth_version,expires)VALUES($1,$2,$3,$4,1,now()+interval '1 hour')`, id, account, ids.Digest(raw), ids.Digest(csrf))
+	return logQueryReader{actor: query.ActorRef{UserID: account, CredentialKind: "session", CredentialID: id, AuthVersion: 1}, session: raw}
 }
 
 // accessRows returns n access-log rows of site, one per second.
@@ -251,12 +267,21 @@ func logQueryAPI(t *testing.T, p *pgxpool.Pool) http.Handler {
 	return h
 }
 
-// get sends GET path to h with r's bearer token and returns the response.
-func (r logQueryReader) get(h http.Handler, path string) *httptest.ResponseRecorder {
+// request returns GET path with r's credential.
+func (r logQueryReader) request(path string) *http.Request {
 	req := httptest.NewRequest("GET", path, nil)
-	req.Header.Set("Authorization", "Bearer "+r.token)
+	if r.session != "" {
+		req.AddCookie(&http.Cookie{Name: "gatebeam-dev", Value: r.session})
+	} else {
+		req.Header.Set("Authorization", "Bearer "+r.token)
+	}
+	return req
+}
+
+// get sends GET path to h with r's credential and returns the response.
+func (r logQueryReader) get(h http.Handler, path string) *httptest.ResponseRecorder {
 	res := httptest.NewRecorder()
-	h.ServeHTTP(res, req)
+	h.ServeHTTP(res, r.request(path))
 	return res
 }
 
@@ -422,5 +447,249 @@ func TestLogQueryReadsSkipManifestObjectList(t *testing.T) {
 	}
 	if received := meter.received.Load(); received >= stored/10 {
 		t.Errorf("download received %d bytes from PostgreSQL, want less than a tenth of the %d-byte stored object list", received, stored)
+	}
+}
+
+// logQueryReadMarkKey is the request context key of a *logQueryReadMark.
+type logQueryReadMarkKey struct{}
+
+// logQueryReadMark goes in a request's context for the tracer of
+// logQueryReadPool, which counts the request's statements on the log-query
+// job store, the observability_queries table. A mark from
+// newLogQueryReadHold also makes the tracer hold each such statement until
+// the mark is freed.
+type logQueryReadMark struct {
+	statements atomic.Int64
+	release    chan struct{}
+	held       chan struct{}
+	holdOnce   sync.Once
+	freeOnce   sync.Once
+}
+
+// newLogQueryReadHold returns a mark whose request's job-store statements
+// wait until the mark is freed.
+func newLogQueryReadHold() *logQueryReadMark {
+	return &logQueryReadMark{release: make(chan struct{}), held: make(chan struct{})}
+}
+
+// free lets the held statements of m's request, and its later ones, run.
+func (m *logQueryReadMark) free() {
+	if m.release != nil {
+		m.freeOnce.Do(func() { close(m.release) })
+	}
+}
+
+// logQueryReadTracer is the pool tracer of logQueryReadPool.
+type logQueryReadTracer struct{}
+
+func (logQueryReadTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	m, ok := ctx.Value(logQueryReadMarkKey{}).(*logQueryReadMark)
+	if !ok || !strings.Contains(data.SQL, "observability_queries") {
+		return ctx
+	}
+	m.statements.Add(1)
+	if m.release != nil {
+		m.holdOnce.Do(func() { close(m.held) })
+		<-m.release
+	}
+	return ctx
+}
+func (logQueryReadTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// logQueryReadPool opens a pool on p's database and schema, with p's
+// settings, whose tracer is logQueryReadTracer.
+func logQueryReadPool(t *testing.T, p *pgxpool.Pool) *pgxpool.Pool {
+	t.Helper()
+	cfg := p.Config()
+	cfg.ConnConfig.Tracer = logQueryReadTracer{}
+	out, e := pgxpool.NewWithConfig(t.Context(), cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(out.Close)
+	return out
+}
+
+// logQueryReadWait bounds how long waitHeld waits.
+const logQueryReadWait = 5 * time.Second
+
+// logQueryReadCall is a request served in a goroutine of its own.
+type logQueryReadCall struct {
+	mark *logQueryReadMark
+	res  *httptest.ResponseRecorder
+	done chan struct{}
+}
+
+// logQueryReadStart starts serving req on h, with mark in its context, in a
+// new goroutine, and returns without waiting for it. A cleanup of t frees
+// mark and waits for the request to return.
+func logQueryReadStart(t *testing.T, h http.Handler, req *http.Request, mark *logQueryReadMark) *logQueryReadCall {
+	t.Helper()
+	c := &logQueryReadCall{mark: mark, res: httptest.NewRecorder(), done: make(chan struct{})}
+	req = req.WithContext(context.WithValue(req.Context(), logQueryReadMarkKey{}, mark))
+	go func() {
+		defer close(c.done)
+		h.ServeHTTP(c.res, req)
+	}()
+	t.Cleanup(func() {
+		mark.free()
+		<-c.done
+	})
+	return c
+}
+
+// waitHeld returns once a job-store statement of c's request is held. It
+// fails the test when the request returns first, or when logQueryReadWait
+// passes.
+func (c *logQueryReadCall) waitHeld(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.mark.held:
+	case <-c.done:
+		t.Fatalf("request returned %d %.200s before a job-store statement of it was held", c.res.Code, strings.TrimSpace(c.res.Body.String()))
+	case <-time.After(logQueryReadWait):
+		t.Fatalf("no job-store statement of the request was held within %v", logQueryReadWait)
+	}
+}
+
+// finish frees c's mark, waits for c's request to return and returns its
+// response.
+func (c *logQueryReadCall) finish() *httptest.ResponseRecorder {
+	c.mark.free()
+	<-c.done
+	return c.res
+}
+
+// logQueryReadCounted serves req on h with a mark that counts the request's
+// job-store statements without holding them, and returns the response and
+// that count.
+func logQueryReadCounted(h http.Handler, req *http.Request) (*httptest.ResponseRecorder, int64) {
+	m := &logQueryReadMark{}
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, req.WithContext(context.WithValue(req.Context(), logQueryReadMarkKey{}, m)))
+	return res, m.statements.Load()
+}
+
+// logQueryReadBusy reports whether res is 503 with a non-empty X-Request-ID,
+// no Retry-After header, and a body of exactly code unavailable, message
+// service busy and that X-Request-ID as request_id.
+func logQueryReadBusy(res *httptest.ResponseRecorder) bool {
+	var body map[string]string
+	id := res.Header().Get("X-Request-ID")
+	return json.Unmarshal(res.Body.Bytes(), &body) == nil && res.Code == 503 && len(body) == 3 && body["code"] == "unavailable" && body["message"] == "service busy" && id != "" && body["request_id"] == id && res.Header().Get("Retry-After") == ""
+}
+
+// wantLogQueryReadBusy fails the test unless logQueryReadBusy(res).
+func wantLogQueryReadBusy(t *testing.T, what string, res *httptest.ResponseRecorder) {
+	t.Helper()
+	if !logQueryReadBusy(res) {
+		t.Errorf("%s returned %d %.200s with X-Request-ID %q and Retry-After %q, want 503 with a non-empty X-Request-ID, no Retry-After and a body of only code unavailable, message service busy and the X-Request-ID as request_id", what, res.Code, strings.TrimSpace(res.Body.String()), res.Header().Get("X-Request-ID"), res.Header().Get("Retry-After"))
+	}
+}
+
+func TestLogQueryResultReadOverItsAccountsLimitIsRefusedBusyWithoutReadingTheJob(t *testing.T) {
+	p := testkit.Postgres(t)
+	site := newLogQuerySite(t, p)
+	owner := newLogQueryReader(t, p, site)
+	id := completedLogQuery(t, p, owner, site, accessRows(site, 1))
+	h := logQueryAPI(t, logQueryReadPool(t, p))
+	held := logQueryReadStart(t, h, owner.request("/log-queries/"+id+"/download"), newLogQueryReadHold())
+	held.waitHeld(t)
+
+	for _, path := range []string{"/log-queries/" + id, "/log-queries/" + id + "/download"} {
+		res, statements := logQueryReadCounted(h, owner.request(path))
+		wantLogQueryReadBusy(t, "GET "+path+" while the owner's download is held", res)
+		if statements != 0 {
+			t.Errorf("GET %s while the owner's download is held ran %d job-store statements, want none", path, statements)
+		}
+	}
+	if res := held.finish(); res.Code != 200 {
+		t.Errorf("held download returned %d %.200s once freed, want 200", res.Code, strings.TrimSpace(res.Body.String()))
+	}
+}
+
+func TestLogQueryResultReadLimitIsSharedByAnAccountsCredentials(t *testing.T) {
+	p := testkit.Postgres(t)
+	site := newLogQuerySite(t, p)
+	token := newLogQueryReader(t, p, site)
+	session := newLogQuerySession(t, p, token.actor.UserID)
+	other := newLogQueryReader(t, p, site)
+	tokenJob := completedLogQuery(t, p, token, site, accessRows(site, 1))
+	sessionJob := completedLogQuery(t, p, session, site, accessRows(site, 1))
+	otherJob := completedLogQuery(t, p, other, site, accessRows(site, 1))
+	h := logQueryAPI(t, logQueryReadPool(t, p))
+	held := logQueryReadStart(t, h, token.request("/log-queries/"+tokenJob+"/download"), newLogQueryReadHold())
+	held.waitHeld(t)
+
+	for _, path := range []string{"/log-queries/" + sessionJob, "/log-queries/" + sessionJob + "/download"} {
+		res, statements := logQueryReadCounted(h, session.request(path))
+		wantLogQueryReadBusy(t, "the account's session's GET "+path+" while its token's download is held", res)
+		if statements != 0 {
+			t.Errorf("the account's session's GET %s ran %d job-store statements, want none", path, statements)
+		}
+	}
+	if res := other.get(h, "/log-queries/"+otherJob+"/download"); res.Code != 200 {
+		t.Errorf("another account's download while the first account's download is held returned %d %.200s, want 200", res.Code, strings.TrimSpace(res.Body.String()))
+	}
+	if res := held.finish(); res.Code != 200 {
+		t.Errorf("held download returned %d %.200s once freed, want 200", res.Code, strings.TrimSpace(res.Body.String()))
+	}
+}
+
+func TestLogQueryResultReadsAreLimitedAcrossAccounts(t *testing.T) {
+	p := testkit.Postgres(t)
+	site := newLogQuerySite(t, p)
+	readers := []logQueryReader{newLogQueryReader(t, p, site), newLogQueryReader(t, p, site), newLogQueryReader(t, p, site)}
+	jobs := make([]string, len(readers))
+	for i, r := range readers {
+		jobs[i] = completedLogQuery(t, p, r, site, accessRows(site, 1))
+	}
+	h := logQueryAPI(t, logQueryReadPool(t, p))
+	download := func(i int) string { return "/log-queries/" + jobs[i] + "/download" }
+	first := logQueryReadStart(t, h, readers[0].request(download(0)), newLogQueryReadHold())
+	second := logQueryReadStart(t, h, readers[1].request(download(1)), newLogQueryReadHold())
+	first.waitHeld(t)
+	second.waitHeld(t)
+
+	res, statements := logQueryReadCounted(h, readers[2].request(download(2)))
+	wantLogQueryReadBusy(t, "third account's download while two other accounts' downloads are held", res)
+	if statements != 0 {
+		t.Errorf("third account's download while two other accounts' downloads are held ran %d job-store statements, want none", statements)
+	}
+	if res := first.finish(); res.Code != 200 {
+		t.Errorf("first held download returned %d %.200s once freed, want 200", res.Code, strings.TrimSpace(res.Body.String()))
+	}
+	if res := readers[2].get(h, download(2)); res.Code != 200 {
+		t.Errorf("third account's download, sent after the first held download had returned, got %d %.200s, want 200", res.Code, strings.TrimSpace(res.Body.String()))
+	}
+	if res := second.finish(); res.Code != 200 {
+		t.Errorf("second held download returned %d %.200s once freed, want 200", res.Code, strings.TrimSpace(res.Body.String()))
+	}
+}
+
+func TestLogQueryResultReadFreesItsSlotWhenItReturns(t *testing.T) {
+	p := testkit.Postgres(t)
+	site := newLogQuerySite(t, p)
+	owner := newLogQueryReader(t, p, site)
+	succeeded := completedLogQuery(t, p, owner, site, accessRows(site, 1))
+	queued := submitLogQuery(t, p, owner, site)
+	h := logQueryAPI(t, logQueryReadPool(t, p))
+	for _, c := range []struct {
+		name, path string
+		status     int
+	}{
+		{"page of a succeeded job", "/log-queries/" + succeeded, 200},
+		{"download of a queued job", "/log-queries/" + queued + "/download", 409},
+	} {
+		held := logQueryReadStart(t, h, owner.request(c.path), newLogQueryReadHold())
+		held.waitHeld(t)
+		if res := held.finish(); res.Code != c.status {
+			t.Fatalf("held %s returned %d %.200s once freed, want %d", c.name, res.Code, strings.TrimSpace(res.Body.String()), c.status)
+		}
+		for _, next := range []string{"/log-queries/" + succeeded, "/log-queries/" + succeeded + "/download"} {
+			if res := owner.get(h, next); res.Code != 200 {
+				t.Errorf("GET %s after the held %s answered %d returned %d %.200s, want 200", next, c.name, c.status, res.Code, strings.TrimSpace(res.Body.String()))
+			}
+		}
 	}
 }
