@@ -14,11 +14,24 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// localSMTP answers every lookup with one documentation address and connects
+// every dial to the local SMTP listener.
+type localSMTP struct{ address string }
+
+func (localSMTP) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
+	return []netip.Addr{netip.MustParseAddr("192.0.2.25")}, nil
+}
+
+func (l localSMTP) DialContext(ctx context.Context, network, _ string) (net.Conn, error) {
+	return (&net.Dialer{}).DialContext(ctx, network, l.address)
+}
 
 // Actual provider adapters communicate only with these owned loopback servers.
 func localProviders(t *testing.T) (app.Sender, app.Sender, domain.Channel, *atomic.Bool, *atomic.Int32, *atomic.Int32) {
@@ -101,6 +114,8 @@ func localProviders(t *testing.T) (app.Sender, app.Sender, domain.Channel, *atom
 			}()
 		}
 	}()
-	smtpChannel := domain.Channel{Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port, TLSMode: "implicit", From: "sender@example.test", Recipient: "receiver@example.test", Username: "test"}
-	return telegramAdapter.Sender{Client: &http.Client{Transport: transport}}, smtpAdapter.Sender{Roots: telegram.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs}, smtpChannel, fail, &tgCalls, &smtpCalls
+	// example.com is a name the httptest certificate holds.
+	smtpChannel := domain.Channel{Host: "example.com", Port: listener.Addr().(*net.TCPAddr).Port, TLSMode: "implicit", From: "sender@example.test", Recipient: "receiver@example.test", Username: "test"}
+	smtpNetwork := localSMTP{address: listener.Addr().String()}
+	return telegramAdapter.Sender{Client: &http.Client{Transport: transport}}, smtpAdapter.Sender{Roots: telegram.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs, Resolver: smtpNetwork, Dialer: smtpNetwork}, smtpChannel, fail, &tgCalls, &smtpCalls
 }

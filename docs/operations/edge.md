@@ -34,7 +34,7 @@ Stop 仅向所拥有子进程发送固定 QUIT；超出有界退出预算后终�
 
 ## 健康、私网 DNS 与渐进迁移检测
 
-edge profile 的独立 worker 只需自己的数据库凭据与 `worker.json`，不读取 API identity key、management 私钥或 CA signer；示例见 `deploy/edge/worker.example.json`。worker 没有 Docker socket，不执行 Nginx。`protected_networks` 必须覆盖实际 API、数据库、CA 和其他控制服务；管理 API 的单地址也自动保护，metadata、loopback、link-local 始终拒绝。目标私网 CIDR 仍取已验证目标组配置，每次 DNS 刷新重新核验全部答案，错误或混合不安全答案使整次刷新失败，不接受部分安全答案。
+edge profile 的独立 worker 只需自己的数据库凭据与 `worker.json`，不读取 API identity key、management 私钥或 CA signer；示例见 `deploy/edge/worker.example.json`。worker 没有 Docker socket，不执行 Nginx。`protected_networks` 必须覆盖实际 API、数据库、CA 和其他控制服务；管理 API 的单地址也自动保护，metadata、loopback、link-local 始终拒绝。Nginx、管理 API 和后台任务三类角色运行时构建的保护列表还包含 compose 节点本地网段 `172.31.0.0/29`（node-private）和 `172.29.0.0/29`（query-egress）的全部地址：该保护在运行时加入，按旧模板渲染的节点无需修改配置文件；这两个网段内的地址不能通过 `POST /management-peers` 登记为管理上游。宿主机在这两个网段之外的地址不在这项保护之内，需要时列入 `protected_networks`。目标私网 CIDR 仍取已验证目标组配置，每次 DNS 刷新重新核验全部答案，错误或混合不安全答案使整次刷新失败，不接受部分安全答案。worker 投递 SMTP 告警同样遵守该 worker 的保护列表，见 `docs/operations/notifications.md`。
 
 健康默认间隔 5 秒、单探针超时 2 秒、连续 3 次失败剔除、连续 2 次成功恢复，可用目标组 health policy 配置。worker 轮转检查当前已验证快照，一组间隔指上次完成后的最小等待，组数或慢探针会使实际间隔更长。每组最多 8 个并发探针，事务外整组 DNS 解析共享最多 5 秒预算。所需组预算为 `ceil(解析后端点数/8) × timeout + 5秒`，下限 30 秒、上限 65 秒；默认 2 秒超时最多支持 240 个解析端点（100 个端点预算 31 秒），60 秒超时最多支持 8 个端点。候选 DNS 准备及最终绑定在激活前拒绝超容量组，错误要求减少成员/DNS 答案或缩短 health timeout；不把不能完成采样的组伪装成健康。显式合法超时保留，组预算取消时不提交部分结果。HTTP Host、连接 IP 和 TLS 验证名称独立，使用标准 HTTPS 链/名称验证与配置的标准客户端证书，不跟随跳转、不重试、不注入特殊标头。当前站点材料缺失时 HTTPS 健康检查明确 unavailable，不以跳过验证取得成功。
 

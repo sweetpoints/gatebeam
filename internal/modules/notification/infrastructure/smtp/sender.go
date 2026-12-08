@@ -7,15 +7,86 @@ import (
 	"crypto/x509"
 	"fmt"
 	"gatebeam/internal/modules/notification/domain"
+	"gatebeam/internal/platform/egress"
 	"net"
 	"net/mail"
+	"net/netip"
 	mailsmtp "net/smtp"
-	"strconv"
 	"strings"
 	"time"
 )
 
-type Sender struct{ Roots *x509.CertPool }
+// Sender resolves the channel host once and connects only when no answer is an
+// address that egress.Denied refuses for Protected; it then dials those
+// answers. TLS verification and AUTH use the channel host as the server name.
+// The zero value applies the rule with no Protected networks.
+type Sender struct {
+	Roots     *x509.CertPool
+	Protected []netip.Prefix
+	// Resolver and Dialer, when not nil, replace the system resolver and TCP
+	// dialer.
+	Resolver Resolver
+	Dialer   Dialer
+}
+
+type Resolver interface {
+	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
+}
+
+type Dialer interface {
+	DialContext(ctx context.Context, network, address string) (net.Conn, error)
+}
+
+// connect resolves host, where a literal address is its only answer, refuses
+// the whole answer set when egress.Denied refuses any answer, and dials the
+// answers in turn. Resolving and connecting share the 5 second dial budget.
+func (s Sender) connect(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	answers := []netip.Addr{}
+	if literal, err := netip.ParseAddr(host); err == nil {
+		answers = append(answers, literal)
+	} else {
+		resolver := s.Resolver
+		if resolver == nil {
+			resolver = net.DefaultResolver
+		}
+		if answers, err = resolver.LookupNetIP(ctx, "ip", host); err != nil {
+			return nil, err
+		}
+	}
+	if len(answers) == 0 {
+		return nil, domain.ErrDelivery
+	}
+	for _, answer := range answers {
+		if egress.Denied(answer, s.Protected) {
+			return nil, domain.ErrDelivery
+		}
+	}
+	dialer := s.Dialer
+	if dialer == nil {
+		dialer = &net.Dialer{}
+	}
+	var err error
+	for i, answer := range answers {
+		// Split what remains of the budget between the answers left, as
+		// net.Dialer does for the addresses it dials in turn.
+		deadline, _ := ctx.Deadline()
+		left := time.Until(deadline)
+		part := left / time.Duration(len(answers)-i)
+		if part < 2*time.Second {
+			part = min(left, 2*time.Second)
+		}
+		attempt, cancelAttempt := context.WithTimeout(ctx, part)
+		var conn net.Conn
+		conn, err = dialer.DialContext(attempt, "tcp", netip.AddrPortFrom(answer.Unmap(), port).String())
+		cancelAttempt()
+		if err == nil {
+			return conn, nil
+		}
+	}
+	return nil, err
+}
 
 func (s Sender) Send(ctx context.Context, c domain.Channel, secret []byte, message string) (err error) {
 	// Every protocol/peer error is collapsed before returning to application code.
@@ -37,7 +108,7 @@ func (s Sender) Send(ctx context.Context, c domain.Channel, secret []byte, messa
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	conn, e := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+	conn, e := s.connect(ctx, c.Host, uint16(c.Port))
 	if e != nil {
 		return e
 	}

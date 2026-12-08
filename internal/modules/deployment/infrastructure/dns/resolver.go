@@ -4,6 +4,7 @@ package dns
 import (
 	"context"
 	"errors"
+	"gatebeam/internal/platform/egress"
 	"net"
 	"net/netip"
 	"strings"
@@ -21,20 +22,13 @@ type Resolver struct {
 	Timeout            time.Duration
 }
 
+// Check refuses every address egress.Denied refuses, even when an operator
+// authorizes the containing private network, and then accepts only a private
+// address inside allowed.
 func Check(ip netip.Addr, allowed, protected []netip.Prefix) error {
 	ip = ip.Unmap()
-	// Provider metadata addresses inside ULA ranges remain forbidden even when
-	// an operator authorizes the containing private network.
-	if ip == netip.MustParseAddr("fd00:ec2::254") || ip == netip.MustParseAddr("fd20:ce::254") {
+	if egress.Denied(ip, protected) || !ip.IsPrivate() {
 		return ErrForbidden
-	}
-	if !ip.IsValid() || ip.Zone() != "" || !ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return ErrForbidden
-	}
-	for _, p := range protected {
-		if p.Contains(ip) {
-			return ErrForbidden
-		}
 	}
 	for _, p := range allowed {
 		if p.Contains(ip) {

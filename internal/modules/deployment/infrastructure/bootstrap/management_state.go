@@ -101,13 +101,18 @@ func UpdateManagementState(path string, primary, peer netip.AddrPort, address st
 	})
 }
 
-// RegisterManagementPeer stages a new endpoint inside an existing protection
-// boundary. Only a separate maintenance confirmation can start routing to it.
+// dynamicPeerAllowed reports whether a dynamic management peer may have
+// address: inside a protected network and outside domain.NodeLocalNetworks.
+func dynamicPeerAllowed(address netip.Addr, protected []netip.Prefix) bool {
+	return !domain.NodeLocal(address) && slices.ContainsFunc(protected, func(prefix netip.Prefix) bool { return prefix.Contains(address) })
+}
+
+// RegisterManagementPeer stages a new endpoint that dynamicPeerAllowed accepts.
+// Only a separate maintenance confirmation can start routing to it.
 func RegisterManagementPeer(path string, primary, peer netip.AddrPort, address string, protected []netip.Prefix, additional ...netip.AddrPort) (ManagementState, error) {
 	target, err := netip.ParseAddrPort(address)
 	if err != nil || target.String() != address || target.Port() != primary.Port() || !target.Addr().IsPrivate() ||
-		!slices.ContainsFunc(protected, func(prefix netip.Prefix) bool { return prefix.Contains(target.Addr()) }) ||
-		knownManagementAddress(address, primary, peer, additional) {
+		!dynamicPeerAllowed(target.Addr(), protected) || knownManagementAddress(address, primary, peer, additional) {
 		return ManagementState{}, errors.New("new management endpoint must be in an existing protected network")
 	}
 	return changeManagementState(path, primary, peer, additional, func(state *ManagementState) (bool, error) {

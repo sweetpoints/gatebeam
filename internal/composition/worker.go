@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"gatebeam/internal/modules/deployment/application/health"
+	"gatebeam/internal/modules/deployment/domain"
 	"gatebeam/internal/modules/deployment/infrastructure/dns"
 	deploymentpg "gatebeam/internal/modules/deployment/infrastructure/postgres"
 	"gatebeam/internal/modules/deployment/infrastructure/probe"
@@ -81,7 +82,9 @@ func runtimeProtected(cfg bootstrap.Config) ([]netip.Prefix, error) {
 		}
 		out = append(out, p)
 	}
-	return out, nil
+	// Added here rather than at render time, so nodes rendered earlier get
+	// them with no change to their files.
+	return append(out, domain.NodeLocalNetworks()...), nil
 }
 func runWorker(ctx context.Context, cfg bootstrap.Config) error {
 	if cfg.DatabaseFile == "" {

@@ -102,3 +102,32 @@ func TestRegisterManagementPeerKeepsNewProtectedAddressExcluded(t *testing.T) {
 		t.Fatal("staged peer could not be enabled", err)
 	}
 }
+
+func TestRegisterManagementPeerRefusesNodeLocalAddresses(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "management.json")
+	primary := netip.MustParseAddrPort("10.0.0.1:9443")
+	prefixes := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("172.31.0.0/29"), netip.MustParsePrefix("172.29.0.0/29")}
+	initial, err := InitializeManagementState(path, primary, netip.AddrPort{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, address := range []string{"172.31.0.1:9443", "172.31.0.3:9443", "172.31.0.4:9443", "172.29.0.1:9443", "172.29.0.2:9443"} {
+		if _, err := RegisterManagementPeer(path, primary, netip.AddrPort{}, address, prefixes); err == nil {
+			t.Errorf("%s staged as a management peer", address)
+		}
+	}
+	state, err := ReadManagementState(path, primary, netip.AddrPort{})
+	if err != nil || state.Digest() != initial.Digest() {
+		t.Fatalf("management state changed: %+v, %v", state, err)
+	}
+	if _, err := RegisterManagementPeer(path, primary, netip.AddrPort{}, "10.0.0.2:9443", prefixes); err != nil {
+		t.Fatal("peer in the protected network refused", err)
+	}
+}

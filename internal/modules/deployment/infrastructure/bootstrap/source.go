@@ -113,7 +113,7 @@ func (s *Source) ReadWithin(sc transaction.Scope, snapshot app.Snapshot) (edge.R
 		management.AdditionalAPIAddresses = slices.Clone(s.AdditionalAPIAddresses)
 		for _, address := range maintenance.DynamicPeers {
 			peer, err := netip.ParseAddrPort(address)
-			if err != nil || !slices.ContainsFunc(s.ProtectedNetworks, func(prefix netip.Prefix) bool { return prefix.Contains(peer.Addr()) }) {
+			if err != nil || !dynamicPeerAllowed(peer.Addr(), s.ProtectedNetworks) {
 				return edge.RuntimeState{}, domain.ErrInvalid
 			}
 			management.AdditionalAPIAddresses = append(management.AdditionalAPIAddresses, peer)
