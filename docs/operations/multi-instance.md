@@ -97,7 +97,7 @@ Cloudflare DNS 仍由管理员手工切换，可保留两条入口记录，让�
 
 开始前，用现有 goose 迁移命令将数据库更新到发布版本要求的 schema。部署工具在每个批次中记录变更，使用具备数据库和节点管理权限的现有账号。恢复到隔离数据库时，历史升级批次会被隔离，不能直接继续原批次。
 
-`gatebeam-deploy --dry-run --intent /path/intent.json` 只读取显式输入并向 stdout 输出计划。intent 包含 `request` 和 `inventory`；request 提供 `batch_id`、`executor_instance`、`scope`（node、role 或 host）、role 模式下的 `role`，以及变更角色的固定 `images`。inventory 提供两台完整 `nodes`、`schema:30`、已审阅桥接兼容性的 `compatible:true`。缺输入或错误拓扑会失败；该标记仍需实际执行的 schema 版本、原镜像和健康检查佐证。dry-run 不读取 DB 密钥，不调用 gcloud，不创建锁、日志、缓存或临时文件。
+`gatebeam-deploy --dry-run --intent /path/intent.json` 只读取显式输入并向 stdout 输出计划。intent 包含 `request` 和 `inventory`；request 提供 `batch_id`、`executor_instance`、`scope`（node、role 或 host）、role 模式下的 `role`，以及变更角色的固定 `images`。inventory 提供两台完整 `nodes`、`schema:31`、已审阅桥接兼容性的 `compatible:true`。缺输入或错误拓扑会失败；该标记仍需实际执行的 schema 版本、原镜像和健康检查佐证。dry-run 不读取 DB 密钥，不调用 gcloud，不创建锁、日志、缓存或临时文件。
 
 确认输出后，实际运行命令为 `gatebeam-deploy --intent /path/intent.json --config /path/deployment-db.json`。默认每节点排空 60 秒、重新加入后观察 120 秒，显式 drain_seconds/observe_seconds 可在受控范围调整。仅替换 digest 变化的角色；不执行 Compose build/down，不删除 runtime、日志或 spool。镜像先在两边预拉取，在已配置的 LB 中摘除目标成员后等待有限排空；冻结本节点有限的日志偏移，等待实际持久化游标；配置了归档时还必须取得对应批次已提交的归档凭据。worker 在维护模式下停止全局领任务，保留本地收尾，完成后再进入排空。任何缺失凭据都会暂停，不能把 fsync 视为已归档。
 
@@ -113,7 +113,7 @@ Cloudflare DNS 仍由管理员手工切换，可保留两条入口记录，让�
 
 若新容器已完成更新，但第一轮只读验证明确失败，此时管理上游和两个 LB 成员尚未加回，执行器会记录补偿步骤，仅恢复该节点原先批准的镜像，重新完成 API/私网/公网验证、加入和观察，最终批次标为 `rolled_back` 并返回非零结果，另一节点不升级。原计划与补偿步骤同时保留。更新命令的未知结果不能按“验证失败”处理；回退过程本身失败也会暂停。已经重新加回后的观察或基础设施故障会保留健康节点并暂停，需核对具体外部结果后处理。所有回退保留本地证书、撤销和时钟下限，不自动恢复旧 PG 或执行 goose down。
 
-实际预检还会在无网络、只读文件系统、无秘密/持久卷、cap-drop-ALL 的一次性容器中调用当前与候选固定镜像的 `gatebeam --runtime-contract`。输出必须声明支持 schema 30、runtime protocol 1、boot format 1 和 configuration format 3；不能仅凭 inventory 的兼容性确认绕过。该命令在读取任何配置之前返回编译清单。缺少该命令或不满足契约的镜像会被预检拒绝。
+实际预检还会在无网络、只读文件系统、无秘密/持久卷、cap-drop-ALL 的一次性容器中调用当前与候选固定镜像的 `gatebeam --runtime-contract`。输出必须声明支持 schema 31、runtime protocol 1、boot format 1 和 configuration format 3；不能仅凭 inventory 的兼容性确认绕过。该命令在读取任何配置之前返回编译清单。缺少该命令或不满足契约的镜像会被预检拒绝。
 
 已有启用站点的实际云端执行必须提供容量资格记录。可在 intent 增加 `capacity_report_file` 指向受保护 JSON；其内容为 `kind:production`、真实 `required_peak_rps` 和 `trials`。每份 trial 绑定 `node{id,epoch}`、完整 GCP `machine_type` 资源名、四个角色的精确 `images`、每角色 `limits{memory_bytes,nano_cpus,pids}`、`duration_seconds`、`requests`、`errors`、`p95_millis` 和实际 `workload` 描述。各节点的当前及候选镜像组合均须覆盖，相同组合可复用同一 trial。每份至少 10 秒且零错误。每次摘流后由已测的单机或已测的组合承担声明峰值。工具固化规范化内容摘要，并在云端重新核对 VM 类型、宿主实际容器资源限制和固定镜像。该记录必须来自可信的实际测量及人工核对，工具不会凭一个“兼容”确认推断真实业务峰值。没有记录时仍可查看 dry-run 计划，但实际执行会在读取 DB 配置/进行云操作之前被拒绝。
 

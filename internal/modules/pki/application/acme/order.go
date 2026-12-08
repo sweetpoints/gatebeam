@@ -22,6 +22,18 @@ type OrderRepository interface {
 	ReserveSerial(transaction.Scope, domain.IssuerID, domain.Serial) error
 	InsertCertificate(transaction.Scope, domain.IssuedCertificate) error
 	Certificate(transaction.Scope, string) (domain.IssuedCertificate, error)
+	// OrderCounts returns how many orders the principal created after
+	// createdAfter, and how many of its orders are pending or ready and expire
+	// after pendingAfter.
+	OrderCounts(sc transaction.Scope, principal string, createdAfter, pendingAfter time.Time) (created, pending int, err error)
+	// LiveCertificates counts the principal's certificates whose notAfter is
+	// at or after the given time, revoked ones included.
+	LiveCertificates(transaction.Scope, string, time.Time) (int, error)
+	// PruneDeadOrders deletes at most limit orders, of any principal, that
+	// were created before createdBefore, have no certificate, and are invalid
+	// or pending or ready with expires at or before now. It deletes nothing
+	// while another transaction holds the pruning lock for the same schema.
+	PruneDeadOrders(sc transaction.Scope, createdBefore, now time.Time, limit int) error
 }
 type HTTP01 interface {
 	Validate(context.Context, string, string, string) error
@@ -37,20 +49,23 @@ type OrderService struct {
 	validator HTTP01
 	signer    Signer
 	now       Clock
+	limits    issuanceLimiter
 }
 
+// NewOrders applies the issuance limits and dead-order retention that
+// limits.go defines.
 func NewOrders(tx transaction.Runner, r OrderRepository, random Random, v HTTP01, signer Signer, now Clock) *OrderService {
 	if now == nil {
 		now = time.Now
 	}
-	return &OrderService{tx, r, random, v, signer, now}
+	return &OrderService{tx, r, random, v, signer, now, defaultIssuanceLimiter()}
 }
 
 type AccountRef struct{ Directory, ID, Thumbprint string }
 
 // current always locks principal before reading current account state. Key bytes
 // used earlier for JWS verification are not a durable authorization decision.
-func (s *OrderService) current(sc transaction.Scope, ref AccountRef) (domain.Account, domain.Principal, error) {
+func (s *OrderService) current(sc transaction.Scope, ref AccountRef, now time.Time) (domain.Account, domain.Principal, error) {
 	a, e := s.repo.Account(sc, ref.Directory, ref.ID)
 	if e != nil {
 		return a, domain.Principal{}, e
@@ -66,13 +81,13 @@ func (s *OrderService) current(sc transaction.Scope, ref AccountRef) (domain.Acc
 	if a.Status == "deactivated" {
 		return a, p, errors.Join(ErrDenied, domain.ErrAccountDeactivated)
 	}
-	if p.Authorize(ref.Directory, s.now()) != nil || a.Status != "valid" || a.Thumbprint != ref.Thumbprint {
+	if p.Authorize(ref.Directory, now) != nil || a.Status != "valid" || a.Thumbprint != ref.Thumbprint {
 		return a, p, ErrDenied
 	}
 	return a, p, nil
 }
-func (s *OrderService) load(sc transaction.Scope, ref AccountRef, id string) (domain.Order, domain.Account, domain.Principal, error) {
-	a, p, e := s.current(sc, ref)
+func (s *OrderService) load(sc transaction.Scope, ref AccountRef, id string, now time.Time) (domain.Order, domain.Account, domain.Principal, error) {
+	a, p, e := s.current(sc, ref, now)
 	if e != nil {
 		return domain.Order{}, a, p, e
 	}
@@ -83,7 +98,7 @@ func (s *OrderService) load(sc transaction.Scope, ref AccountRef, id string) (do
 	if e != nil {
 		return o, a, p, e
 	}
-	if o.Authorize(p, s.now()) != nil {
+	if o.Authorize(p, now) != nil {
 		return o, a, p, ErrDenied
 	}
 	return o, a, p, nil
@@ -93,13 +108,20 @@ func (s *OrderService) NewOrder(ctx context.Context, ref AccountRef, names []str
 	defer cancel()
 	var out domain.Order
 	e := s.tx.Within(ctx, func(sc transaction.Scope) error {
-		a, p, e := s.current(sc, ref)
+		now := s.now()
+		a, p, e := s.current(sc, ref, now)
 		if e != nil {
 			return e
 		}
 		policy, e := domain.NewPolicy(p.Names, p.Usage)
 		if e != nil || policy.Authorize(names) != nil {
 			return ErrDenied
+		}
+		if e = s.limits.admitOrder(sc, s.repo, p.ID, now); e != nil {
+			return e
+		}
+		if e = s.repo.PruneDeadOrders(sc, now.Add(-DeadOrderRetention), now, DeadOrderBatch); e != nil {
+			return e
 		}
 		id, e := s.random.Random()
 		if e != nil {
@@ -117,7 +139,7 @@ func (s *OrderService) NewOrder(ctx context.Context, ref AccountRef, names []str
 			}
 			ch[i] = domain.Challenge{ID: cid, Name: n, Token: token, Status: "pending"}
 		}
-		o, e := domain.NewOrder(id, a.ID, p, names, ch, s.now())
+		o, e := domain.NewOrder(id, a.ID, p, names, ch, now)
 		if e != nil {
 			return e
 		}
@@ -136,11 +158,12 @@ func (s *OrderService) Order(ctx context.Context, ref AccountRef, id string) (do
 	ctx, cancel := bounded(ctx)
 	defer cancel()
 	var out domain.Order
-	e := s.tx.Within(ctx, func(sc transaction.Scope) error { var e error; out, _, _, e = s.load(sc, ref, id); return e })
+	now := s.now()
+	e := s.tx.Within(ctx, func(sc transaction.Scope) error { var e error; out, _, _, e = s.load(sc, ref, id, now); return e })
 	if e != nil {
 		return domain.Order{}, e
 	}
-	if out.Status != "valid" && !s.now().Before(out.Expires) {
+	if out.Status != "valid" && !now.Before(out.Expires) {
 		out.Status = "invalid"
 	}
 	return out, nil
@@ -150,7 +173,7 @@ func (s *OrderService) Orders(ctx context.Context, ref AccountRef, after string)
 	defer cancel()
 	var out []string
 	e := s.tx.Within(ctx, func(sc transaction.Scope) error {
-		a, _, e := s.current(sc, ref)
+		a, _, e := s.current(sc, ref, s.now())
 		if e != nil {
 			return e
 		}

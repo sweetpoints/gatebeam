@@ -34,7 +34,7 @@ func TestUpgradeTwoIndependentProjectsOnlyRecreatesSelectedRole(t *testing.T) {
 	image := labfixture.Docker(t, "image", "inspect", tag, "--format", "{{.Id}}")
 	desired := "registry.example/gatebeam/api@" + image
 	ops.Images[desired] = tag
-	inventory := upgrade.Inventory{Schema: 30, Compatible: true}
+	inventory := upgrade.Inventory{Schema: 31, Compatible: true}
 	unchanged := map[string]string{}
 	oldAPI := map[string]string{}
 	for _, n := range lab.Nodes {

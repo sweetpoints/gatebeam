@@ -74,7 +74,10 @@ processes. Restrict these files and the destination directory to the CA OS user.
 ## CA process configuration
 
 After applying schema migrations, provide a CA database login with schema
-access and the privileges needed to serve ACME and certificate status. The
+access and the privileges needed to serve ACME and certificate status. That
+login needs DELETE on `pki_orders`, which new-order uses to delete dead orders;
+the `ca` mode refuses to start without it. Grant it no DELETE on certificates,
+serial reservations or revocations. The
 standalone CA serving process and operator commands can use one CA database
 login. The gateway and standalone CA use separate databases.
 
@@ -242,6 +245,28 @@ negative name and missing-proof requests, trusted TLS, automatic renewal,
 automatic renewal after the CA restarts, and CA-offline Nginx restart.
 All owned containers, networks and temporary keys are cleaned up. Logs and
 agent reports are not product artifacts and must not be committed.
+
+## ACME issuance limits and dead orders
+
+All ACME accounts of one principal share its issuance limits, the same in the
+`ca` mode and in the standalone CA. In any 3 hours the principal creates at
+most 300 orders, whatever became of them, and it holds at most 300 unexpired
+pending or ready orders. Finalize issues a certificate only while the principal
+holds fewer than 140 certificates, revoked ones included, whose notAfter plus
+one hour falls in the current second or later. A new-order or finalize over a
+limit gets HTTP 429, without a `Retry-After` header, with the ACME problem type
+`urn:ietf:params:acme:error:rateLimited`, and stores no order, certificate or
+serial reservation. Revocation is never limited. The limits are fixed in the CA
+and no `ca_*` setting changes them.
+
+A dead order issued no certificate and is invalid, or expired while pending or
+ready. The CA keeps it for 7 days after its creation. After that, a new-order
+that creates an order deletes it: each such new-order deletes up to 128 dead
+orders, and skips this while another new-order's deletion has not yet
+committed. Valid orders, certificates, serial reservations and revocations are
+kept permanently, in the control-plane database in the `ca` mode and in the CA
+database in the standalone CA. Watch the size of that database, and use
+`gatebeam-ca disable` for a principal that issues more than it needs.
 
 
 ## Standard revocation and status

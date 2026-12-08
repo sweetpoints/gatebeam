@@ -17,10 +17,13 @@ type Order struct {
 	Expires                          time.Time
 	Challenges                       []Challenge
 	Revision                         int64
+	// Created is when the order was created: NewOrder sets it from the CA
+	// clock; an order stored without it has the database's insert time.
+	Created time.Time
 }
 
 func NewOrder(id, account string, p Principal, names []string, challenges []Challenge, now time.Time) (Order, error) {
-	o := Order{ID: id, AccountID: account, Directory: p.Directory, Status: "pending", Names: slices.Clone(names), Usage: p.Usage, Expires: now.Add(time.Hour), Challenges: challenges, Revision: 1}
+	o := Order{ID: id, AccountID: account, Directory: p.Directory, Status: "pending", Names: slices.Clone(names), Usage: p.Usage, Expires: now.Add(time.Hour), Challenges: challenges, Revision: 1, Created: now}
 	if id == "" || account == "" || len(challenges) != len(names) || o.Authorize(p, now) != nil {
 		return Order{}, ErrPolicy
 	}

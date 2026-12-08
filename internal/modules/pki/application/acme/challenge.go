@@ -13,8 +13,9 @@ func (s *OrderService) Challenge(ctx context.Context, ref AccountRef, id, cid st
 	var account domain.Account
 	var ch domain.Challenge
 	e := s.tx.Within(ctx, func(sc transaction.Scope) error {
+		now := s.now()
 		var e error
-		before, account, _, e = s.load(sc, ref, id)
+		before, account, _, e = s.load(sc, ref, id, now)
 		if e != nil {
 			return e
 		}
@@ -30,7 +31,7 @@ func (s *OrderService) Challenge(ctx context.Context, ref AccountRef, id, cid st
 		if ch.Status == "valid" {
 			return nil
 		}
-		if before.Status != "pending" || ch.Status != "pending" || !s.now().Before(before.Expires) {
+		if before.Status != "pending" || ch.Status != "pending" || !now.Before(before.Expires) {
 			return ErrOrderNotReady
 		}
 		return nil
@@ -48,7 +49,8 @@ func (s *OrderService) Challenge(ctx context.Context, ref AccountRef, id, cid st
 	proof := s.validator.Validate(ctx, ch.Name, ch.Token, ch.Token+"."+account.Thumbprint)
 	var out domain.Order
 	e = s.tx.Within(ctx, func(sc transaction.Scope) error {
-		o, a, _, e := s.load(sc, ref, id)
+		now := s.now()
+		o, a, _, e := s.load(sc, ref, id, now)
 		if e != nil {
 			return e
 		}
@@ -65,7 +67,7 @@ func (s *OrderService) Challenge(ctx context.Context, ref AccountRef, id, cid st
 			return ErrDenied
 		}
 		revision := o.Revision
-		if e = o.CompleteChallenge(cid, proof == nil, s.now()); e != nil {
+		if e = o.CompleteChallenge(cid, proof == nil, now); e != nil {
 			return ErrOrderNotReady
 		}
 		if e = s.repo.SaveOrder(sc, o, revision); e != nil {
