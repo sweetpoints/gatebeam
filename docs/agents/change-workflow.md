@@ -34,11 +34,7 @@ This section applies to a change that closes an embargoed flaw (`AGENTS.md`, **O
 2. Still there, pick the branch name and mark it: `git config branch.<area>/<topic>.embargo <feature-slug>`. The mark stays when `git worktree add` later creates the branch (**Start** above). The hooks scan the branch name too, so it carries the guarantee and leaves the feature slug out. The step is done when `git config --get branch.<area>/<topic>.embargo` prints the slug.
 3. The review of **Review and local runs**, step 2, also checks the drafts and the diff against `CODING_STANDARDS.md`, **Public text of a change that closes an embargoed flaw**. The scan matches the private terms everywhere, names and paths included; what a name says is for the review.
 4. After that review, and any further review of the public text, is settled, run the checks of **Review and local runs**, steps 3 and 4: `scripts/check-touched.py`, and `scripts/check-go.sh` when step 3 asks for it. When one fails in a test as **What the Evidence section says** describes, rerun that script once; when the test fails again, investigate it instead of rerunning. The step is done only when all of them pass and each summary marks its run as evidence for `HEAD`.
-5. Scan the PR body before you publish it, and the squash subject and body before you merge:
-   - `scripts/check-outward-text.py --branch <branch> --text <file>` before `gh pr create`;
-   - the same command on the squash subject and body before `gh pr merge`.
-
-   Each scan is done when it exits 0 without a `not marked` note.
+5. Scan the PR body before you publish it: run `scripts/check-outward-text.py --branch <branch> --text <file>` before `gh pr create`. The scan is done when it exits 0 without a `not marked` note. `scripts/merge-pr.py` (**Merge** below) runs the same scan on the squash subject and body before it merges; run it with `--dry-run` first, and merge only when that run exits 0 without a `not marked` note.
 
 ## Red runs against the base
 
@@ -82,20 +78,21 @@ A `scripts/test_*.py` test has no overlay. Run it by name, `python3 -m unittest 
 ## Merge
 
 ```sh
-gh pr merge <n> --squash --match-head-commit <sha> --subject "<title>" --body-file <file>
+python3 scripts/merge-pr.py <n> --message <file> [--release <version>] [--dry-run]
 ```
 
-- `<sha>` is the full 40-character SHA from `gh pr view <n> --json headRefOid --jq .headRefOid`. A short SHA is rejected.
-- The subject and body are the reviewed commit message, with no `(#n)` suffix.
-- When `main` has moved since the head was pushed, run `git fetch origin`, `git rebase origin/main` and `git push --force-with-lease`. Then wait for `Full acceptance` on the new head and merge with its SHA. Whether the Evidence keeps its runs is in **What the Evidence section says** above.
+`<file>` holds the reviewed commit message (**Review and local runs**, step 2). The script squash-merges with the full head SHA in `--match-head-commit`. Its docstring lists what it checks first, such as that the required checks passed on a head that contains a freshly fetched `origin/main`; it stops at the first check that fails. `--dry-run` runs every check and prints the merge command instead of running it.
+
+- When `main` has moved since the head was pushed, the script refuses. Run `git fetch origin`, `git rebase origin/main` and `git push --force-with-lease`. Then wait for `Full acceptance` on the new head and run the script again. Whether the Evidence keeps its runs is in **What the Evidence section says** above.
 - When a required check fails in a test that the change cannot affect, because the diff changes nothing the test or its stage depends on, such as a package the test imports, a file it reads, or a script, fixture, image or other test that its stage's command runs or builds:
   - Apply the routing rule (`docs/agents/issue-tracker.md`) to what you will write. Search issues in every state for the test name, `gh issue list --state all --search <TestName>`, and comment on a match, or else open a `bug` issue labelled `needs-triage`. Either way, give the failed job's URL and attempt, the failing output lines, and why the change cannot cause the failure.
   - Once the run has finished, run `gh run rerun <run-id> --failed` once. When the test fails again on the same head, investigate it instead of rerunning.
-- A pull request that changes `VERSION` publishes a release when it merges (`AGENTS.md`, **Merging**).
+- A pull request that changes `VERSION` can publish a release (`AGENTS.md`, **Merging**). The script merges it only with `--release <version>`, where `<version>` is the new `VERSION`.
 
 ## After the merge
 
+GitHub deletes a pull request's head branch when it merges the pull request, because the repository's `delete_branch_on_merge` setting is on, so the cleanup is local only.
+
 1. Leave the worktree. In Claude Code, call `ExitWorktree` and keep the worktree, so that `.scratch/` becomes writable.
 2. Run `git fetch origin`, then add `**Fixed in:** <merge commit>` under the ticket's `**Status:**` line (`docs/agents/issue-tracker.md`, **Close**).
-3. Run `git worktree remove <path>`, then `git branch -D <branch>`. Use `-D`: git counts a squash-merged branch as unmerged, so `-d` refuses to delete it.
-4. In the main checkout, run `git pull --ff-only`.
+3. From the main checkout, with `main` checked out there, run `python3 scripts/cleanup-merged.py <n>`. It removes the linked worktree that has the pull request's branch checked out, without `--force`, and deletes that local branch, when they exist; then it fast-forwards `main` with `git pull --ff-only`. Its docstring lists what it checks, such as that the merge commit on a freshly fetched `origin/main` has the local branch's tree; it stops at the first check that fails.
