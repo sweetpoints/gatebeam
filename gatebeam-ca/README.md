@@ -86,8 +86,13 @@ gatebeam-ca initialize-continuity -database-file /secure/ca-runtime.dsn \
 
 A missing, mismatched or rolled-back checkpoint prevents online status signing
 and issuance. Initialization cannot replace an existing checkpoint. The
-checkpoint is durably advanced before committing a revocation. An interrupted
-write or unconfirmed commit must be investigated before the CA is restarted.
+checkpoint is durably advanced before committing a revocation. From then on,
+cancelling the request or command that asked for the revocation does not stop
+its commit: for example a client disconnect, Ctrl-C or SIGTERM to
+`gatebeam-ca revoke`, or an expired caller timeout. The commit runs under a
+timeout of its own. A crash during a revocation, an interrupted checkpoint
+write, or a commit that fails or stays unconfirmed must be investigated before
+the CA is restarted.
 
 Restore copied database data into an isolated database without pointing the
 live CA at it. If authoritative revocation continuity cannot be established,

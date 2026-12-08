@@ -35,6 +35,8 @@ type Repository interface {
 	Certificate(transaction.Scope, string) (domain.IssuedCertificate, error)
 	AuthorizedNames(transaction.Scope, string, time.Time) ([]string, error)
 	Status(transaction.Scope, domain.IssuerID, domain.Serial) (Record, error)
+	// The continuity-enabled store advances its checkpoint before Revoke
+	// returns nil, so a use case calls Revoke last in its transaction.
 	Revoke(transaction.Scope, domain.IssuerID, domain.Revocation) error
 	ReserveResponder(transaction.Scope, domain.IssuerID, domain.Serial, []byte) error
 	CRLSnapshot(transaction.Scope, domain.IssuerID) (int64, []domain.Revocation, error)
