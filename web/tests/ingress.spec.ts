@@ -144,6 +144,16 @@ test('真实入口：草稿隔离、共享权限、选站发布、恢复结果�
         await page.getByRole('button',{name:'保存站点草稿',exact:true}).click();expect((await saved).status()).toBe(200);await expect(page.getByText('站点草稿已保存',{exact:true})).toBeVisible();
         const after=await(await page.request.get('/sites/'+alphaID)).json();expect(after.revision).toBe(before.revision+2);expect(after.draft.maintenance.message).toBe('own-group-then-draft');
     });
+    await test.step('保存含 // 的拒绝路径时显示服务端校验错误，草稿不变',async()=>{
+        await openSite(alphaID);
+        const before=await(await page.request.get('/sites/'+alphaID)).json();
+        await page.getByLabel('拒绝路径').fill('//');
+        const rejected=page.waitForResponse(r=>r.request().method()==='PUT'&&new URL(r.url()).pathname==='/sites/'+alphaID+'/draft');
+        await page.getByRole('button',{name:'保存站点草稿',exact:true}).click();expect((await rejected).status()).toBe(400);
+        await expect(page.getByRole('alert')).toContainText('配置未通过服务端校验，请核对表单。');
+        const after=await(await page.request.get('/sites/'+alphaID)).json();expect(after.revision).toBe(before.revision);expect(after.draft.access.deny_paths).toEqual(before.draft.access.deny_paths);
+        await page.getByLabel('拒绝路径').fill('');
+    });
     await test.step('候选 A/B diff、prepare 与旧 poll 的响应归属和审阅身份',async()=>{
         const current=await siteList(),aSite=current.find((s:any)=>s.id===alphaID),bSite=current.find((s:any)=>s.id===betaID);
         const prepareAPI=async(site:any)=>{const response=await page.request.post('/releases/prepare',{headers,data:{site_ids:[site.id],expected:{['site:'+site.id]:site.revision,['target:'+target.id]:target.revision}}});expect(response.status()).toBe(201);return response.json()};

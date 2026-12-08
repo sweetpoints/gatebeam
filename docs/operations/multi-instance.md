@@ -89,6 +89,8 @@ Cloudflare DNS 仍由管理员手工切换，可保留两条入口记录，让�
 
 升级到按凭据目标封装通知 secret 的版本时：批次期间不要更改通道目标或保存通道 secret；最后一个 API 和 worker 实例运行新版本后，立即在 worker 角色运行 `bind-notification-secrets`，再检查 `/alerts` 并对每个通道发送通道测试。在此之前升级后的 worker 不投递旧标签通道，这段时间内用完尝试次数的告警会丢失。按角色或自动回退恢复的旧版 API 重新升级前，不要通过它更改通道目标；经它更改已绑定通道的目标而未提供新 secret 时，所有已升级 worker 的历史 gate 失败，worker 验证随之失败。迁移后不支持把 worker 回退到该版本以下。详见 [告警与通知](notifications.md) 的「升级到按凭据目标封装」。
 
+升级到按解码后形式比较拒绝路径（`deny_paths`）的版本时：每个边缘节点首次用新镜像启动时，按新规则重新编译本机已生效的配置，新规则从这时起在该节点生效，其中包括已存储的编码条目（如 `/%E7%AE%A1%E7%90%86`）与其解码写法拒绝相同的路径；不需要重新发布，也不需要运维操作。规则见 `api/openapi.yaml` 中 `deny_paths` 的说明。滚动升级期间，仍运行旧镜像的节点按旧规则执行，两台节点拒绝的路径不同，直到两台都完成升级。已存储的条目保持原样，升级前能编译的站点配置升级后仍能编译；保存时若保留新规则会拒绝的条目，会返回无效输入，改正后才能保存。
+
 备份宿主模板按 UID/GID 101 运行，仅把本节点受控 `storage_root` 下三个 sealed capsule 目录绑定为只读，backup-spool 绑定为可写。`deploy/backup/gatebeam-backup-export.service` 的 `/srv/gatebeam/storage` 必须与 provision-node 的实际根目录一致；启用 timer 前核对只读 snapshot DB 文件、恢复公共 recipient/epoch、主机上的固定版本二进制与输出目录权限。模板不会读取四个在线秘密目录。
 
 启用业务 mTLS 之前，需在 edge、管理和 worker 的受控配置中提供 `certificate_status_profiles_file`。该文件绑定实际 CA 的标准 OCSP/CRL 地址和可信发行者；不能把示例域名直接当成已配置的证书状态服务。首次空配置仅提供管理入口，不代表业务 mTLS 或 Cloudflare 凭据已完成接入。

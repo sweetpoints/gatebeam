@@ -6,6 +6,7 @@ import (
 	"errors"
 	"gatebeam/internal/modules/ingress/domain"
 	"gatebeam/internal/platform/audit"
+	"gatebeam/internal/platform/denypath"
 	"gatebeam/internal/platform/transaction"
 	"sort"
 	"strconv"
@@ -135,6 +136,15 @@ func refsValid(g Graph, c domain.SiteConfig) error {
 	}
 	return nil
 }
+
+// checkSavedDenyPaths applies the rules that a site save, and no read of
+// stored data, adds to a site's deny paths: denypath.Check.
+func checkSavedDenyPaths(paths []string) error {
+	if denypath.Check(paths) != nil {
+		return domain.ErrInvalid
+	}
+	return nil
+}
 func (s *Service) CreateSite(ctx context.Context, a ActorRef, in CreateSite) (domain.Site, error) {
 	var out domain.Site
 	e := s.within(ctx, a, true, func(sc transaction.Scope) error {
@@ -158,6 +168,9 @@ func (s *Service) CreateSite(ctx context.Context, a ActorRef, in CreateSite) (do
 			return e
 		}
 		if e = in.Config.Normalize(); e != nil {
+			return e
+		}
+		if e = checkSavedDenyPaths(in.Config.Access.DenyPaths); e != nil {
 			return e
 		}
 		if e = s.repo.ValidateSite(in.Config); e != nil {
@@ -205,6 +218,9 @@ func (s *Service) SaveDraft(ctx context.Context, a ActorRef, in Draft, expected 
 			return domain.ErrConflict
 		}
 		if e = in.Config.Normalize(); e != nil {
+			return e
+		}
+		if e = checkSavedDenyPaths(in.Config.Access.DenyPaths); e != nil {
 			return e
 		}
 		if e = s.repo.ValidateSite(in.Config); e != nil {

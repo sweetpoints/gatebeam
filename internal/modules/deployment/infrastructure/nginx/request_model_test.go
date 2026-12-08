@@ -8,14 +8,15 @@ import (
 )
 
 // This file evaluates a compiled nginx.conf for one request, following the
-// documented nginx behaviour that the Host tests rely on: server selection by
-// listen port and host name, $host versus $http_host, the rewrite-phase
-// directives set, if and return, map lookups, exact and prefix locations, and
-// the proxy_set_header Host value of the location that proxies. Some of what
-// it does not model stops the test, for example a variable it does not know,
-// an if condition other than =, != or a single value, a location modifier
-// other than = or ^~, a map include, a rewrite, break, allow or deny
-// directive, or a proxying location without a Host value.
+// documented nginx behaviour that the Host and deny-path tests rely on:
+// server selection by listen port and host name, $host versus $http_host,
+// $request_uri and the normalized $uri (nginxURI), the rewrite-phase
+// directives set, if and return, map lookups, exact and prefix locations,
+// and the proxy_set_header Host value of the location that proxies. Some of
+// what it does not model stops the test, for example a variable it does not
+// know, an if condition other than =, != or a single value, a location
+// modifier other than = or ^~, a map include, a rewrite, break, allow or
+// deny directive, or a proxying location without a Host value.
 
 // confDirective is one directive of a parsed nginx configuration.
 type confDirective struct {
@@ -168,18 +169,20 @@ type modelResult struct {
 	host     string // the location's proxy_set_header Host value for the request
 	location string // selected location, as "<modifier> <path>"
 	// stopped is what answered the request instead of proxying: a return
-	// directive as written, or "default server", "no matching location" or
-	// "location without proxy_pass".
+	// directive as written, or "bad request" (nginxURI), "default server",
+	// "no matching location" or "location without proxy_pass".
 	stopped string
 }
 
 type confRun struct {
-	t              *testing.T
-	req            modelRequest
-	http           []confDirective
-	server         confDirective
-	authority, uri string
-	vars, captures map[string]string
+	t      *testing.T
+	req    modelRequest
+	http   []confDirective
+	server confDirective
+	// requestURI is the request-target without the scheme and authority of
+	// an absolute-form target; uri is nginxURI of its path.
+	authority, requestURI, uri string
+	vars, captures             map[string]string
 }
 
 // hostName lower-cases v, removes the last ":" and the digits after it when
@@ -193,6 +196,56 @@ func hostName(v string) string {
 }
 
 var schemePrefix = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
+
+// nginxURI is the $uri that nginx makes of a request-target path: each
+// percent escape decoded once, then runs of "/" merged and "." and ".."
+// segments resolved on the decoded path, so a decoded "/" separates
+// segments too. A last segment "." or ".." leaves a trailing "/". It
+// reports false where nginx answers 400 instead: an escape that is not "%"
+// and two hex digits, an escape that decodes to NUL, or a ".." above the
+// root.
+func nginxURI(path string) (string, bool) {
+	decoded := make([]byte, 0, len(path))
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if c == '%' {
+			if i+2 >= len(path) {
+				return "", false
+			}
+			v, e := strconv.ParseUint(path[i+1:i+3], 16, 8)
+			if e != nil || v == 0 {
+				return "", false
+			}
+			c = byte(v)
+			i += 2
+		}
+		decoded = append(decoded, c)
+	}
+	var segments []string
+	trailing := false
+	parts := strings.Split(string(decoded), "/")
+	for i, s := range parts[1:] {
+		last := i == len(parts)-2
+		switch s {
+		case "", ".":
+			trailing = last
+		case "..":
+			if len(segments) == 0 {
+				return "", false
+			}
+			segments = segments[:len(segments)-1]
+			trailing = last
+		default:
+			segments = append(segments, s)
+			trailing = false
+		}
+	}
+	uri := "/" + strings.Join(segments, "/")
+	if trailing && len(segments) > 0 {
+		uri += "/"
+	}
+	return uri, true
+}
 
 // runConf evaluates conf, a parsed nginx.conf, for req.
 func runConf(t *testing.T, conf []confDirective, req modelRequest) modelResult {
@@ -220,7 +273,12 @@ func runConf(t *testing.T, conf []confDirective, req modelRequest) modelResult {
 	if req.routedBy != "" {
 		r.authority = req.routedBy
 	}
-	r.uri, _, _ = strings.Cut(path, "?")
+	r.requestURI = path
+	path, _, _ = strings.Cut(path, "?")
+	var valid bool
+	if r.uri, valid = nginxURI(path); !valid {
+		return modelResult{stopped: "bad request"}
+	}
 	name := hostName(req.host)
 	if r.authority != "" {
 		name = hostName(r.authority)
@@ -400,6 +458,10 @@ func (r *confRun) variable(name string) string {
 		return r.req.host
 	case "ssl_server_name":
 		return r.req.sni
+	case "request_uri":
+		return r.requestURI
+	case "uri":
+		return r.uri
 	}
 	for _, m := range directivesNamed(r.http, "map") {
 		if len(m.args) == 2 && m.args[1] == "$"+name {

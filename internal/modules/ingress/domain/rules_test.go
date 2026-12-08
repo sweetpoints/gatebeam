@@ -1,6 +1,9 @@
 package domain
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestSiteRules(t *testing.T) {
 	c := SiteConfig{Enabled: true, Domains: []string{" EXAMPLE.Test. "}, Routes: []Route{{Match: "prefix", Path: "/", Target: TargetRef{ID: "00000000-0000-4000-8000-000000000001"}}, {Match: "prefix", Path: "/api", StripPrefix: true, Target: TargetRef{ID: "00000000-0000-4000-8000-000000000001"}}, {Match: "exact", Path: "/api/item", Target: TargetRef{ID: "00000000-0000-4000-8000-000000000001"}}}}
@@ -174,5 +177,19 @@ func TestOriginPullIdentityRequiresVerifiedClientTLS(t *testing.T) {
 				t.Fatal("invalid origin pull identity configuration accepted")
 			}
 		})
+	}
+}
+
+func TestNormalizeKeepsStoredDenyPathsAsWritten(t *testing.T) {
+	// Normalize also runs on stored configs when they are read for a
+	// release, so it accepts deny paths that only a save now rejects.
+	paths := []string{"//", "/./", "/a//b", "/x/../admin", "/../admin", "/%2F", "/%2E/", "/x/%2e%2e/admin", "/a%2F%2Fb", "/%zz", "/%00",
+		"/.", "/admin/", "/admin", "/Admin", "/admin", "/%E7%AE%A1%E7%90%86", "/%e7%ae%a1%e7%90%86", "/管理", "/admin panel", "/a\tb"}
+	c := SiteConfig{Enabled: true, Domains: []string{"example.test"}, Access: AccessPolicy{DenyPaths: paths}}
+	if e := c.Normalize(); e != nil {
+		t.Fatal(e)
+	}
+	if !slices.Equal(c.Access.DenyPaths, paths) {
+		t.Fatalf("deny paths %q after Normalize, want %q", c.Access.DenyPaths, paths)
 	}
 }
