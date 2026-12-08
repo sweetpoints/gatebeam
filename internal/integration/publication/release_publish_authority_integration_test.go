@@ -27,12 +27,7 @@ func (c releaseClient) expect(method, path string, body any, status int, code st
 // scope, and returns the admin acting through that token.
 func (f *fixture) adminToken(t *testing.T, actions, sites []string) pub.ActorRef {
 	t.Helper()
-	token, _ := f.ids.NewID()
-	f.exec(t, `INSERT INTO identity_tokens(id,account_id,digest,auth_version,actions,site_ids,expires) VALUES($1,$2,$1,1,$3,$4,now()+interval '1 hour')`, token, f.admin.UserID, actions, sites)
-	out := f.admin
-	out.CredentialKind = "token"
-	out.CredentialID = token
-	return out
+	return f.scopedToken(t, f.admin, actions, sites)
 }
 
 func TestReleaseClosureGateIncludesCurrentReferrers(t *testing.T) {
