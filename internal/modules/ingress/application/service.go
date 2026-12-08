@@ -340,51 +340,10 @@ func (s *Service) DeleteSite(ctx context.Context, a ActorRef, id string, expecte
 		return s.event(sc, a, "ingress.site.deleted", id)
 	})
 }
+
+// affected returns the affected sites of id in g (referrerIndex.affected).
 func affected(g Graph, id string) []string {
-	targets := map[string]bool{}
-	for _, t := range g.Targets {
-		if t.ID == id {
-			targets[t.ID] = true
-		}
-		configs := []domain.TargetConfig{t.Config}
-		if t.Published != nil {
-			configs = append(configs, *t.Published)
-		}
-		for _, c := range configs {
-			for _, m := range c.Materials() {
-				if m.ID == id {
-					targets[t.ID] = true
-				}
-			}
-		}
-	}
-	out := []string{}
-	for _, v := range g.Sites {
-		if v.Deleted {
-			continue
-		}
-		found := false
-		configs := []domain.SiteConfig{v.Draft}
-		if v.Published != nil {
-			configs = append(configs, *v.Published)
-		}
-		for _, c := range configs {
-			for _, r := range c.TargetRefs() {
-				if r.ID == id || targets[r.ID] {
-					found = true
-				}
-			}
-			for _, r := range c.Materials() {
-				if r.ID == id {
-					found = true
-				}
-			}
-		}
-		if found {
-			out = append(out, v.ID)
-		}
-	}
-	return unique(out)
+	return indexReferrers(g).affected(id)
 }
 
 // AffectedSites is an internal coordination query. It is never exposed through
@@ -478,6 +437,82 @@ func (s *Service) requireTargetMaterials(sc transaction.Scope, a ActorRef, g Gra
 		}
 	}
 	return nil
+}
+
+// AffectedSitesByResourceWithin answers AffectedSitesWithin for each distinct
+// ID in ids, keyed by ID, from one read lock and one graph read. Caller must
+// already hold the identity watermark. Graph read never upgrades.
+func (s *Service) AffectedSitesByResourceWithin(sc transaction.Scope, ids []string) (map[string][]string, error) {
+	if e := s.repo.ReadLock(sc); e != nil {
+		return nil, e
+	}
+	g, e := s.repo.Graph(sc)
+	if e != nil {
+		return nil, e
+	}
+	index := indexReferrers(g)
+	out := map[string][]string{}
+	for _, id := range ids {
+		if _, done := out[id]; !done {
+			out[id] = index.affected(id)
+		}
+	}
+	return out, nil
+}
+
+// referrerIndex indexes one graph by referenced ID, so that the sites affected
+// by many resources come from one pass over the graph.
+type referrerIndex struct {
+	// sitesByTarget and sitesByMaterial hold the live sites whose draft or
+	// published configuration refers to a target or a material.
+	sitesByTarget, sitesByMaterial map[string][]string
+	// targetsByMaterial holds the targets whose configuration or published
+	// configuration uses a material.
+	targetsByMaterial map[string][]string
+}
+
+func indexReferrers(g Graph) referrerIndex {
+	r := referrerIndex{sitesByTarget: map[string][]string{}, sitesByMaterial: map[string][]string{}, targetsByMaterial: map[string][]string{}}
+	for _, t := range g.Targets {
+		configs := []domain.TargetConfig{t.Config}
+		if t.Published != nil {
+			configs = append(configs, *t.Published)
+		}
+		for _, c := range configs {
+			for _, m := range c.Materials() {
+				r.targetsByMaterial[m.ID] = append(r.targetsByMaterial[m.ID], t.ID)
+			}
+		}
+	}
+	for _, v := range g.Sites {
+		if v.Deleted {
+			continue
+		}
+		configs := []domain.SiteConfig{v.Draft}
+		if v.Published != nil {
+			configs = append(configs, *v.Published)
+		}
+		for _, c := range configs {
+			for _, ref := range c.TargetRefs() {
+				r.sitesByTarget[ref.ID] = append(r.sitesByTarget[ref.ID], v.ID)
+			}
+			for _, m := range c.Materials() {
+				r.sitesByMaterial[m.ID] = append(r.sitesByMaterial[m.ID], v.ID)
+			}
+		}
+	}
+	return r
+}
+
+// affected returns, sorted and without repeats, the live sites whose draft or
+// published configuration refers to id, directly or through a target whose
+// configuration or published configuration uses id as a material.
+func (r referrerIndex) affected(id string) []string {
+	out := append(append([]string{}, r.sitesByTarget[id]...), r.sitesByMaterial[id]...)
+	for _, t := range r.targetsByMaterial[id] {
+		out = append(out, r.sitesByTarget[t]...)
+	}
+	return unique(out)
 }
 func (s *Service) SaveTarget(ctx context.Context, a ActorRef, in domain.TargetGroup, expected int64) (domain.TargetGroup, error) {
 	var out domain.TargetGroup

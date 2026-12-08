@@ -46,7 +46,7 @@ type Identity interface {
 }
 type Ingress interface {
 	ReadForReleaseWithin(transaction.Scope, []string, map[string]int64) (ingress.ReleaseInputs, error)
-	AffectedSitesWithin(transaction.Scope, string) ([]string, error)
+	AffectedSitesByResourceWithin(transaction.Scope, []string) (map[string][]string, error)
 }
 type Materials interface {
 	ReadMaterialsWithin(transaction.Scope, []deploy.Material) error
@@ -303,6 +303,10 @@ func (c *Coordinator) PrepareHistorical(ctx context.Context, a ActorRef, sourceI
 		if e != nil {
 			return e
 		}
+		// The caller must hold Publish over the source's current reference closure.
+		if e = c.requireClosures(sc, a, identity.Publish, source); e != nil {
+			return e
+		}
 		in, e := c.inputsFromSource(sc, a, sites, expected, &source)
 		if e != nil {
 			return e
@@ -325,6 +329,7 @@ func (c *Coordinator) Publish(ctx context.Context, a ActorRef, id string) (resul
 		if e != nil {
 			return e
 		}
+		gated := []release.Candidate{v}
 		var source *release.Candidate
 		if v.Snapshot.SourceReleaseID != "" {
 			old, e := c.releases.ReadWithin(sc, v.Snapshot.SourceReleaseID)
@@ -332,6 +337,12 @@ func (c *Coordinator) Publish(ctx context.Context, a ActorRef, id string) (resul
 				return e
 			}
 			source = &old
+			gated = append(gated, old)
+		}
+		// The caller must hold Publish over the current reference closure of
+		// the candidate and, for a historical candidate, of its source.
+		if e = c.requireClosures(sc, a, identity.Publish, gated...); e != nil {
+			return e
 		}
 		in, e := c.inputsFromSource(sc, a, v.SelectedSiteIDs, v.Expected, source)
 		if e != nil {
@@ -394,9 +405,12 @@ func (c *Coordinator) Publish(ctx context.Context, a ActorRef, id string) (resul
 	return
 }
 
-// authorizeHistory uses current references, not prepare-time ACL, and never exposes snapshot.
-func (c *Coordinator) authorizeHistory(sc transaction.Scope, a ActorRef, v release.Candidate) error {
-	ids := append([]string{}, v.AffectedSiteIDs...)
+// references lists the resources whose current referring sites join a
+// release's reference closure: the targets of its target keys, the default
+// target, route targets, entry certificate and client-verification trust of
+// each selected snapshot site, and the trust and client certificate of each of
+// those targets in the snapshot.
+func references(v release.Candidate) []string {
 	resources := []string{}
 	for key := range v.Expected {
 		if len(key) > 7 && key[:7] == "target:" {
@@ -444,14 +458,59 @@ func (c *Coordinator) authorizeHistory(sc transaction.Scope, a ActorRef, v relea
 			resources = append(resources, target.Config.ClientCertificate.ID)
 		}
 	}
-	for _, id := range unique(resources) {
-		refs, e := c.ingress.AffectedSitesWithin(sc, id)
-		if e != nil {
+	return unique(resources)
+}
+
+// referrers returns the affected sites of each distinct resource, keyed by
+// resource, from one AffectedSitesByResourceWithin call. It makes no call
+// when resources is empty.
+func (c *Coordinator) referrers(sc transaction.Scope, resources []string) (map[string][]string, error) {
+	if resources = unique(resources); len(resources) == 0 {
+		return map[string][]string{}, nil
+	}
+	return c.ingress.AffectedSitesByResourceWithin(sc, resources)
+}
+
+// closures returns the current reference closure of each release, in order:
+// its AffectedSiteIDs plus the affected sites of each of its references. One
+// referrers call serves every release. Version and Versions check View, and
+// PrepareHistorical and Publish check Publish, over these closures.
+func (c *Coordinator) closures(sc transaction.Scope, releases ...release.Candidate) ([][]string, error) {
+	refs := make([][]string, len(releases))
+	all := []string{}
+	for i, v := range releases {
+		refs[i] = references(v)
+		all = append(all, refs[i]...)
+	}
+	sitesByResource, e := c.referrers(sc, all)
+	if e != nil {
+		return nil, e
+	}
+	out := make([][]string, len(releases))
+	for i, v := range releases {
+		ids := append([]string{}, v.AffectedSiteIDs...)
+		for _, id := range refs[i] {
+			ids = append(ids, sitesByResource[id]...)
+		}
+		out[i] = unique(ids)
+	}
+	return out, nil
+}
+
+// requireClosures checks action over the current reference closure of each
+// release (closures). Closures use current references, not prepare-time ACL,
+// and never expose snapshot.
+func (c *Coordinator) requireClosures(sc transaction.Scope, a ActorRef, action identity.Action, releases ...release.Candidate) error {
+	closures, e := c.closures(sc, releases...)
+	if e != nil {
+		return e
+	}
+	for _, ids := range closures {
+		if e = c.require(sc, a, action, ids); e != nil {
 			return e
 		}
-		ids = append(ids, refs...)
 	}
-	return c.require(sc, a, identity.View, ids)
+	return nil
 }
 func (c *Coordinator) Version(ctx context.Context, a ActorRef, id string) (out CandidateView, err error) {
 	err = c.within(ctx, a, func(sc transaction.Scope) error {
@@ -459,7 +518,7 @@ func (c *Coordinator) Version(ctx context.Context, a ActorRef, id string) (out C
 		if e != nil {
 			return e
 		}
-		if e = c.authorizeHistory(sc, a, v); e != nil {
+		if e = c.requireClosures(sc, a, identity.View, v); e != nil {
 			return e
 		}
 		out = view(v)
@@ -522,8 +581,12 @@ func (c *Coordinator) Versions(ctx context.Context, a ActorRef, limit, offset in
 		if e != nil {
 			return e
 		}
-		for _, v := range items {
-			if e = c.authorizeHistory(sc, a, v); e != nil {
+		closures, e := c.closures(sc, items...)
+		if e != nil {
+			return e
+		}
+		for i, v := range items {
+			if e = c.require(sc, a, identity.View, closures[i]); e != nil {
 				if errors.Is(e, access.ErrDenied) || errors.Is(e, ErrDenied) {
 					continue
 				}
