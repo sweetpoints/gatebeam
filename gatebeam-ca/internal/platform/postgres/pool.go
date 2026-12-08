@@ -16,7 +16,25 @@ import (
 
 var ErrUnavailable = errors.New("database unavailable")
 
+// Connections is the most connections a pool from Open holds.
+const Connections = 8
+
+// StatusConnections is the most connections a pool from OpenStatus holds.
+const StatusConnections = 2
+
+// Open opens a pool of at most Connections connections to the database whose
+// DSN the file holds.
 func Open(ctx context.Context, databaseFile string) (*pgxpool.Pool, error) {
+	return open(ctx, databaseFile, Connections)
+}
+
+// OpenStatus opens a pool of at most StatusConnections connections to the
+// database whose DSN the file holds.
+func OpenStatus(ctx context.Context, databaseFile string) (*pgxpool.Pool, error) {
+	return open(ctx, databaseFile, StatusConnections)
+}
+
+func open(ctx context.Context, databaseFile string, connections int32) (*pgxpool.Pool, error) {
 	f, e := os.Open(databaseFile)
 	if e != nil {
 		return nil, errors.New("database secret unavailable")
@@ -34,7 +52,7 @@ func Open(ctx context.Context, databaseFile string) (*pgxpool.Pool, error) {
 	if e != nil {
 		return nil, errors.New("invalid database configuration")
 	}
-	pc.MaxConns = 8
+	pc.MaxConns = connections
 	pc.MinConns = 0
 	pc.ConnConfig.ConnectTimeout = 5 * time.Second
 	p, e := pgxpool.NewWithConfig(ctx, pc)

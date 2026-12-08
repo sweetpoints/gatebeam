@@ -54,6 +54,13 @@ func serve(ctx context.Context, c config) error {
 		return err
 	}
 	defer db.Close()
+	// With the status pool, serve holds at most postgres.Connections +
+	// postgres.StatusConnections database connections.
+	statusDB, err := postgres.OpenStatus(ctx, c.DatabaseFile)
+	if err != nil {
+		return err
+	}
+	defer statusDB.Close()
 	startup, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := pki.CheckCARole(startup, db); err != nil {
@@ -73,7 +80,7 @@ func serve(ctx context.Context, c config) error {
 		RootCRLFile: c.RootCRLFile, ContinuityFile: c.ContinuityFile, RootOCSPCertificateFile: c.RootOCSPCertificateFile,
 		RootOCSPSignerFile: c.RootOCSPSignerFile,
 		ValidationNetworks: c.ValidationNetworks, ValidationDenyNetworks: deny,
-	}, db, issuer)
+	}, db, statusDB, issuer)
 	if err != nil {
 		return err
 	}
