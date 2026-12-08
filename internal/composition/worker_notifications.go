@@ -10,6 +10,9 @@ import (
 	"gatebeam/internal/modules/identity"
 	"gatebeam/internal/modules/ingress"
 	"gatebeam/internal/modules/notification"
+	notificationapp "gatebeam/internal/modules/notification/application"
+	"gatebeam/internal/modules/notification/application/alerts"
+	"gatebeam/internal/modules/notification/application/delivery"
 	"gatebeam/internal/platform/bootstrap"
 	"gatebeam/internal/platform/jobs"
 	"gatebeam/internal/platform/lifecycle"
@@ -39,7 +42,7 @@ func runNotificationWorker(ctx context.Context, c bootstrap.Config, p *pgxpool.P
 	sites := ingress.New(p, nil)
 	catalog.Ingress = sites
 	security := &notificationaccess.Security{Access: access, Ingress: sites, Background: true}
-	alerts, deliveries, err := notification.NewWorker(p, security, c.NotificationIdentityFile, c.NotificationRecipient, c.EncryptionRecipients.Role("notification"))
+	alerts, deliveries, err := notificationServices(c, p, security)
 	if err != nil {
 		return err
 	}
@@ -86,4 +89,16 @@ func runNotificationWorker(ctx context.Context, c bootstrap.Config, p *pgxpool.P
 		}
 		done()
 	}
+}
+
+// notificationServices builds the worker's alert and delivery services. Its
+// SMTP sender also refuses the networks that runtimeProtected lists for c, the
+// list the worker's target resolution and health checks use, and no service
+// is built when that list cannot be.
+func notificationServices(c bootstrap.Config, p *pgxpool.Pool, security notificationapp.Security) (*alerts.Service, *delivery.Service, error) {
+	protected, err := runtimeProtected(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	return notification.NewWorkerProtecting(protected, p, security, c.NotificationIdentityFile, c.NotificationRecipient, c.EncryptionRecipients.Role("notification"))
 }

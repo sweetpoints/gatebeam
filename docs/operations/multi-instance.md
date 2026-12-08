@@ -4,7 +4,7 @@
 
 ## 显式节点清单
 
-`render-node` 可用 `nodes` 提供完整清单，并用 `node` 指定要渲染的本机记录。清单至少有一台，受每角色 32 个 age 收件人的现有上限约束。旧双节点输入仍可用 `peer_node`。每个节点先配置计划中的内网管理上游和保护网段，再用 `activate-nodes` 提交全部已就绪节点。该命令只添加成员。新节点须实际加载当前发布，之后才能参与接流量。扩容前在 Nginx、管理 API 和后台任务的 `protected_networks` 配置中预防性保护专用网关子网。新增节点的 IP 可以在该子网内临时分配。对各现有 Nginx 的受控 Unix socket 执行 `POST /management-peers`，请求体为 `{"address":"10.42.0.32:9443"}`，等待实际加载返回的 `desired_digest`。新上游初始处于排除状态。新节点通过本机配置、mTLS 和实际能力验证并激活后，执行 `POST /management-upstreams`，请求体附同一 `address` 及 `"unavailable":false`，再次确认实际加载摘要。新增地址若超出现有保护子网，先按受控部署流程同步三类角色的保护策略。
+`render-node` 可用 `nodes` 提供完整清单，并用 `node` 指定要渲染的本机记录。清单至少有一台，受每角色 32 个 age 收件人的现有上限约束。旧双节点输入仍可用 `peer_node`。每个节点先配置计划中的内网管理上游和保护网段，再用 `activate-nodes` 提交全部已就绪节点。该命令只添加成员。新节点须实际加载当前发布，之后才能参与接流量。扩容前在 Nginx、管理 API 和后台任务的 `protected_networks` 配置中预防性保护专用网关子网。这三类角色保护列表包含的 compose 节点本地网段（见 `docs/operations/edge.md`）不能用作网关子网，其中地址不能登记为管理上游。新增节点的 IP 可以在该子网内临时分配。对各现有 Nginx 的受控 Unix socket 执行 `POST /management-peers`，请求体为 `{"address":"10.42.0.32:9443"}`，等待实际加载返回的 `desired_digest`。新上游初始处于排除状态。新节点通过本机配置、mTLS 和实际能力验证并激活后，执行 `POST /management-upstreams`，请求体附同一 `address` 及 `"unavailable":false`，再次确认实际加载摘要。新增地址若超出现有保护子网，先按受控部署流程同步三类角色的保护策略。
 
 升级清单包含当时的全部节点，顺序就是升级顺序。请求可用 `target` 指定单台节点的 ID 和代次。只有一台时，先加入临时节点再开始整机维护。退出使用 `scope:retire` 和 `target`，从管理上游、公网及私网入口摘流并完成日志收尾后，撤销目标节点的成员资格。保留盘和历史日志按现有运维流程处理。升级和退出批次会阻止常规节点登记或激活改变成员清单。
 
