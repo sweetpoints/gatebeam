@@ -100,3 +100,87 @@ func TestCancellationInterruptsRunningExecutor(t *testing.T) {
 		t.Fatal("cancel treated as pipeline failure", e)
 	}
 }
+
+// stopJobs is a cancelJobs that also takes stop receipts: StoppedWithin
+// sends the job it is given to stops.
+type stopJobs struct {
+	*cancelJobs
+	stops chan Input
+}
+
+func (j stopJobs) StoppedWithin(_ transaction.Scope, in Input) error {
+	j.stops <- in
+	return nil
+}
+
+// heldEngine closes started when it starts. Once its context ends, it closes
+// interrupted, waits until release is closed and returns.
+type heldEngine struct{ started, interrupted, release chan struct{} }
+
+func (e heldEngine) Execute(ctx context.Context, _ Filter, _ []domain.Object) ([]domain.QueryRow, error) {
+	close(e.started)
+	<-ctx.Done()
+	close(e.interrupted)
+	<-e.release
+	return nil, ctx.Err()
+}
+
+func TestCoordinatorRecordsTheStopOfACancelledExecutionOnceItReturns(t *testing.T) {
+	a := ActorRef{UserID: "u", CredentialKind: "session", CredentialID: "c", AuthVersion: 1}
+	j := stopJobs{&cancelJobs{in: Input{Job: Job{ID: "j", State: "running", ExpiresAt: time.Now().Add(time.Minute)}, Actor: a, Token: "lease"}}, make(chan Input, 1)}
+	service := New(memoryTx{}, allow{}, j)
+	engine := heldEngine{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- NewCoordinator(service, engine).Step(ctx) }()
+	<-engine.started
+	if e := service.Cancel(ctx, a, "j"); e != nil {
+		t.Fatal(e)
+	}
+	select {
+	case <-engine.interrupted:
+	case <-ctx.Done():
+		t.Fatal("cancel did not interrupt the execution")
+	}
+	select {
+	case <-j.stops:
+		t.Fatal("stop recorded while the interrupted execution had not returned")
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(engine.release)
+	select {
+	case in := <-j.stops:
+		if in.Job.ID != "j" || in.Token != "lease" {
+			t.Errorf("stop recorded for job %q with lease %q, want job j with lease lease", in.Job.ID, in.Token)
+		}
+	case <-ctx.Done():
+		t.Fatal("no stop recorded once the interrupted execution returned")
+	}
+	if e := <-done; e != nil {
+		t.Error("cancel treated as pipeline failure", e)
+	}
+}
+
+func TestCoordinatorRecordsTheStopWhenACancelledJobRefusesItsCompletion(t *testing.T) {
+	a := ActorRef{UserID: "u", CredentialKind: "session", CredentialID: "c", AuthVersion: 1}
+	j := stopJobs{&cancelJobs{in: Input{Job: Job{ID: "j", State: "cancelled", ExpiresAt: time.Now().Add(time.Minute)}, Actor: a, Token: "lease"}}, make(chan Input, 1)}
+	if e := NewCoordinator(New(memoryTx{}, allow{}, j), noRows{}).Step(t.Context()); e != nil {
+		t.Fatal("refused completion of a cancelled job treated as pipeline failure", e)
+	}
+	select {
+	case in := <-j.stops:
+		if in.Job.ID != "j" || in.Token != "lease" {
+			t.Errorf("stop recorded for job %q with lease %q, want job j with lease lease", in.Job.ID, in.Token)
+		}
+	default:
+		t.Error("no stop recorded after the cancelled job refused the completion")
+	}
+}
+
+// noRows is an engine that returns no rows at once.
+type noRows struct{}
+
+func (noRows) Execute(context.Context, Filter, []domain.Object) ([]domain.QueryRow, error) {
+	return []domain.QueryRow{}, nil
+}

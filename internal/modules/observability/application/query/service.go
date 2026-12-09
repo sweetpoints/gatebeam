@@ -195,6 +195,12 @@ func (c *Coordinator) Step(ctx context.Context) error {
 		return e
 	}
 	e = s.tx.Within(ctx, func(sc transaction.Scope) error { return s.security.RequireWithin(sc, in.Actor, in.Filter.SiteIDs) })
+	// finish runs f in a fresh bounded context that is not cancelled with ctx.
+	finish := func(f func(transaction.Scope) error) error {
+		bounded, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer done()
+		return s.tx.Within(bounded, f)
+	}
 	var rows []domain.QueryRow
 	code := ""
 	if e != nil {
@@ -240,7 +246,7 @@ func (c *Coordinator) Step(ctx context.Context) error {
 		close(stopped)
 		cancelExecute()
 		if cancelled.Load() {
-			return nil
+			return finish(func(sc transaction.Scope) error { return s.stoppedWithin(sc, in) })
 		}
 		if e != nil {
 			code = "query_failed"
@@ -256,19 +262,31 @@ func (c *Coordinator) Step(ctx context.Context) error {
 			rows = nil
 		}
 	}
-	// Use a fresh bounded context for a cancellation receipt, not a cancelled lease.
-	finish, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer done()
-	return s.tx.Within(finish, func(sc transaction.Scope) error {
+	return finish(func(sc transaction.Scope) error {
 		err := s.jobs.CompleteWithin(sc, in, rows, code)
 		if errors.Is(err, domain.ErrIncomplete) {
 			fresh, _, readErr := s.jobs.FetchWithin(sc, in.Job.ID)
 			if readErr == nil && fresh.Job.State == "cancelled" {
-				return nil
+				return s.stoppedWithin(sc, in)
 			}
 		}
 		return err
 	})
+}
+
+// stoppedWithin records, when the jobs store has StoppedWithin, that the
+// Coordinator no longer runs the claimed job in, which has been cancelled:
+// either the engine has returned from the interrupted execution, or the
+// job's completion was refused because of the cancel. The store ignores the
+// call unless in still holds the lease it was claimed with and its job has
+// been cancelled.
+func (s *Service) stoppedWithin(sc transaction.Scope, in Input) error {
+	if stopper, ok := s.jobs.(interface {
+		StoppedWithin(transaction.Scope, Input) error
+	}); ok {
+		return stopper.StoppedWithin(sc, in)
+	}
+	return nil
 }
 
 func (s *Service) SetNodes(nodes NodeTargets) { s.nodes = nodes }

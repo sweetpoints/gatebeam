@@ -64,14 +64,17 @@ func TestHistoryListContinuesAfterCurrentScopeFiltering(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	hidden := []string{}
-	for i := 0; i < 26; i++ {
-		job, e := service.Submit(ctx, actor, query.Filter{SiteIDs: []string{b}, From: from, To: from.Add(time.Hour)})
-		if e != nil {
-			t.Fatal(e)
-		}
-		hidden = append(hidden, job.ID)
+	copied, e := service.Submit(ctx, actor, query.Filter{SiteIDs: []string{b}, From: from, To: from.Add(time.Hour)})
+	if e != nil {
+		t.Fatal(e)
 	}
+	// One account may not hold as many jobs as a page, so the other 25 jobs
+	// on site B are copies of the first, stored directly.
+	copies, e := queryLimitCopies(ctx, p, copied.ID, 25)
+	if e != nil {
+		t.Fatal(e)
+	}
+	hidden := append([]string{copied.ID}, copies...)
 	if _, e = p.Exec(ctx, `DELETE FROM identity_grants WHERE account_id=$1 AND resource_id=$2`, uid, b); e != nil {
 		t.Fatal(e)
 	}

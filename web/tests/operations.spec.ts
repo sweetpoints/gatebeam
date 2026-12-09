@@ -22,7 +22,7 @@ test('真实 API / 查询 Worker / 数据库：运营范围、覆盖与持久状
   return created.ID as string;
  }
  let seq=0;
- async function action(Action:string){const Request=++seq;writeFileSync(fixture.workerCommand,JSON.stringify({Action,Request}),{mode:0o600});await expect.poll(()=>{try{return JSON.parse(readFileSync(fixture.workerResult,'utf8')).request}catch{return 0}}).toBe(Request);expect(JSON.parse(readFileSync(fixture.workerResult,'utf8')).failed).toBe(false)}
+ async function action(Action:string,extra:Record<string,unknown>={}){const Request=++seq;writeFileSync(fixture.workerCommand,JSON.stringify({...extra,Action,Request}),{mode:0o600});await expect.poll(()=>{try{return JSON.parse(readFileSync(fixture.workerResult,'utf8')).request}catch{return 0}}).toBe(Request);const result=JSON.parse(readFileSync(fixture.workerResult,'utf8'));expect(result.failed).toBe(false);return result}
  await page.goto('/console/overview');await expect(page.getByRole('heading',{name:'站点统计'})).toBeVisible();await page.getByText('运营站点 A',{exact:true}).check();
  await page.getByLabel('统计开始（UTC）').fill(fixture.from.slice(0,16));await page.getByLabel('统计结束（UTC）').fill(fixture.to.slice(0,16));await page.getByRole('button',{name:'查询统计',exact:true}).click();await expect(page.getByTestId('statistics')).toContainText('10102');await expect(page.getByTestId('statistics')).toContainText('采集延迟');
  const series=await(await page.request.post('/statistics/query',{headers:await headers(),data:{SiteIDs:[fixture.siteA],From:fixture.from,To:fixture.to}})).json();expect(Date.now()-Date.parse(series.IngestedAt)).toBeGreaterThan(119000);
@@ -72,9 +72,8 @@ test('真实 API / 查询 Worker / 数据库：运营范围、覆盖与持久状
  await action('mfa');await page.getByLabel('账号操作动态验证码').fill(code());await page.getByRole('button',{name:'停用此 Token'}).click();await expect(page.getByTestId('tokens')).toContainText('已停用');await page.reload();await expect(page.getByTestId('tokens')).toContainText('已停用');expect((await tokenClient.get('/log-queries/'+tokenJob.ID)).status()).toBe(401);expect((await tokenClient.get('/log-queries/'+tokenJob.ID+'/download')).status()).toBe(401);
  await page.getByRole('link',{name:'审计记录',exact:true}).click();await expect(page.locator('table')).toContainText('identity.token.revoked');
  const storage=await page.evaluate(()=>JSON.stringify({local:{...localStorage},session:{...sessionStorage}}));expect(storage.includes(token.token)).toBe(false);expect(storage.includes('owned-fixture-secret')).toBe(false);
- // Populate more than one raw page before removing B from this same session.
- await action('pause');const hiddenRecentIDs:string[]=[];
- for(let i=0;i<26;i++){const response=await page.request.post('/log-queries',{headers:await headers(),data:{SiteIDs:[fixture.siteB],From:fixture.from,To:fixture.to}});expect(response.status()).toBe(202);hiddenRecentIDs.push((await response.json()).ID)}
+ // Populate more than one raw page before removing B from this same session. One account may not hold as many jobs as a page, so the fixture stores 26 queued copies of the B job, each newer than every other job.
+ await action('pause');const hiddenRecentIDs:string[]=(await action('copy-query',{Job:knownB.ID,Count:26})).ids;expect(hiddenRecentIDs.length).toBe(26);
  // Current account downgrade retains the same credential identity but removes B.
  const account=(await(await page.request.get('/auth/session')).json()).user_id;await action('mfa');expect((await page.request.put('/accounts/'+account+'/authority',{headers:await headers(),data:{role:'readonly',grants:[{kind:'site',resource_id:fixture.siteA}],totp_code:code()}})).status()).toBe(204);
  expect((await page.request.get('/log-queries/'+knownB.ID)).status()).toBe(403);expect((await page.request.get('/log-queries/'+knownB.ID+'/download')).status()).toBe(403);expect((await page.request.post('/log-queries/'+knownB.ID+'/cancel',{headers:await headers(),data:{}})).status()).toBe(403);expect((await page.request.get('/log-queries/'+archivedID)).status()).toBe(200);
@@ -83,6 +82,8 @@ test('真实 API / 查询 Worker / 数据库：运营范围、覆盖与持久状
  await page.getByRole('button',{name:'下一页任务',exact:true}).click();await expect(page.getByRole('button',{name:archivedID,exact:true})).toBeVisible();
  const scopedText=await page.locator('main').innerText();for(const id of [knownB.ID,...hiddenRecentIDs])expect(scopedText.includes(id)).toBe(false);
  await page.getByRole('button',{name:archivedID,exact:true}).click();await expect(page.getByTestId('log-result').getByRole('status')).toContainText('succeeded',{timeout:queryObservationTimeout});expect((await tokenClient.get('/log-queries?limit=25&offset=25')).status()).toBe(401);
+ // The copies hold more than the account's active places, so a new query is refused and the console says to wait for existing ones.
+ await page.getByText('运营站点 A',{exact:true}).check();await page.getByRole('button',{name:'提交历史查询'}).click();await expect(page.getByRole('alert').filter({hasText:'请等待已有任务结束或到期'})).toBeVisible();
  expect((await page.request.post('/statistics/query',{headers:await headers(),data:{SiteIDs:[fixture.siteB],From:fixture.from,To:fixture.to}})).status()).toBe(403);await page.goto('/console/accounts');await expect(page.getByRole('button',{name:'创建账号并显示一次性绑定'})).toHaveCount(0);await page.goto('/console/backups');await expect(page.getByRole('alert')).toBeVisible();await expect(page.getByTestId('recovery-report')).toHaveCount(0);
  await tokenClient.dispose();console.log('Real API + independent query-worker/DuckDB + local/R2 Parquet + PostgreSQL + local restore CLI/provider failures + current ACL/token revoke browser PASS');
 });

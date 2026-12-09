@@ -283,6 +283,10 @@ func webOperations(t *testing.T, p *pgxpool.Pool) (bootstrap.Config, map[string]
 				var cmd struct {
 					Request int
 					Action  string
+					// Job and Count are the job copy-query copies and
+					// how many copies it stores.
+					Job   string
+					Count int
 				}
 				if json.Unmarshal(raw, &cmd) != nil || cmd.Request <= last {
 					continue
@@ -290,6 +294,7 @@ func webOperations(t *testing.T, p *pgxpool.Pool) (bootstrap.Config, map[string]
 				last = cmd.Request
 				c, done := context.WithTimeout(ctx, 5*time.Second)
 				var err error
+				var ids []string
 				switch cmd.Action {
 				case "pause":
 					paused.Store(true)
@@ -311,6 +316,12 @@ func webOperations(t *testing.T, p *pgxpool.Pool) (bootstrap.Config, map[string]
 					})
 				case "expire-local":
 					_, err = p.Exec(c, `UPDATE observability_queries SET created_at=clock_timestamp()-interval '2 minutes' WHERE state='coordinating'`)
+				case "copy-query":
+					// Stores Count queued copies of job Job, each newer than
+					// every stored job, and returns their IDs. They are stored
+					// without admission, as one account may not hold that many
+					// jobs.
+					ids, err = queryLimitCopies(c, p, cmd.Job, cmd.Count)
 				case "mfa":
 					_, err = p.Exec(c, `UPDATE identity_accounts SET last_step=-1 WHERE name='browser-admin'`)
 				case "deliver":
@@ -330,7 +341,7 @@ func webOperations(t *testing.T, p *pgxpool.Pool) (bootstrap.Config, map[string]
 				if err != nil {
 					t.Error("operations fixture command failed")
 				}
-				out, _ := json.Marshal(map[string]any{"request": last, "failed": err != nil})
+				out, _ := json.Marshal(map[string]any{"request": last, "failed": err != nil, "ids": ids})
 				_ = os.WriteFile(result, out, 0600)
 			}
 		}

@@ -122,8 +122,32 @@ Spool reconciliation takes the same process-shared lock as persist plus cursor
 commit, scans a bounded number of entries and removes only unreferenced local
 Parquet/pending files. Crash orphans count against capacity until reconciled.
 
-Default limits: one executor, 64 queued/cached jobs, 10-minute cache, 60-second
-execution, 2 GiB of known manifest bytes, 4,096 objects and 10,000 output rows.
+Default limits: one executor; per job, 60-second execution, 2 GiB of known
+manifest bytes, 4,096 objects and 10,000 output rows. Each account, across all
+of its sessions and API tokens, holds at most 8 active jobs (queued, running or
+coordinating) and 16 retained jobs (unexpired, in any state). Jobs of a session
+or token that is no longer current keep counting toward these limits. A
+cancelled job stops counting as active. At most 64 jobs are active in total, so
+8 accounts with 8 active jobs each fill this bound. A submission over any of
+these limits gets 413 `query_limit`, as one over the object or scan limit does.
+
+Each job expires 10 minutes after submission, so results are kept for up to
+10 minutes. Finished jobs (succeeded, failed or cancelled) are kept in a store
+of 64 that never refuses a submission: when a job finishes and more than 64
+finished jobs are stored, the oldest finished job of the account that holds the
+most finished jobs, counting the one that just finished, is deleted together
+with its node part results. If the finishing account is among those that hold
+the most, its own oldest job goes; if several other accounts tie, the oldest
+finished job among theirs goes. A cancelled job whose execution may still be
+running, because it or one of its running node parts holds a lease that has not
+ended, is passed over, and the next finished job in that order is deleted
+instead; apart from jobs passed over this way, at most 64 finished jobs are
+stored. An evicted job leaves its owner's list, and its fetch and download get
+403 `forbidden`, as those of an expired job whose row is gone do. Stored
+results are therefore bounded by 64 finished jobs, the cancelled jobs passed
+over and whatever the at most 64 active jobs hold, node-mode part results
+included.
+
 Filters require 1–100 current authorized sites and a time range of at most
 31 days; optional fixed route index, method, configuration hash and exact HTTP
 status are allowlisted. Over-limit queries fail; results never claim truncated
