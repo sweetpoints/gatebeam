@@ -16,6 +16,8 @@ SLUG = 'example-slug'
 SUBJECT = 'Export widgets as CSV'
 BODY = 'Widgets need a CSV export.\n\nThe export lists every widget.\n'
 VIEW = ('pr', 'view', NUMBER, '--json', 'state,headRefOid,headRefName')
+MERGED_VIEW = ('pr', 'view', NUMBER, '--json', 'mergeCommit')
+MERGE_COMMIT = 'ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12'
 RULES = ('api', 'repos/{owner}/{repo}/rules/branches/main')
 # The required contexts that the rules answer names by default, each with its URL-encoded form.
 CONTEXTS = {'Full acceptance / amd64': 'Full%20acceptance%20%2F%20amd64',
@@ -159,6 +161,7 @@ class MergePr(unittest.TestCase):
             found = runs.get(context, [check_run()])
             answers[check_runs(head, context)] = {'total_count': len(found), 'check_runs': found}
         answers[self.merge_request(head)] = 'Merged pull request #%s\n' % NUMBER
+        answers[MERGED_VIEW] = {'mergeCommit': {'oid': MERGE_COMMIT}}
         return answers
 
     def check_requests(self):
@@ -189,10 +192,12 @@ class MergePr(unittest.TestCase):
         return result.returncode, result.stdout, result.stderr, requests
 
     def assert_merged(self, result, head=None):
-        """Assert that RESULT is exit 0 and that its last request merges HEAD, by default the head."""
+        """Assert that RESULT is exit 0, that it merges HEAD, by default the head, then reads the merge commit,
+        and that it prints that commit."""
         status, out, err, requests = result
         self.assertEqual(status, 0, err)
-        self.assertEqual(tuple(requests[-1]['args']), self.merge_request(head))
+        self.assertEqual([tuple(request['args']) for request in requests[-2:]], [self.merge_request(head), MERGED_VIEW])
+        self.assertIn('merged #%s as %s' % (NUMBER, MERGE_COMMIT), out)
 
     def assert_refused(self, result, step, precondition, requests):
         """Assert that RESULT is exit 1 with a refusal at STEP naming PRECONDITION, after exactly REQUESTS."""
@@ -206,10 +211,28 @@ class MergePr(unittest.TestCase):
         self.assertEqual(status, 0, err)
         self.assertRegex(self.head, r'^[0-9a-f]{40}$')
         self.assertEqual([tuple(request['args']) for request in requests],
-                         [*self.check_requests(), self.merge_request()])
-        self.assertEqual(requests[-1]['stdin'], BODY)
+                         [*self.check_requests(), self.merge_request(), MERGED_VIEW])
+        self.assertEqual(requests[-2]['stdin'], BODY)
         self.assertEqual({request['cwd'] for request in requests}, {str(self.worktree)})
         self.assertIn('Merged pull request #12', out)
+        self.assertTrue(out.endswith('merged #12 as %s\n' % MERGE_COMMIT), out)
+
+    def test_a_merge_whose_commit_cannot_be_read_still_exits_0_with_a_note(self):
+        gh_fails = 'fake gh: no answer for: pr view 12 --json mergeCommit'
+        for case, merged_view, detail in (('gh fails', None, gh_fails),
+                                          ('no merge commit', {'mergeCommit': None}, 'gh pr view gave no mergeCommit')):
+            with self.subTest(case):
+                answers = self.answers()
+                if merged_view is None:
+                    del answers[MERGED_VIEW]
+                else:
+                    answers[MERGED_VIEW] = merged_view
+                status, out, err, requests = self.run_script(NUMBER, '--message', self.message(), answers=answers)
+                self.assertEqual(status, 0, err)
+                self.assertEqual([tuple(request['args']) for request in requests[-2:]],
+                                 [self.merge_request(), MERGED_VIEW])
+                self.assertNotIn('merged #12 as', out)
+                self.assertIn('merge-pr.py: merged #12, but its merge commit could not be read: %s\n' % detail, err)
 
     def test_dry_run_runs_every_check_and_prints_the_merge_command_without_merging(self):
         status, out, err, requests = self.run_script(NUMBER, '--message', self.message(), '--dry-run',

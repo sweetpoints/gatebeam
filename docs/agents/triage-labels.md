@@ -11,3 +11,5 @@ The skills speak in terms of two category roles (`bug`, `enhancement`) and five 
 | `wontfix`                  | `wontfix`            | Will not be actioned                     |
 
 When a skill mentions a role (e.g. "apply the AFK-ready triage label"), use the corresponding label string from this table.
+
+A ticket is also `ready-for-human` while it waits on the owner's decisions. It lists them as `docs/agents/issue-tracker.md`, **Decisions for the owner**, describes.

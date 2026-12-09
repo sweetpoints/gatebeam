@@ -39,6 +39,13 @@ the first that fails:
      exits 0. --match-head-commit makes GitHub refuse the merge when the head
      is no longer <sha>. Its output passes through.
 
+After the merge it prints `merged #<n> as <commit>`, where <commit> is the
+mergeCommit that `gh pr view <n> --json mergeCommit` gives: the commit for
+the ticket's `**Fixed in:**` line. When that request fails or gives no
+commit, it prints `merge-pr.py: merged #<n>, but its merge commit could not
+be read: <what failed>` on stderr instead; the merge has happened, so the
+exit status is still 0.
+
 With --dry-run, step 8 prints that command instead, as a shell line whose
 here-document holds the body, and merges nothing.
 
@@ -99,7 +106,7 @@ def gh_json(*args):
     except OSError as error:
         return None, 'cannot run gh: %s' % error
     if result.returncode != 0:
-        return None, result.stderr.strip()
+        return None, result.stderr.strip() or 'gh exited %d with no message' % result.returncode
     try:
         return json.loads(result.stdout), ''
     except ValueError as error:
@@ -252,6 +259,19 @@ def merge(args):
         raise Refusal(MERGE, 'cannot run gh: %s' % error)
     if status != 0:
         raise Refusal(MERGE, 'gh pr merge exited %d' % status)
+    report_merge_commit(number)
+
+
+def report_merge_commit(number):
+    """Print the merge commit of the merged pull request NUMBER, or a note on stderr when gh cannot give it."""
+    view, error = gh_json('pr', 'view', number, '--json', 'mergeCommit')
+    commit = view.get('mergeCommit') if isinstance(view, dict) else None
+    oid = commit.get('oid') if isinstance(commit, dict) else None
+    if oid:
+        print('merged #%s as %s' % (number, oid))
+        return
+    print('%s: merged #%s, but its merge commit could not be read: %s'
+          % (PROGRAM, number, error or 'gh pr view gave no mergeCommit'), file=sys.stderr)
 
 
 def here_document(command, body):

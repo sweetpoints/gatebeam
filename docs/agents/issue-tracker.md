@@ -23,6 +23,26 @@ These apply to a GitHub issue and a `.scratch/` ticket alike, and to a comment t
 - Leave lists that the code can produce, such as every caller or every test that another test starts, to the implementation, or give the command that prints them.
 - State each rule once and refer to it elsewhere.
 - **Cite by name.** An issue outlives the lines it cites. Point at code and docs by path plus a name that survives edits: a section heading and step, a function, test, stage row, flag or variable. Give a line number only with the commit it was read at, as `path:N` at `<sha>`.
+- **Decisions for the owner.** A ticket that is `ready-for-human` because it waits on the owner's decisions has a `## Decisions for the owner` section, above any `## Comments`.
+  - Each open decision is a numbered entry: the question, its options, and the recommended option with a one-line reason. Word the question so that a "yes" accepts the recommendation.
+  - When the owner answers, write the answer under its entry.
+  - The ticket moves to `ready-for-agent` only when every entry has an answer and the Agent Brief states what each answer asks for.
+
+## A CI failure that a change cannot cause
+
+This is the issue, or the comment on an existing one, that `docs/agents/change-workflow.md`, **Merge**, asks for when a required check fails in a test, or in a step where no test failed, that the change cannot affect. It records what the run shows and leaves the cause to triage.
+
+- **Title:** the test, or the failing step when no test failed, and how it failed.
+- **Body**, in this order:
+  1. the URL and attempt of the failed job that ran the step, such as an `Acceptance / <arch> / <group>` job, not the `Full acceptance / <arch>` check that needs it, and the pull request and head commit it ran on;
+  2. the step that failed and, when that step runs a stage of `scripts/check-system.py`, the stage, as `scripts/acceptance_stages.py` names it with what it runs;
+  3. the failing output lines, verbatim, in a fenced block;
+  4. why the change cannot cause it: what the diff changes, and that the test or its stage depends on none of it;
+  5. what should happen, as the acceptance criterion: the test or step passes on a head whose diff changes nothing it depends on;
+  6. out of scope: the pull request's own change.
+- A comment on an existing issue gives items 1 to 4 for the new run.
+- Quote a timeout or budget as the job's output prints it, such as the `RUN <stage> budget=… base_budget=…` line that `scripts/check-system.py` prints, not as a stage script writes it. `scripts/acceptance_budget.py` scales aggregate test budgets, such as a `go test -timeout`, by execution profile; the `Acceptance / <arch> / <group>` jobs behind the required checks run `native`.
+- Write no guess about the cause.
 
 ## Embargoed tickets
 
@@ -33,6 +53,7 @@ How a ticket for an embargoed flaw is written and implemented so that its public
   - Run it red on the base and green on the fix by overlaying it into its package (`docs/agents/change-workflow.md`, **Red runs against the base**).
   - Its tests for flaws that the ticket does not close stay red, and they are not evidence.
   - A criterion in an existing ticket that asks to add the reproduction to the repository, changed or unchanged, means this private verification.
+  - A public test for one of the ticket's criteria that this ticket's **Public-text limits** rule out, because it would describe a related ticket's flaw, moves here too. Run it red and green like the reproduction, and record in the ticket which criterion it covers, so that the criterion keeps a test.
 - **Public tests are specified by their guarantee**, in the words a public test would use. A criterion does not prescribe any of these:
   - hostile or victim roles;
   - client addresses;
@@ -76,7 +97,7 @@ Use the `gh` CLI for all operations.
 - Implementation issues are one file per ticket at `.scratch/<feature-slug>/issues/<NN>-<slug>.md`, numbered from `01`, never a single combined tickets file
 - A ticket's header, everything above its first `## ` heading, holds its triage roles: one `**Category:**` line and one `**Status:**` line (see `triage-labels.md` for the role strings). Any other status inside the file uses its own label, such as `**Brief status:**`.
 - **Close**: once GitHub has merged the pull request that carries a ticket's fix, add a `**Fixed in:** <merge commit>` header line under the ticket's `**Status:**` line.
-  - Get the merge commit from `gh pr view <n> --json mergeCommit --jq .mergeCommit.oid`.
+  - Get the merge commit from the `merged #<n> as <commit>` line that `scripts/merge-pr.py` prints, or from `gh pr view <n> --json mergeCommit --jq .mergeCommit.oid`.
   - A squash merge makes a new commit. So a local commit, a pushed branch or an open pull request is never the **Fixed in** commit; note those under `## Comments` instead.
   - A ticket with `**Fixed in:**` is done: it counts as resolved for `Blocked by` and is never listed as open work.
 - **List agent-ready tickets**: a ticket is agent-ready when its header has the line `**Status:** ready-for-agent`, with only whitespace after it, and no `**Fixed in:**` line. Run from the root of any checkout, this lists the open GitHub issues labelled `ready-for-agent` that have no open blocker, and the agent-ready tickets of the main checkout's `.scratch/`, ready or blocked.
