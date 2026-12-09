@@ -2,9 +2,12 @@ package crltransport
 
 import (
 	"context"
+	"crypto/x509"
 	"gatebeam/internal/modules/pki/domain"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 type Service interface {
@@ -30,8 +33,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "CRL unavailable", 503)
 		return
 	}
+	// A CRL can be served again on later requests, so its HTTP lifetime
+	// ends by its signed nextUpdate.
+	list, e := x509.ParseRevocationList(der)
+	if e != nil {
+		http.Error(w, "CRL unavailable", 503)
+		return
+	}
+	seconds := min(max(int(time.Until(list.NextUpdate).Seconds()), 0), 300)
 	w.Header().Set("Content-Type", "application/pkix-crl")
-	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.Header().Set("Cache-Control", "public, max-age="+strconv.Itoa(seconds))
 	w.Write(der)
 }
 

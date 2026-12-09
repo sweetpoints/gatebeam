@@ -7,7 +7,8 @@ import (
 )
 
 // CheckCARole verifies permissions required by certificate issuance, including
-// DELETE on pki_orders, which new-order uses to delete dead orders.
+// DELETE on pki_orders, which new-order uses to delete dead orders, and those
+// that storing each issuer's signed CRL needs.
 func CheckCARole(ctx context.Context, p *pgxpool.Pool) error {
 	var ok bool
 	e := p.QueryRow(ctx, `SELECT pg_catalog.has_table_privilege(current_user,'pki_restore_quarantine','SELECT')
@@ -27,6 +28,12 @@ func CheckCARole(ctx context.Context, p *pgxpool.Pool) error {
  AND pg_catalog.has_table_privilege(current_user,'pki_crl_versions','SELECT')
  AND pg_catalog.has_table_privilege(current_user,'pki_crl_versions','INSERT')
  AND pg_catalog.has_column_privilege(current_user,'pki_crl_versions','number','UPDATE')
+ AND pg_catalog.has_column_privilege(current_user,'pki_crl_versions','crl','UPDATE')
+ AND pg_catalog.has_column_privilege(current_user,'pki_crl_versions','crl_number','UPDATE')
+ AND pg_catalog.has_column_privilege(current_user,'pki_crl_versions','crl_this_update','UPDATE')
+ AND pg_catalog.has_column_privilege(current_user,'pki_crl_versions','crl_next_update','UPDATE')
+ AND pg_catalog.has_column_privilege(current_user,'pki_crl_versions','crl_revocations','UPDATE')
+ AND pg_catalog.has_table_privilege(current_user,'pki_revocation_counts','SELECT')
  AND pg_catalog.has_table_privilege(current_user,'pki_root_crl_state','SELECT')
  AND pg_catalog.has_table_privilege(current_user,'pki_root_crl_state','INSERT')
  AND pg_catalog.has_column_privilege(current_user,'pki_root_crl_state','number','UPDATE')

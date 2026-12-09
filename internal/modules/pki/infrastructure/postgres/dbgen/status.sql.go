@@ -199,17 +199,6 @@ func (q *Queries) ListRevocations(ctx context.Context, issuerID string) ([]ListR
 	return items, nil
 }
 
-const nextCRLNumber = `-- name: NextCRLNumber :one
-INSERT INTO pki_crl_versions(issuer_id,number) VALUES($1,1) ON CONFLICT(issuer_id) DO UPDATE SET number=pki_crl_versions.number+1 RETURNING number
-`
-
-func (q *Queries) NextCRLNumber(ctx context.Context, issuerID string) (int64, error) {
-	row := q.db.QueryRow(ctx, nextCRLNumber, issuerID)
-	var number int64
-	err := row.Scan(&number)
-	return number, err
-}
-
 const readResponder = `-- name: ReadResponder :one
 SELECT certificate_der FROM pki_status_certificates WHERE issuer_id=$1 AND serial=$2
 `
@@ -224,4 +213,99 @@ func (q *Queries) ReadResponder(ctx context.Context, arg ReadResponderParams) ([
 	var certificate_der []byte
 	err := row.Scan(&certificate_der)
 	return certificate_der, err
+}
+
+const revocationCount = `-- name: RevocationCount :one
+SELECT COALESCE((SELECT revocations FROM pki_revocation_counts WHERE issuer_id=$1),0)::bigint AS revocations
+`
+
+func (q *Queries) RevocationCount(ctx context.Context, issuerID string) (int64, error) {
+	row := q.db.QueryRow(ctx, revocationCount, issuerID)
+	var revocations int64
+	err := row.Scan(&revocations)
+	return revocations, err
+}
+
+const storeFirstCRL = `-- name: StoreFirstCRL :execrows
+INSERT INTO pki_crl_versions(issuer_id,number,crl,crl_number,crl_this_update,crl_next_update,crl_revocations) VALUES($1,1,$2,1,$3,$4,$5) ON CONFLICT(issuer_id) DO NOTHING
+`
+
+type StoreFirstCRLParams struct {
+	IssuerID       string
+	Crl            []byte
+	CrlThisUpdate  pgtype.Timestamptz
+	CrlNextUpdate  pgtype.Timestamptz
+	CrlRevocations pgtype.Int8
+}
+
+func (q *Queries) StoreFirstCRL(ctx context.Context, arg StoreFirstCRLParams) (int64, error) {
+	result, err := q.db.Exec(ctx, storeFirstCRL,
+		arg.IssuerID,
+		arg.Crl,
+		arg.CrlThisUpdate,
+		arg.CrlNextUpdate,
+		arg.CrlRevocations,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const storeNextCRL = `-- name: StoreNextCRL :execrows
+UPDATE pki_crl_versions SET number=number+1,crl=$3,crl_number=number+1,crl_this_update=$4,crl_next_update=$5,crl_revocations=$6 WHERE issuer_id=$1 AND number=$2
+`
+
+type StoreNextCRLParams struct {
+	IssuerID       string
+	Number         int64
+	Crl            []byte
+	CrlThisUpdate  pgtype.Timestamptz
+	CrlNextUpdate  pgtype.Timestamptz
+	CrlRevocations pgtype.Int8
+}
+
+func (q *Queries) StoreNextCRL(ctx context.Context, arg StoreNextCRLParams) (int64, error) {
+	result, err := q.db.Exec(ctx, storeNextCRL,
+		arg.IssuerID,
+		arg.Number,
+		arg.Crl,
+		arg.CrlThisUpdate,
+		arg.CrlNextUpdate,
+		arg.CrlRevocations,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const storedCRL = `-- name: StoredCRL :one
+SELECT v.number,v.crl,v.crl_number,v.crl_this_update,v.crl_next_update,v.crl_revocations,COALESCE(c.revocations,0)::bigint AS revocations
+FROM pki_issuers i LEFT JOIN pki_crl_versions v ON v.issuer_id=i.id LEFT JOIN pki_revocation_counts c ON c.issuer_id=i.id WHERE i.id=$1
+`
+
+type StoredCRLRow struct {
+	Number         pgtype.Int8
+	Crl            []byte
+	CrlNumber      pgtype.Int8
+	CrlThisUpdate  pgtype.Timestamptz
+	CrlNextUpdate  pgtype.Timestamptz
+	CrlRevocations pgtype.Int8
+	Revocations    int64
+}
+
+func (q *Queries) StoredCRL(ctx context.Context, id string) (StoredCRLRow, error) {
+	row := q.db.QueryRow(ctx, storedCRL, id)
+	var i StoredCRLRow
+	err := row.Scan(
+		&i.Number,
+		&i.Crl,
+		&i.CrlNumber,
+		&i.CrlThisUpdate,
+		&i.CrlNextUpdate,
+		&i.CrlRevocations,
+		&i.Revocations,
+	)
+	return i, err
 }

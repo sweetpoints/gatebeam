@@ -86,7 +86,13 @@ func newServer(cfg Config, db *pgxpool.Pool, issuer pkicrypto.Issuer, wrap func(
 	if e != nil {
 		return nil, e
 	}
-	orders := accountapp.NewOrders(tx, repo, pkicrypto.Random{}, validator, pkicrypto.OrderSigner{Issuer: issuer, Policies: issuerPolicies(cfg)}, nil)
+	root, e := pkicrypto.LoadRootStatus(issuer, cfg.RootOCSPCertificateFile, cfg.RootOCSPSignerFile, cfg.IdentityFile, cfg.RootCRLFile)
+	if e != nil {
+		return nil, e
+	}
+	rootService := statusapp.NewRoot(tx, repo, root)
+	signer := unrevokedSigner{pkicrypto.OrderSigner{Issuer: issuer, Policies: issuerPolicies(cfg)}, rootService}
+	orders := accountapp.NewOrders(tx, repo, pkicrypto.Random{}, validator, signer, nil)
 	protocol, e := acme.NewProtocol(cfg.Origin, accountapp.New(tx, repo, pkicrypto.Random{}, secret, nil), accountapp.NewNonces(tx, repo, pkicrypto.Random{}, nil), josecrypto.Crypto{}, orders)
 	if e != nil {
 		return nil, e
@@ -94,14 +100,9 @@ func newServer(cfg Config, db *pgxpool.Pool, issuer pkicrypto.Issuer, wrap func(
 	if !slices.Equal(issuer.Certificate.OCSPServer, []string{cfg.StatusOrigin + "/ocsp"}) {
 		return nil, errors.New("intermediate requires configured standard OCSP AIA from offline ceremony")
 	}
-	root, e := pkicrypto.LoadRootStatus(issuer, cfg.RootOCSPCertificateFile, cfg.RootOCSPSignerFile, cfg.IdentityFile, cfg.RootCRLFile)
-	if e != nil {
-		return nil, e
-	}
 	statusService := statusapp.New(tx, repo, pkicrypto.NewStatusSigner(issuer), nil)
 	protocol.SetRevocations(statusService)
 	mux := http.NewServeMux()
-	rootService := statusapp.NewRoot(tx, repo, root)
 	services := statusServices{ocsp: statusapp.Responders{Leaf: statusService, Root: rootService}, crl: statusService, rootCRL: rootService}
 	if wrap != nil {
 		services = wrap(services)
@@ -114,6 +115,25 @@ func newServer(cfg Config, db *pgxpool.Pool, issuer pkicrypto.Issuer, wrap func(
 	mux.Handle("/crl/root.der", crltransport.NewRoot(cappedRootCRL{slots, services.rootCRL}))
 	return &Server{handler: httptransport.NewServerWithACME(protocol), status: mux, root: root, rootService: rootService}, nil
 }
+
+// errIssuerRevoked refuses issuance from an intermediate that an accepted
+// root CRL lists.
+var errIssuerRevoked = errors.New("intermediate listed on the accepted root CRL")
+
+// unrevokedSigner signs nothing once a root CRL that root status accepted
+// lists the intermediate. ACME answers the refusal with 503.
+type unrevokedSigner struct {
+	accountapp.Signer
+	root *statusapp.RootService
+}
+
+func (s unrevokedSigner) Sign(csr []byte, p domain.Policy, names []string, serial domain.Serial, now time.Time) (domain.IssuedCertificate, error) {
+	if s.root.IssuerRevoked() {
+		return domain.IssuedCertificate{}, errIssuerRevoked
+	}
+	return s.Signer.Sign(csr, p, names, serial, now)
+}
+
 func ImportOffline(ctx context.Context, c application.ImportCommand) error {
 	return application.Import(ctx, pkicrypto.Importer{}, c)
 }
@@ -163,16 +183,24 @@ func NewRevocations(db *pgxpool.Pool, security application.SecurityAction) *stat
 	return statusapp.NewManagement(security, pkipg.New(), audit.New(), pkicrypto.Random{}, nil)
 }
 
+// statusRegistrationTimeout bounds the registration and reservations that
+// RegisterStatus makes before it starts root status.
+const statusRegistrationTimeout = 10 * time.Second
+
 // RegisterStatus records only offline-authorized public root/delegate/issuer
 // certificates and reserves their root-qualified serials before serving status.
+// It then accepts the root CRL file, and has root status check the file for
+// changes every second until ctx ends.
 func (s *Server) RegisterStatus(ctx context.Context, db *pgxpool.Pool) error {
 	tx := platformpg.NewRunner(db)
 	repo := pkipg.New()
 	root := s.root
-	if e := application.NewRegistry(tx, repo).Register(ctx, root.RootMetadata(), root.Root.Raw); e != nil {
+	registration, cancel := context.WithTimeout(ctx, statusRegistrationTimeout)
+	defer cancel()
+	if e := application.NewRegistry(tx, repo).Register(registration, root.RootMetadata(), root.Root.Raw); e != nil {
 		return e
 	}
-	if e := tx.Within(ctx, func(sc transaction.Scope) error {
+	if e := tx.Within(registration, func(sc transaction.Scope) error {
 		for _, cert := range []*x509.Certificate{root.Intermediate, root.Credential} {
 			if e := repo.ReserveResponder(sc, root.RootMetadata().ID, domain.Serial(fmt.Sprintf("%040x", cert.SerialNumber)), cert.Raw); e != nil {
 				return e
@@ -182,8 +210,7 @@ func (s *Server) RegisterStatus(ctx context.Context, db *pgxpool.Pool) error {
 	}); e != nil {
 		return e
 	}
-	_, e := s.rootService.ReadRootCRL(ctx)
-	return e
+	return s.rootService.Start(ctx)
 }
 
 // NewQueries receives only current read authority and fixed public directories.

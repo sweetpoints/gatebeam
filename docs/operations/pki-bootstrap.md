@@ -76,10 +76,13 @@ processes. Restrict these files and the destination directory to the CA OS user.
 After applying schema migrations, provide a CA database login with schema
 access and the privileges needed to serve ACME and certificate status. That
 login needs DELETE on `pki_orders`, which new-order uses to delete dead orders;
-the `ca` mode refuses to start without it. Grant it no DELETE on certificates,
-serial reservations or revocations. The
-standalone CA serving process and operator commands can use one CA database
-login. The gateway and standalone CA use separate databases.
+the `ca` mode refuses to start without it. The `ca` mode stores each issuer's
+signed CRL, so its login also needs UPDATE on the `number`, `crl`,
+`crl_number`, `crl_this_update`, `crl_next_update` and `crl_revocations`
+columns of `pki_crl_versions` and SELECT on `pki_revocation_counts`; it refuses
+to start without them. Grant it no DELETE on certificates, serial reservations
+or revocations. The standalone CA serving process and operator commands can use
+one CA database login. The gateway and standalone CA use separate databases.
 
 Configure the actual internal FQDNs explicitly. The names below are reserved
 examples and must be replaced with the operator's chosen internal names; no DNS
@@ -301,10 +304,14 @@ and certificate are generated in the CA, used with only OCSPSigning EKU, and
 rotated before expiry. Public responder certificate/serial reservations are
 persisted; the delegated private key is memory-only and changes after restart.
 Responses have five-minute `nextUpdate`, bounded by the validated signer and
-issuer lifetime; restart does not reset leaf revocation state. CRL numbers are
-persistently increasing and every generated issuer CRL contains the full
-permanent revocation set. CRLs expire after one hour or issuer expiry, whichever
-is sooner. These are normal cache/freshness windows, not a one-minute SLA.
+issuer lifetime; restart does not reset leaf revocation state. In the `ca`
+mode, each issuer's signed CRL is stored in the CA database and every `ca`
+instance on that database serves the same one. The next CRL request signs it
+again once the issuer's revocations have changed or half its validity has
+passed. Each stored CRL takes a CRL number above every earlier one for that
+issuer. Every generated issuer CRL contains the full permanent revocation set.
+CRLs expire after one hour or issuer expiry, whichever is sooner. These are
+normal cache/freshness windows, not a one-minute SLA.
 Neither revocation nor disable is claimed to terminate existing connections.
 
 ## Full-chain OCSP with offline-root delegation
@@ -375,9 +382,12 @@ automatic online root delegation renewal.
 Bootstrap exports `root.crl.der` into both directories. The initial signed root
 CRL has number 1 and a 30-day validity. Transfer only its public copy to the CA.
 The online process never reads the root private key. Before starting either
-listener it verifies the offline CRL's signature, freshness and that its issuer
-intermediate is not revoked. `/crl/root.der` keeps publishing a valid signed root
-CRL even if it lists the intermediate as revoked; clients must receive that fact.
+listener it verifies the offline CRL's signature and freshness. The standalone
+`gatebeam-ca` also verifies that its issuer intermediate is not revoked. In the
+`ca` mode, a root CRL that lists its own intermediate does not stop startup:
+ACME issuance from that intermediate returns 503, and root and leaf status keep
+serving. `/crl/root.der` keeps publishing a valid signed root CRL even if it
+lists the intermediate as revoked; clients must receive that fact.
 Missing, invalid or expired root CRLs are unavailable, never fabricated as empty.
 
 On the offline root host, maintain a persistent OpenSSL CA index and CRL number
@@ -410,10 +420,13 @@ If the intermediate must be revoked, run the standard `openssl ca -revoke`
 ceremony against its public certificate, with the appropriate standard reason,
 before `-gencrl`. Review the resulting issuer, CRL number, dates and signature;
 transfer only `root-next.crl.der`. Preserve the offline index/counter with root
-custody records. Replace the online public CRL file atomically and restart the CA
-to repeat its startup safety check. Root/issuer recovery and backup rollback
-remain fail-closed operational concerns; a CRL has no representation of an
-unknown lost certificate inventory.
+custody records. Replace the online public CRL file atomically. The `ca` mode
+serves the replaced file without a restart once it passes the same checks as at
+startup, including the database's rollback rule described above; a restart then
+fails only on a file that those checks refuse. Restart the standalone
+`gatebeam-ca` to repeat its startup safety check. Root/issuer recovery and
+backup rollback remain fail-closed operational concerns; a CRL has no
+representation of an unknown lost certificate inventory.
 
 Publish gateway CRL bundles as immutable versioned material containing both the
 intermediate-signed leaf CRL and the offline-root-signed intermediate CRL.

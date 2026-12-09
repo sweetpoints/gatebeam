@@ -89,37 +89,61 @@ func (s *RootStatus) MatchIssuer(id status.CertID) error {
 	_, e := (&StatusSigner{issuer: Issuer{Certificate: s.Root}}).MatchIssuer(id)
 	return e
 }
-func (s *RootStatus) Response(ctx context.Context, id status.CertID, registered []byte, now time.Time) (status.RootResponse, error) {
-	if e := s.MatchIssuer(id); e != nil {
-		return status.RootResponse{}, e
-	}
-	if e := s.Validate(now); e != nil {
-		return status.RootResponse{}, e
-	}
+
+// Registered refuses a registered intermediate DER other than the
+// intermediate this root status answers for, or one the root did not sign.
+func (s *RootStatus) Registered(registered []byte) error {
 	// A current database failure or altered public authority never becomes good.
 	if !bytes.Equal(registered, s.Intermediate.Raw) || s.Intermediate.CheckSignatureFrom(s.Root) != nil {
-		return status.RootResponse{}, ErrIssuer
+		return ErrIssuer
 	}
-	crlDER, e := s.CRL.ReadRootCRL(ctx)
+	return nil
+}
+
+// RootResponse is a root OCSP response that Response signs.
+type RootResponse struct {
+	DER []byte
+}
+
+// Response reads the root CRL file and signs a response from it with Sign,
+// for the registered intermediate DER.
+func (s *RootStatus) Response(ctx context.Context, id status.CertID, registered []byte, now time.Time) (RootResponse, error) {
+	if e := s.Registered(registered); e != nil {
+		return RootResponse{}, e
+	}
+	list, e := s.RootList(ctx)
 	if e != nil {
-		return status.RootResponse{}, e
+		return RootResponse{}, e
 	}
-	list, e := x509.ParseRevocationList(crlDER)
+	der, e := s.Sign(id, list, now)
 	if e != nil {
-		return status.RootResponse{}, e
+		return RootResponse{}, e
 	}
-	if !list.Number.IsInt64() {
-		return status.RootResponse{}, ErrIssuer
+	return RootResponse{DER: der}, nil
+}
+
+// Sign signs a root OCSP response from an accepted root CRL, without reading
+// the root CRL file.
+func (s *RootStatus) Sign(id status.CertID, accepted status.RootCRL, now time.Time) ([]byte, error) {
+	if e := s.MatchIssuer(id); e != nil {
+		return nil, e
+	}
+	if e := s.Validate(now); e != nil {
+		return nil, e
+	}
+	list, e := x509.ParseRevocationList(accepted.DER)
+	if e != nil {
+		return nil, e
 	}
 	// An offline-revoked OCSP delegate cannot continue attesting any state.
 	for _, entry := range list.RevokedCertificateEntries {
 		if entry.SerialNumber.Cmp(s.Credential.SerialNumber) == 0 {
-			return status.RootResponse{}, ErrIssuer
+			return nil, ErrIssuer
 		}
 	}
 	serial, ok := new(big.Int).SetString(string(id.Serial), 16)
 	if !ok || serial.Sign() <= 0 || serial.BitLen() > 159 {
-		return status.RootResponse{}, ErrIssuer
+		return nil, ErrIssuer
 	}
 	state := ocsp.Unknown
 	if serial.Cmp(s.Intermediate.SerialNumber) == 0 {
@@ -139,18 +163,19 @@ func (s *RootStatus) Response(ctx context.Context, id status.CertID, registered 
 		}
 	}
 	if !tmpl.NextUpdate.After(now) {
-		return status.RootResponse{}, ErrIssuer
+		return nil, ErrIssuer
 	}
 	der, e := ocsp.CreateResponse(s.Root, s.Credential, tmpl, s.key)
 	if e != nil {
-		return status.RootResponse{}, e
+		return nil, e
 	}
 	if _, e = ocsp.ParseResponse(der, s.Root); e != nil {
-		return status.RootResponse{}, e
+		return nil, e
 	}
-	return status.RootResponse{DER: der, CRL: status.RootCRL{RevokedSerials: rootRevokedSerials(list), Issuer: certificateID(s.Root), Number: list.Number.Int64(), DER: crlDER}}, nil
+	return der, nil
 }
 
+// RootList reads and validates the root CRL file.
 func (s *RootStatus) RootList(ctx context.Context) (status.RootCRL, error) {
 	der, e := s.CRL.ReadRootCRL(ctx)
 	if e != nil {
@@ -160,7 +185,11 @@ func (s *RootStatus) RootList(ctx context.Context) (status.RootCRL, error) {
 	if e != nil || !list.Number.IsInt64() {
 		return status.RootCRL{}, ErrIssuer
 	}
-	return status.RootCRL{RevokedSerials: rootRevokedSerials(list), Issuer: certificateID(s.Root), Number: list.Number.Int64(), DER: der}, nil
+	revoked := false
+	for _, entry := range list.RevokedCertificateEntries {
+		revoked = revoked || entry.SerialNumber.Cmp(s.Intermediate.SerialNumber) == 0
+	}
+	return status.RootCRL{RevokedSerials: rootRevokedSerials(list), Issuer: certificateID(s.Root), Number: list.Number.Int64(), DER: der, NextUpdate: list.NextUpdate, IssuerRevoked: revoked}, nil
 }
 
 func rootRevokedSerials(list *x509.RevocationList) []string {

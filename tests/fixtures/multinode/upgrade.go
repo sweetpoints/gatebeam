@@ -213,7 +213,7 @@ func (o *UpgradeOperations) Apply(ctx context.Context, s upgrade.Step) (upgrade.
 	switch s.Kind {
 	case "precheck", "compatibility":
 		var schema int
-		if e := o.Lab.Pool.QueryRow(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied`).Scan(&schema); e != nil || schema != 31 {
+		if e := o.Lab.Pool.QueryRow(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied`).Scan(&schema); e != nil || schema != 32 {
 			return op, errors.New("fixture schema not expanded")
 		}
 	case "recovery-check":

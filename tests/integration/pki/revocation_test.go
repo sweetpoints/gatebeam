@@ -436,15 +436,33 @@ func TestNativeNginxRevocationAndResumption(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	response, e := clientHTTP.Get(ocspGETURL(localStatusOrigin, requestDER))
-	if e != nil {
-		t.Fatal(e)
+	// rootOCSPAfterCheck sends root OCSP GETs for the intermediate until done
+	// accepts one, for up to the root CRL check period of one second plus one
+	// second for the check to run, and returns the last status code and body.
+	rootOCSPAfterCheck := func(done func(code int, body []byte) bool) (int, []byte) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			response, e := clientHTTP.Get(ocspGETURL(localStatusOrigin, requestDER))
+			if e != nil {
+				t.Fatal(e)
+			}
+			body, e := io.ReadAll(response.Body)
+			response.Body.Close()
+			if e != nil {
+				t.Fatal(e)
+			}
+			if done(response.StatusCode, body) || time.Now().After(deadline) {
+				return response.StatusCode, body
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 	}
-	responseDER, e := io.ReadAll(response.Body)
-	response.Body.Close()
-	if e != nil {
-		t.Fatal(e)
+	revoked := func(code int, body []byte) bool {
+		signed, e := ocsp.ParseResponse(body, issuer.Chain[0])
+		return code == 200 && e == nil && signed.Status == ocsp.Revoked
 	}
+	_, responseDER := rootOCSPAfterCheck(revoked)
 	signed, e := ocsp.ParseResponse(responseDER, issuer.Chain[0])
 	if e != nil || signed.Status != ocsp.Revoked || signed.Certificate == nil {
 		t.Fatal("root delegated revocation invalid", e)
@@ -452,28 +470,25 @@ func TestNativeNginxRevocationAndResumption(t *testing.T) {
 	if out := ssl(cold, "parent-client", "-tls1_3"); !strings.Contains(out, "400 Bad Request") {
 		t.Fatal("revoked intermediate accepted by full-chain OCSP", out)
 	}
+	unavailable := func(code int, _ []byte) bool { return code == 503 }
 	// A signed but older root CRL cannot reverse an observed revocation.
 	write(t, filepath.Join(online, "root.crl.der"), rootCRL)
-	response, e = clientHTTP.Get(ocspGETURL(localStatusOrigin, requestDER))
-	if e != nil {
-		t.Fatal(e)
-	}
-	response.Body.Close()
-	if response.StatusCode != 503 {
-		t.Fatal("root CRL rollback accepted", response.StatusCode)
+	if code, _ := rootOCSPAfterCheck(unavailable); code != 503 {
+		t.Fatal("root OCSP did not answer 503 after an older root CRL replaced the file", code)
 	}
 	// Even a newly numbered CRL from an accidentally restored empty offline
 	// index cannot forget a revocation already observed in the online authority.
+	// The revoking CRL goes back first, so that root OCSP answers again and the
+	// 503 below comes from the check of the newer file.
+	offlineRun("crl", "-in", "revoked.pem", "-outform", "DER", "-out", filepath.Join(online, "root.crl.der"))
+	if code, body := rootOCSPAfterCheck(revoked); !revoked(code, body) {
+		t.Fatal("root OCSP did not return a revoked response after the revoking root CRL was written back", code)
+	}
 	write(t, filepath.Join(offline, "index.txt"), nil)
 	offlineRun("ca", "-config", "openssl.cnf", "-gencrl", "-out", "forgotten.pem")
 	offlineRun("crl", "-in", "forgotten.pem", "-outform", "DER", "-out", filepath.Join(online, "root.crl.der"))
-	response, e = clientHTTP.Get(ocspGETURL(localStatusOrigin, requestDER))
-	if e != nil {
-		t.Fatal(e)
-	}
-	response.Body.Close()
-	if response.StatusCode != 503 {
-		t.Fatal("new root CRL forgot permanent revocation", response.StatusCode)
+	if code, _ := rootOCSPAfterCheck(unavailable); code != 503 {
+		t.Fatal("root OCSP did not answer 503 after a newer root CRL from an empty offline index replaced the file", code)
 	}
 	if bytes.Contains([]byte(command(t, "logs", name)), []byte("Segmentation")) {
 		t.Fatal("native server crashed")

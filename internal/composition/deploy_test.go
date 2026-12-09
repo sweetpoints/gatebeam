@@ -35,7 +35,7 @@ func TestDeploymentDryRunReadsOnlyExplicitInputs(t *testing.T) {
 		}
 		nodes = append(nodes, n)
 	}
-	intent := DeploymentIntent{Request: upgrade.Request{BatchID: "33333333-3333-4333-8333-333333333333", ExecutorInstance: "projects/owned/zones/us-west1-c/instances/operator", Scope: "role", Role: "management", Images: map[string]string{"management": "registry.test/api@sha256:" + strings.Repeat("b", 64)}}, Inventory: upgrade.Inventory{Nodes: nodes, Schema: 31, Compatible: true}}
+	intent := DeploymentIntent{Request: upgrade.Request{BatchID: "33333333-3333-4333-8333-333333333333", ExecutorInstance: "projects/owned/zones/us-west1-c/instances/operator", Scope: "role", Role: "management", Images: map[string]string{"management": "registry.test/api@sha256:" + strings.Repeat("b", 64)}}, Inventory: upgrade.Inventory{Nodes: nodes, Schema: 32, Compatible: true}}
 	raw, e := json.Marshal(intent)
 	if e != nil {
 		t.Fatal(e)
@@ -105,7 +105,7 @@ func TestCapacityDigestCannotBeReplacedAfterPlan(t *testing.T) {
 	raw, _ := json.Marshal(evidence)
 	sum := sha256.Sum256(raw)
 	evidence.Digest = hex.EncodeToString(sum[:])
-	p, e := upgrade.BuildPlan(r, upgrade.Inventory{Nodes: nodes, Schema: 31, Compatible: true, Capacity: evidence})
+	p, e := upgrade.BuildPlan(r, upgrade.Inventory{Nodes: nodes, Schema: 32, Compatible: true, Capacity: evidence})
 	if e != nil {
 		t.Fatal(e)
 	}

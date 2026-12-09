@@ -357,59 +357,87 @@ func TestConcurrentFinalizeAndCRLMonotonic(t *testing.T) {
 	if e = postgres.NewRunner(f.pools[0]).Within(t.Context(), func(sc transaction.Scope) error { return repo.New().Revoke(sc, certificate.IssuerID, revocation) }); e != nil {
 		t.Fatal(e)
 	}
-	numbers := make(chan int64, 8)
+	// crl fetches the issuer CRL from instance and checks that it lists exactly
+	// one revocation. It returns the CRL number and bytes.
+	crl := func(instance *statusapp.Service) (int64, []byte, error) {
+		der, e := instance.CRL(t.Context(), certificate.IssuerID)
+		if e != nil {
+			return 0, nil, e
+		}
+		list, e := x509.ParseRevocationList(der)
+		if e != nil {
+			return 0, nil, e
+		}
+		if e = list.CheckSignatureFrom(f.issuer.Certificate); e != nil {
+			return 0, nil, e
+		}
+		if len(list.RevokedCertificateEntries) != 1 {
+			return 0, nil, errors.New("CRL does not list exactly one revocation")
+		}
+		if list.Number.Sign() <= 0 {
+			return 0, nil, errors.New("CRL without a positive number")
+		}
+		return list.Number.Int64(), der, nil
+	}
+	type served struct {
+		number int64
+		der    []byte
+	}
+	results := make(chan served, 8)
 	failures := make(chan error, 8)
 	for i := range 8 {
 		wg.Go(func() {
-			der, e := f.statuses[i%2].CRL(t.Context(), certificate.IssuerID)
+			number, der, e := crl(f.statuses[i%2])
 			if e != nil {
 				failures <- e
 				return
 			}
-			crl, e := x509.ParseRevocationList(der)
-			if e != nil {
-				failures <- e
-				return
-			}
-			if e = crl.CheckSignatureFrom(f.issuer.Certificate); e != nil {
-				failures <- e
-				return
-			}
-			if len(crl.RevokedCertificateEntries) != 1 {
-				failures <- errors.New("revocation omitted from concurrent CRL")
-				return
-			}
-			numbers <- crl.Number.Int64()
+			results <- served{number, der}
 		})
 	}
 	wg.Wait()
-	close(numbers)
+	close(results)
 	close(failures)
 	for e := range failures {
 		t.Fatal(e)
 	}
-	seen := map[int64]bool{}
-	var max int64
-	for n := range numbers {
-		if n <= 0 || seen[n] {
-			t.Fatal("duplicate/backward CRL number", n)
+	byNumber := map[int64][]byte{}
+	// record fails the test when CRLs with different bytes share a number.
+	record := func(number int64, der []byte) {
+		t.Helper()
+		if seen, ok := byNumber[number]; ok && !bytes.Equal(seen, der) {
+			t.Fatal("different CRLs share CRL number", number)
 		}
-		seen[n] = true
-		if n > max {
-			max = n
+		byNumber[number] = der
+	}
+	var max int64
+	for r := range results {
+		record(r.number, r.der)
+		if r.number > max {
+			max = r.number
 		}
 	}
-	if len(seen) != 8 {
-		t.Fatal("concurrent CRLs incomplete")
+	// With no revocation since, both instances serve the same CRL number.
+	var numbers [2]int64
+	for i, instance := range f.statuses {
+		number, der, e := crl(instance)
+		if e != nil {
+			t.Fatal(e)
+		}
+		record(number, der)
+		numbers[i] = number
+	}
+	if numbers[0] != numbers[1] || numbers[0] < max {
+		t.Fatal("instances serve different or older CRL numbers for the same revocations", numbers, max)
 	}
 	restarted := statusapp.New(postgres.NewRunner(f.pools[1]), repo.New(), pkicrypto.NewStatusSigner(f.issuer), nil)
-	der, e := restarted.CRL(t.Context(), certificate.IssuerID)
+	number, der, e := crl(restarted)
 	if e != nil {
 		t.Fatal(e)
 	}
-	crl, e := x509.ParseRevocationList(der)
-	if e != nil || crl.Number.Int64() <= max {
-		t.Fatal("CA restart regressed CRL number", e)
+	record(number, der)
+	if number < numbers[0] {
+		t.Fatal("CA restart regressed CRL number", number, numbers[0])
 	}
 	leaf, e := x509.ParseCertificate(certificate.DER)
 	if e != nil {
