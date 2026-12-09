@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"gatebeam/internal/modules/observability/application/query"
 	"gatebeam/internal/modules/observability/domain"
 	platform "gatebeam/internal/platform/postgres"
@@ -30,10 +31,27 @@ func (s *Store) ListWithin(sc transaction.Scope, a query.ActorRef, limit, offset
 	})
 	return
 }
+
+// CancelWithin cancels job id when it is active, then evicts as
+// evictFinished does. The job, and each of its node parts, keeps its lease,
+// so that while a lease lasts eviction passes over the job and the lease
+// monitor of its running execution reads the cancel. CompleteWithin refuses
+// the late result of a cancelled job's execution. StoppedWithin clears a
+// lease once the execution that holds it has stopped.
 func (s *Store) CancelWithin(sc transaction.Scope, id string) error {
 	return platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
-		_, e := tx.Exec(ctx, `UPDATE observability_queries SET state='cancelled',result='[]',error='',lease=NULL,lease_until=NULL WHERE id=$1 AND state IN ('queued','running','coordinating')`, id)
-		return e
+		if _, e := tx.Exec(ctx, finishedLock); e != nil {
+			return e
+		}
+		var account string
+		e := tx.QueryRow(ctx, `UPDATE observability_queries SET state='cancelled',result='[]',error='' WHERE id=$1 AND state IN `+activeStates+` RETURNING coalesce(actor->>'UserID','')`, id).Scan(&account)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		return evictFinished(ctx, tx, account)
 	})
 }
 

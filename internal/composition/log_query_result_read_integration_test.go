@@ -93,11 +93,13 @@ func meteredPool(t *testing.T, p *pgxpool.Pool) (*pgxpool.Pool, *wireMeter) {
 
 // logQueryReader is an active readonly account with a grant on one site,
 // and one credential of that account: a bearer token whose only action is
-// view, scoped to that site, or a session when session is set.
+// view, scoped to that site, or a session, with its CSRF token, when session
+// is set.
 type logQueryReader struct {
 	actor   query.ActorRef
 	token   string
 	session string
+	csrf    string
 }
 
 // newLogQuerySite creates a site with one revision and returns its ID.
@@ -162,7 +164,7 @@ func newLogQuerySession(t *testing.T, p *pgxpool.Pool, account string) logQueryR
 	raw, _ := ids.Random()
 	csrf, _ := ids.Random()
 	execSQL(t, p, `INSERT INTO identity_sessions(id,account_id,token_hash,csrf_hash,auth_version,expires)VALUES($1,$2,$3,$4,1,now()+interval '1 hour')`, id, account, ids.Digest(raw), ids.Digest(csrf))
-	return logQueryReader{actor: query.ActorRef{UserID: account, CredentialKind: "session", CredentialID: id, AuthVersion: 1}, session: raw}
+	return logQueryReader{actor: query.ActorRef{UserID: account, CredentialKind: "session", CredentialID: id, AuthVersion: 1}, session: raw, csrf: csrf}
 }
 
 // accessRows returns n access-log rows of site, one per second.

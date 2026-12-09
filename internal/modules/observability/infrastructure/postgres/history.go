@@ -114,24 +114,31 @@ func (s *Store) CleanedWithin(sc transaction.Scope, id string) error {
 	return alertOutcome(sc, "ArchivePipelineChanged", "local-log-volume", "pipeline", "resolved", 0)
 }
 
+// SubmitWithin admits a job for a, or returns domain.ErrCapacity when a's
+// account, a.UserID, already has domain.MaxAccountActiveQueries active or
+// domain.MaxAccountRetainedQueries stored jobs, when all accounts together
+// have domain.MaxActiveQueries active jobs, or when the filter reaches more
+// than domain.MaxQueryObjects objects or domain.MaxScanBytes bytes
+// (domain.ValidateObjects). It counts after deleting expired jobs, and it
+// counts every stored job of the account, whichever credential submitted it.
 func (s *Store) SubmitWithin(sc transaction.Scope, a query.ActorRef, f query.Filter) (j query.Job, err error) {
 	err = platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
 		// Shared lifecycle lock freezes deletion while this snapshot is inserted.
 		if _, e := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtextextended('observability_manifest_lifecycle',0))`); e != nil {
 			return e
 		}
-		// Serial admission prevents concurrent submitters bypassing the bounded queue.
+		// Serial admission keeps concurrent submitters within every limit.
 		if _, e := tx.Exec(ctx, `LOCK TABLE observability_queries IN SHARE ROW EXCLUSIVE MODE`); e != nil {
 			return e
 		}
 		if _, e := tx.Exec(ctx, `DELETE FROM observability_queries WHERE expires_at<clock_timestamp()`); e != nil {
 			return e
 		}
-		var count int
-		if e := tx.QueryRow(ctx, `SELECT count(*) FROM observability_queries`).Scan(&count); e != nil {
+		var active, accountActive, accountRetained int
+		if e := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE state IN `+activeStates+`),count(*) FILTER (WHERE state IN `+activeStates+` AND actor->>'UserID'=$1),count(*) FILTER (WHERE actor->>'UserID'=$1) FROM observability_queries`, a.UserID).Scan(&active, &accountActive, &accountRetained); e != nil {
 			return e
 		}
-		if count >= 64 {
+		if active >= domain.MaxActiveQueries || accountActive >= domain.MaxAccountActiveQueries || accountRetained >= domain.MaxAccountRetainedQueries {
 			return domain.ErrCapacity
 		}
 		if e := tx.QueryRow(ctx, `SELECT coalesce(max(sequence),0) FROM observability_manifests WHERE state='committed'`).Scan(&j.Watermark); e != nil {
@@ -347,16 +354,24 @@ func (s *Store) CompleteWithin(sc transaction.Scope, in query.Input, rows []doma
 				code = ""
 			}
 		}
-
-		result, e := tx.Exec(ctx, `UPDATE observability_queries SET state=$3,result=$4,error=$5,lease=NULL,lease_until=NULL WHERE id=$1 AND lease=$2 AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()`, in.Job.ID, in.Token, state, raw, code)
+		if state != "queued" {
+			if _, e = tx.Exec(ctx, finishedLock); e != nil {
+				return e
+			}
+		}
+		var account string
+		e = tx.QueryRow(ctx, `UPDATE observability_queries SET state=$3,result=$4,error=$5,lease=NULL,lease_until=NULL WHERE id=$1 AND lease=$2 AND state='running' AND lease_until>clock_timestamp() AND expires_at>clock_timestamp() RETURNING coalesce(actor->>'UserID','')`, in.Job.ID, in.Token, state, raw, code).Scan(&account)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return domain.ErrIncomplete
+		}
 		if e != nil {
 			return e
 		}
-		if result.RowsAffected() != 1 {
-			return domain.ErrIncomplete
-		}
-		if code == "denied" || state == "queued" {
+		if state == "queued" {
 			return nil
+		}
+		if e = evictFinished(ctx, tx, account); e != nil || code == "denied" {
+			return e
 		}
 		alertState = "resolved"
 		if code != "" {

@@ -14,6 +14,28 @@ const MaxScanBytes int64 = 2 << 30
 const MaxQueryObjects = 4096
 const MaxQueryRows = 10000
 
+// Log-query job limits. A job is active while it is queued, running or
+// coordinating, and finished once it has succeeded, failed or been
+// cancelled. Each account limit counts the account's jobs, whichever of its
+// sessions or tokens submitted a job and whether or not that credential is
+// still current.
+const (
+	// MaxAccountActiveQueries is the most active jobs one account may have.
+	MaxAccountActiveQueries = 8
+	// MaxAccountRetainedQueries is the most unexpired jobs, in any state,
+	// one account may have.
+	MaxAccountRetainedQueries = 16
+	// MaxActiveQueries is the most active jobs all accounts together may
+	// have.
+	MaxActiveQueries = 64
+	// MaxFinishedQueries is the most unexpired finished jobs stored across
+	// all accounts, apart from cancelled jobs whose execution may still be
+	// running, which eviction passes over. A job that finishes beyond it
+	// makes room by evicting a stored finished job; it never refuses a
+	// submission.
+	MaxFinishedQueries = 64
+)
+
 type Manifest struct {
 	BatchID     string
 	Objects     []Object

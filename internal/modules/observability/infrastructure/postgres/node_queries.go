@@ -124,6 +124,9 @@ func (s *Store) completeLocalWithin(sc transaction.Scope, in query.Input, rows [
 		}
 	}
 	return platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
+		if _, e := tx.Exec(ctx, finishedLock); e != nil {
+			return e
+		}
 		var id string
 		if e := tx.QueryRow(ctx, `SELECT id::text FROM observability_queries WHERE id=$1 AND state='coordinating' AND created_at>clock_timestamp()-`+partWindow+` AND expires_at>clock_timestamp() FOR UPDATE`, in.Job.ID).Scan(&id); e != nil {
 			return domain.ErrIncomplete
@@ -138,9 +141,14 @@ func (s *Store) completeLocalWithin(sc transaction.Scope, in query.Input, rows [
 		return aggregateLocal(ctx, tx, in.Job.ID, false)
 	})
 }
+
+// aggregateLocal merges the node parts of coordinating job id into its
+// result. The job succeeds once no part is queued or running, or, when
+// expired is set, at once, with every such part counted as unavailable; it
+// then evicts as evictFinished does. The caller holds finishedLock.
 func aggregateLocal(ctx context.Context, tx pgx.Tx, id string, expired bool) error {
-	var coverage string
-	if e := tx.QueryRow(ctx, `SELECT coverage FROM observability_queries WHERE id=$1 FOR UPDATE`, id).Scan(&coverage); e != nil {
+	var coverage, account string
+	if e := tx.QueryRow(ctx, `SELECT coverage,coalesce(actor->>'UserID','') FROM observability_queries WHERE id=$1 FOR UPDATE`, id).Scan(&coverage, &account); e != nil {
 		return e
 	}
 	result, e := tx.Query(ctx, `SELECT node_id::text,state,result,error,truncated FROM observability_query_parts WHERE query_id=$1 ORDER BY node_id,node_epoch`, id)
@@ -196,12 +204,26 @@ func aggregateLocal(ctx context.Context, tx pgx.Tx, id string, expired bool) err
 	if e != nil || len(body) > 8<<20 {
 		return domain.ErrCapacity
 	}
-	_, e = tx.Exec(ctx, `UPDATE observability_queries SET state=$2,result=$3,coverage=$4,truncated=$5 WHERE id=$1`, id, state, body, coverage, truncated)
-	return e
+	if _, e = tx.Exec(ctx, `UPDATE observability_queries SET state=$2,result=$3,coverage=$4,truncated=$5 WHERE id=$1`, id, state, body, coverage, truncated); e != nil || pending {
+		return e
+	}
+	return evictFinished(ctx, tx, account)
 }
+
+// ExpireLocalWithin finishes, as aggregateLocal does with expired set, each
+// coordinating job created partWindow or more ago that no other transaction
+// holds. At most domain.MaxActiveQueries jobs are active, so one call
+// reaches every such job.
 func (s *Store) ExpireLocalWithin(sc transaction.Scope) error {
 	return platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
-		rows, e := tx.Query(ctx, `SELECT id::text FROM observability_queries WHERE state='coordinating' AND created_at<=clock_timestamp()-`+partWindow+` ORDER BY created_at LIMIT 64 FOR UPDATE SKIP LOCKED`)
+		var due bool
+		if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM observability_queries WHERE state='coordinating' AND created_at<=clock_timestamp()-`+partWindow+`)`).Scan(&due); e != nil || !due {
+			return e
+		}
+		if _, e := tx.Exec(ctx, finishedLock); e != nil {
+			return e
+		}
+		rows, e := tx.Query(ctx, `SELECT id::text FROM observability_queries WHERE state='coordinating' AND created_at<=clock_timestamp()-`+partWindow+` ORDER BY created_at LIMIT $1 FOR UPDATE SKIP LOCKED`, domain.MaxActiveQueries)
 		if e != nil {
 			return e
 		}

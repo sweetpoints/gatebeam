@@ -5,6 +5,7 @@ package observability_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"gatebeam/internal/integration/statistics"
 	"gatebeam/internal/modules/deployment"
@@ -376,5 +377,99 @@ func TestLegacyArchiveMappingRequiresRegisteredOriginalAndCompletedLocalDrain(t 
 	}
 	if e := json.Unmarshal(raw, &obj); e != nil || obj.NodeID != node || obj.SchemaVersion != 1 || !domain.ValidObject(obj) {
 		t.Fatal("legacy bytes/key must remain readable with proved metadata", obj, e)
+	}
+}
+
+func TestLocalQueryCountsAsActiveAndLeavesNoPartsWhenEvicted(t *testing.T) {
+	pool := testkit.Postgres(t)
+	ctx := t.Context()
+	runner := postgres.NewRunner(pool)
+	a, b := "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	site := "33333333-3333-4333-8333-333333333333"
+	now := time.Now().UTC().Truncate(time.Hour)
+	for i, node := range []string{a, b} {
+		segment := fmt.Sprintf("%064x", i+1)
+		object := domain.Object{NodeID: node, SchemaVersion: 2, SiteID: site, Hour: now.Format("2006-01-02/15"), Key: site + "/" + now.Format("2006-01-02/15") + "/" + node + "/" + segment + "-0-1.parquet", Checksum: strings.Repeat("a", 64), Rows: 1, Bytes: 10, MinTime: now, MaxTime: now}
+		body, _ := json.Marshal([]domain.Object{object})
+		if _, e := pool.Exec(ctx, `INSERT INTO observability_segments(id,physical_id,fingerprint,source_name,node_id) VALUES($1,$1,'owned','access.log',$2)`, segment, node); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := pool.Exec(ctx, `INSERT INTO observability_batches(id,segment_id,start_offset,end_offset,source_checksum,objects,invalid_count,schema_count,oversize_count,node_id) VALUES($1,$1,0,1,'owned',$2,0,0,0,$3)`, segment, body, node); e != nil {
+			t.Fatal(e)
+		}
+	}
+	service := query.New(runner, nodeQuerySecurity{}, observabilitypg.New())
+	service.SetNodes(nodeQueryTargets{{NodeID: a, Epoch: 1}, {NodeID: b, Epoch: 1}})
+	actor := query.ActorRef{UserID: "owned"}
+	archive := query.Filter{SiteIDs: []string{site}, From: now.Add(-time.Minute), To: now.Add(time.Hour)}
+	local := archive
+	local.Source = "local"
+	job, e := service.Submit(ctx, actor, local)
+	if e != nil || job.State != "coordinating" {
+		t.Fatalf("local submission returned state %q (%v), want coordinating", job.State, e)
+	}
+	for i := 1; i < domain.MaxAccountActiveQueries; i++ {
+		if _, e = service.Submit(ctx, actor, archive); e != nil {
+			t.Fatalf("archive submission %d: %v", i, e)
+		}
+	}
+	if _, e = service.Submit(ctx, actor, archive); !errors.Is(e, domain.ErrCapacity) {
+		t.Fatalf("submission with a coordinating local job among the account's %d active jobs returned %v, want domain.ErrCapacity", domain.MaxAccountActiveQueries, e)
+	}
+
+	// The store is full: every other account holds one finished job, apart
+	// from one that holds two.
+	if _, e = pool.Exec(ctx, `INSERT INTO observability_queries(id,state,actor,filter,objects,watermark,scan_bytes,result,created_at,expires_at) SELECT gen_random_uuid(),'succeeded',jsonb_build_object('UserID','other-'||greatest(n-1,1)),'{}','[]',0,0,'[]',clock_timestamp()-interval '1 minute'+n*interval '1 millisecond',clock_timestamp()+interval '5 minutes' FROM generate_series(1,$1) n`, domain.MaxFinishedQueries); e != nil {
+		t.Fatal(e)
+	}
+	finished := func(account string) (all, held int) {
+		t.Helper()
+		if e := pool.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE actor->>'UserID'=$1) FROM observability_queries WHERE state IN ('succeeded','failed','cancelled')`, account).Scan(&all, &held); e != nil {
+			t.Fatal(e)
+		}
+		return
+	}
+	parts := func() (n int) {
+		t.Helper()
+		if e := pool.QueryRow(ctx, `SELECT count(*) FROM observability_query_parts WHERE query_id=$1`, job.ID).Scan(&n); e != nil {
+			t.Fatal(e)
+		}
+		return
+	}
+	stores := []*observabilitypg.Store{observabilitypg.NewNodeScope(a, 1), observabilitypg.NewNodeScope(b, 1)}
+	for _, store := range stores {
+		if e = runner.Within(ctx, func(sc transaction.Scope) error {
+			in, found, e := store.ClaimWithin(sc)
+			if e != nil || !found || in.Job.ID != job.ID {
+				return fmt.Errorf("part of the local job not claimed: found %v, job %q, %v", found, in.Job.ID, e)
+			}
+			return store.CompleteWithin(sc, in, []domain.QueryRow{{NodeID: in.Target.NodeID, Time: now.Format(time.RFC3339Nano), SiteID: site, RequestID: strings.Repeat("b", 32)}}, "")
+		}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if all, held := finished("other-1"); all != domain.MaxFinishedQueries || held != 1 {
+		t.Fatalf("after the local job finished, %d finished jobs are stored and the account that held two holds %d, want %d and 1", all, held, domain.MaxFinishedQueries)
+	}
+	if n := parts(); n != 2 {
+		t.Fatalf("the finished local job has %d node parts stored, want 2", n)
+	}
+	// The account's next finished job makes it hold the most finished jobs,
+	// and the local job is the oldest of them.
+	if e = runner.Within(ctx, func(sc transaction.Scope) error {
+		in, found, e := stores[0].ClaimWithin(sc)
+		if e != nil || !found || in.Filter.Source == "local" {
+			return fmt.Errorf("archive job not claimed: found %v, source %q, %v", found, in.Filter.Source, e)
+		}
+		return stores[0].CompleteWithin(sc, in, []domain.QueryRow{}, "")
+	}); e != nil {
+		t.Fatal(e)
+	}
+	var stored bool
+	if e = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM observability_queries WHERE id=$1)`, job.ID).Scan(&stored); e != nil || stored {
+		t.Errorf("the local job is stored: %v (%v), want it evicted", stored, e)
+	}
+	if n := parts(); n != 0 {
+		t.Errorf("%d node parts of the evicted local job are stored, want none", n)
 	}
 }
