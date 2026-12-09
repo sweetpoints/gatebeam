@@ -122,6 +122,37 @@ func TestDiscoverRefusesVolumeJustOverEitherBudget(t *testing.T) {
 	}
 }
 
+func TestListKeepsEverySegmentOverByteBudgetButNotOverEntryBudget(t *testing.T) {
+	dir := t.TempDir()
+	closed := "access.20261107T120000.000000000.log"
+	for name, content := range map[string]string{"access.log": "active\n", closed: "closed\n", closed + ".closed": ""} {
+		if e := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	s, e := logfile.Open(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	bytes, entries := int64(len("active\n")+len("closed\n")), 3
+	for _, budget := range []struct {
+		maxBytes  int64
+		maxFiles  int
+		overBytes bool
+	}{{bytes, entries, false}, {bytes - 1, entries, true}, {1, entries, true}} {
+		s.MaxBytes, s.MaxFiles = budget.maxBytes, budget.maxFiles
+		segments, overBytes, e := s.List(t.Context())
+		if e != nil || overBytes != budget.overBytes || len(segments) != 2 || segments[0].Path != "access.20261107T120000.000000000.log" || !segments[0].Closed || segments[1].Path != "access.log" || segments[1].Closed {
+			t.Fatal("byte budget", budget, segments, overBytes, e)
+		}
+	}
+	s.MaxBytes, s.MaxFiles = bytes-1, entries-1
+	if segments, overBytes, e := s.List(t.Context()); !errors.Is(e, domain.ErrCapacity) || segments != nil || overBytes {
+		t.Fatal("entry budget", segments, overBytes, e)
+	}
+}
+
 // closedSegment writes content as a closed segment in a new log volume and
 // returns the opened source and its one discovered segment.
 func closedSegment(t *testing.T, content string) (*logfile.Source, domain.Segment) {

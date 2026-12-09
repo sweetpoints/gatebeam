@@ -17,6 +17,7 @@ import (
 	pq "github.com/parquet-go/parquet-go"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -248,5 +249,108 @@ func TestSpoolCapacityFailureLeavesCursorUnadvanced(t *testing.T) {
 	var offset, batches int
 	if e := p.QueryRow(ctx, `SELECT (SELECT source_offset FROM observability_segments LIMIT 1),(SELECT count(*) FROM observability_batches)`).Scan(&offset, &batches); e != nil || offset != 0 || batches != 0 {
 		t.Fatal("watermark advanced before durable spool", offset, batches, e)
+	}
+}
+
+func TestUnreadLeavesOutOnlyFullyReadSegments(t *testing.T) {
+	for _, node := range []string{"", "22222222-2222-4222-8222-222222222222"} {
+		mode := "node"
+		if node == "" {
+			mode = "legacy"
+		}
+		t.Run(mode, func(t *testing.T) {
+			p := testkit.Postgres(t)
+			ctx := t.Context()
+			logs := t.TempDir()
+			var source *logfile.Source
+			var w *spool.Writer
+			var r *repo.Store
+			var e error
+			if node == "" {
+				source, e = logfile.Open(logs)
+				if e == nil {
+					w, e = spool.New(t.TempDir())
+				}
+				r = repo.New()
+			} else {
+				e = logfile.InitializeNodeVolume(logs, node)
+				if e == nil {
+					source, e = logfile.OpenNode(logs, node)
+				}
+				if e == nil {
+					w, e = spool.NewNode(t.TempDir(), node)
+				}
+				r = repo.NewNode(node)
+			}
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer source.Close()
+			collector := ingest.New(postgres.NewRunner(p), r, source, w)
+			write := func(name, content string, closed bool) {
+				t.Helper()
+				if e := os.WriteFile(filepath.Join(logs, name), []byte(content), 0600); e != nil {
+					t.Fatal(e)
+				}
+				if closed {
+					if e := os.WriteFile(filepath.Join(logs, name+".closed"), nil, 0600); e != nil {
+						t.Fatal(e)
+					}
+				}
+			}
+			ingestAll := func() {
+				t.Helper()
+				segments, e := source.Discover(ctx)
+				if e != nil {
+					t.Fatal(e)
+				}
+				for _, seg := range segments {
+					if _, e := collector.Ingest(ctx, seg); e != nil {
+						t.Fatal(seg.Path, e)
+					}
+				}
+			}
+			read, partly, changed, unread := "access.20261107T120000.000000001.log", "access.20261107T120000.000000002.log", "access.20261107T120000.000000003.log", "access.20261107T120000.000000004.log"
+			write(read, line, true)
+			write(partly, line, false)
+			write(changed, line, true)
+			write("access.log", line, false)
+			ingestAll()
+			write(partly, line+line, true)
+			write(changed, strings.Replace(line, `"bytes_sent":20`, `"bytes_sent":21`, 1), true)
+			write(unread, line, true)
+			segments, e := source.Discover(ctx)
+			if e != nil {
+				t.Fatal(e)
+			}
+			kept, e := collector.Unread(ctx, segments)
+			if e != nil {
+				t.Fatal(e)
+			}
+			paths := []string{}
+			for _, seg := range kept {
+				paths = append(paths, seg.Path)
+			}
+			if want := []string{partly, changed, unread}; !slices.Equal(paths, want) {
+				t.Fatal("segments Unread kept", paths)
+			}
+
+			// An active log with data after its committed offset has data to read.
+			write("access.log", line+line, false)
+
+			if segments, e = source.Discover(ctx); e != nil {
+				t.Fatal(e)
+			}
+			if kept, e = collector.Unread(ctx, segments); e != nil {
+				t.Fatal(e)
+			}
+			paths = paths[:0]
+			for _, seg := range kept {
+				paths = append(paths, seg.Path)
+			}
+			if want := []string{partly, changed, unread, "access.log"}; !slices.Equal(paths, want) {
+				t.Fatal("segments Unread kept after the active log grew", paths)
+			}
+		})
 	}
 }

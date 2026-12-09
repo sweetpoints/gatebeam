@@ -28,6 +28,31 @@ func (i *Ingestor) Ingest(ctx context.Context, segment Segment) (out Batch, err 
 	}
 	return i.ingest(ctx, segment)
 }
+
+// Unread returns segments, in their order, without those whose committed
+// offset equals their size under the same fingerprint: a fully read closed
+// segment waiting for retirement, or an active log with nothing new.
+func (i *Ingestor) Unread(ctx context.Context, segments []Segment) ([]Segment, error) {
+	if len(segments) == 0 {
+		return segments, nil
+	}
+	var cursors map[string]domain.Cursor
+	if e := i.tx.Within(ctx, func(sc transaction.Scope) error {
+		var e error
+		cursors, e = i.store.CursorsWithin(sc, segments)
+		return e
+	}); e != nil {
+		return nil, e
+	}
+	out := make([]Segment, 0, len(segments))
+	for _, seg := range segments {
+		if c, ok := cursors[seg.ID]; ok && c.Offset == seg.Size && c.Fingerprint == seg.Fingerprint {
+			continue
+		}
+		out = append(out, seg)
+	}
+	return out, nil
+}
 func (i *Ingestor) ingest(ctx context.Context, segment Segment) (Batch, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

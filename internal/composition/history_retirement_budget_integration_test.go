@@ -4,6 +4,7 @@ package composition
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"gatebeam/internal/modules/observability"
@@ -13,9 +14,12 @@ import (
 	"gatebeam/internal/modules/observability/infrastructure/logfile"
 	repo "gatebeam/internal/modules/observability/infrastructure/postgres"
 	"gatebeam/internal/platform/bootstrap"
+	"gatebeam/internal/platform/jobs"
+	"gatebeam/internal/platform/lifecycle"
 	"gatebeam/internal/platform/postgres"
 	"gatebeam/internal/platform/testkit"
 	"gatebeam/internal/platform/transaction"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"os"
 	"path/filepath"
@@ -46,9 +50,12 @@ type retirementVolume struct {
 	p           *pgxpool.Pool
 	logs, spool string
 	node        string
-	// When positive, maxFiles replaces the default entry budget of every
-	// source that open returns.
-	maxFiles int
+	// When positive, maxFiles and maxBytes replace the default entry and byte
+	// budgets of every source that open returns, and spoolMaxFiles the entry
+	// budget of the spool of a log worker that worker returns.
+	maxFiles      int
+	maxBytes      int64
+	spoolMaxFiles int
 }
 
 func newRetirementVolume(t *testing.T, node string) *retirementVolume {
@@ -81,7 +88,7 @@ func (v *retirementVolume) store() *repo.Store {
 	return repo.NewNode(v.node)
 }
 
-// open opens the volume as the archive worker does, with the entry budget of v.
+// open opens the volume as the archive worker does, with the budgets of v.
 func (v *retirementVolume) open() (*logfile.Source, error) {
 	var s *logfile.Source
 	var e error
@@ -95,6 +102,9 @@ func (v *retirementVolume) open() (*logfile.Source, error) {
 	}
 	if v.maxFiles > 0 {
 		s.MaxFiles = v.maxFiles
+	}
+	if v.maxBytes > 0 {
+		s.MaxBytes = v.maxBytes
 	}
 	return s, nil
 }
@@ -173,9 +183,20 @@ func (v *retirementVolume) archiveBatches() {
 	v.t.Fatal("batches left unarchived", v.unarchived())
 }
 
+// unarchived counts the batches of the volume's node that have no committed
+// manifest.
 func (v *retirementVolume) unarchived() int {
 	v.t.Helper()
-	return v.count(`SELECT count(*) FROM observability_batches b WHERE NOT EXISTS(SELECT 1 FROM observability_manifests m WHERE m.batch_id=b.id AND m.state='committed')`)
+	return v.count(`SELECT count(*) FROM observability_batches b WHERE b.node_id=$1 AND NOT EXISTS(SELECT 1 FROM observability_manifests m WHERE m.batch_id=b.id AND m.state='committed')`, v.nodeID())
+}
+
+// nodeID is the node that the volume's rows name: its node, or "legacy" for a
+// legacy volume.
+func (v *retirementVolume) nodeID() string {
+	if v.node == "" {
+		return "legacy"
+	}
+	return v.node
 }
 
 // writeArchived writes the closed segment name holding one record, ingests it
@@ -449,12 +470,12 @@ func TestRetirementOverLogVolumeBudgetsKeepsSegmentsWithoutArchiveProof(t *testi
 	}
 }
 
-// runNodeLogWorker runs the node log worker over the volume until a
-// LogIngestFailed receipt exists or 10 s have passed, and for 2.5 s after
-// that, and stops it.
-func (v *retirementVolume) runNodeLogWorker() {
+// runNodeLogWorker runs the node log worker over the volume, as the
+// local-logs component of r, until a LogIngestFailed receipt exists or 10 s
+// have passed, and for 2.5 s after that, and stops it.
+func (v *retirementVolume) runNodeLogWorker(r *logBudgetReadiness) {
 	v.t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(r.ctx)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
@@ -476,7 +497,106 @@ func (v *retirementVolume) runNodeLogWorker() {
 	}
 }
 
-func TestLogVolumeBudgetsGateIngestionAndCutoffButNotRetirement(t *testing.T) {
+// logBudgetReadiness is the readiness of one node's worker role whose
+// components other than local-logs are ready. ctx is the context of its
+// local-logs component.
+type logBudgetReadiness struct {
+	t          *testing.T
+	p          *pgxpool.Pool
+	components *workerComponents
+	state      *lifecycle.State
+	ctx        context.Context
+	deliveries int
+}
+
+func newLogBudgetReadiness(t *testing.T, p *pgxpool.Pool) *logBudgetReadiness {
+	components := newWorkerComponents()
+	for _, name := range workerComponentNames {
+		if name != "local-logs" {
+			workerComponentReady(withWorkerComponent(context.Background(), components, name), true)
+		}
+	}
+	return &logBudgetReadiness{t: t, p: p, components: components, state: lifecycle.New(time.Now), ctx: withWorkerComponent(context.Background(), components, "local-logs")}
+}
+
+// localLogsReady reports whether local-logs reported itself ready last.
+func (r *logBudgetReadiness) localLogsReady() bool {
+	r.components.mu.RLock()
+	defer r.components.mu.RUnlock()
+	return r.components.ready["local-logs"]
+}
+
+// claim enqueues a notification delivery and returns the error of a
+// notification claim on the node.
+func (r *logBudgetReadiness) claim() error {
+	r.t.Helper()
+	r.deliveries++
+	if _, e := jobs.New(r.p).Enqueue(r.t.Context(), "notification.delivery", fmt.Sprintf("log-budget/%d", r.deliveries), json.RawMessage(`{}`)); e != nil {
+		r.t.Fatal(e)
+	}
+	_, e := jobs.New(r.p).ClaimKinds(lifecycle.WithState(r.t.Context(), r.state), "notification", time.Minute, []string{"notification.delivery"})
+	return e
+}
+
+// requireReady records the role's GlobalJobs readiness from its components,
+// as the worker role's readiness probe does. It fails the test unless
+// local-logs and that readiness are both ready, and a notification claim
+// succeeds, when ready is true, or are both not ready when it is false.
+func (r *logBudgetReadiness) requireReady(ready bool, when string) {
+	r.t.Helper()
+	local := r.localLogsReady()
+	r.state.SetProbeResult(lifecycle.GlobalJobs, r.components.readyError())
+	global := r.state.Ready(lifecycle.GlobalJobs)
+	if local != ready || global != ready {
+		r.t.Fatal("readiness", when, "want ready", ready, "local-logs", local, "global jobs", global)
+	}
+	if ready {
+		if e := r.claim(); e != nil {
+			r.t.Fatal("notification claim", when, e)
+		}
+	}
+}
+
+// firstColumn returns the first column of every row that query returns.
+func (v *retirementVolume) firstColumn(query string, args ...any) []string {
+	v.t.Helper()
+	rows, e := v.p.Query(v.t.Context(), query, args...)
+	if e != nil {
+		v.t.Fatal(e)
+	}
+	out, e := pgx.CollectRows(rows, pgx.RowTo[string])
+	if e != nil {
+		v.t.Fatal(e)
+	}
+	return out
+}
+
+// capacityAlertResource is the resource of the node's capacity alert.
+func (v *retirementVolume) capacityAlertResource() string {
+	return "local-log-volume/" + v.nodeID()
+}
+
+// capacityAlert returns the states of the node's capacity alert transitions,
+// in order.
+func (v *retirementVolume) capacityAlert() []string {
+	v.t.Helper()
+	return v.firstColumn(`SELECT payload->>'state' FROM outbox WHERE event_type='LogPipelineChanged' AND aggregate_id=$1 AND payload->>'fingerprint'='capacity' ORDER BY aggregate_version`, v.capacityAlertResource())
+}
+
+// capacityFailures counts the node's LogIngestFailed events with the
+// capacity reason.
+func (v *retirementVolume) capacityFailures() int {
+	v.t.Helper()
+	return v.count(`SELECT count(*) FROM outbox WHERE event_type='LogIngestFailed' AND payload->>'reason'='capacity' AND aggregate_id=$1`, v.capacityAlertResource())
+}
+
+// rotations counts the pending rotation jobs for the node at epoch 1.
+func (v *retirementVolume) rotations() int {
+	v.t.Helper()
+	return v.count(`SELECT count(*) FROM jobs WHERE kind='deployment.node.rotate_logs.v1' AND target_node_id=$1 AND target_node_epoch=1 AND status='pending'`, v.node)
+}
+
+func TestLogVolumeBudgetsGateCutoffAndOnlyEntryBudgetGatesIngestion(t *testing.T) {
 	_, maxFiles := defaultLogBudgets(t)
 	for _, budget := range []string{"bytes", "entries"} {
 		t.Run(budget, func(t *testing.T) {
@@ -508,12 +628,35 @@ func TestLogVolumeBudgetsGateIngestionAndCutoffButNotRetirement(t *testing.T) {
 
 			stats := `SELECT count(*)+coalesce(sum(requests),0) FROM observability_stats`
 			batches, requests := v.count(`SELECT count(*) FROM observability_batches`), v.count(stats)
-			v.runNodeLogWorker()
-			if v.count(`SELECT count(*) FROM observability_batches`) != batches || v.count(stats) != requests {
-				t.Fatal("log worker ingested from the volume")
+			r := newLogBudgetReadiness(t, v.p)
+			v.runNodeLogWorker(r)
+			ingested := v.count(`SELECT count(*) FROM observability_batches`) != batches || v.count(stats) != requests
+			if budget == "bytes" {
+				if v.count(stats) <= requests {
+					t.Fatal("no statistics committed over the byte budget")
+				}
+				if v.rotations() == 0 {
+					t.Fatal("no rotation job over the byte budget")
+				}
+				if !r.localLogsReady() {
+					t.Fatal("local-logs not ready over the byte budget")
+				}
+			} else {
+				if ingested {
+					t.Fatal("log worker ingested from the volume over the entry budget")
+				}
+				if v.rotations() != 0 {
+					t.Fatal("rotation job over the entry budget")
+				}
+				if r.localLogsReady() {
+					t.Fatal("local-logs ready over the entry budget")
+				}
 			}
 			if v.count(`SELECT count(*) FROM outbox WHERE event_type='LogIngestFailed' AND payload->>'reason'='capacity'`) == 0 {
 				t.Fatal("no capacity LogIngestFailed receipt")
+			}
+			if got := v.capacityAlert(); len(got) == 0 || got[len(got)-1] != "firing" {
+				t.Fatal("capacity alert of the node not firing", got)
 			}
 		})
 	}

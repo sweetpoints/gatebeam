@@ -78,40 +78,59 @@ func identity(f *os.File, closed bool) (domain.Segment, error) {
 	}
 	return domain.Segment{ID: id, Fingerprint: fmt.Sprintf("%x", sha256.Sum256(prefix)), Size: st.Size()}, nil
 }
+
+// Discover returns the segments that List returns. It returns
+// domain.ErrCapacity, and no segments, when the volume is over either budget.
 func (s *Source) Discover(ctx context.Context) ([]domain.Segment, error) {
-	d, e := s.root.Open(".")
+	out, overBytes, e := s.List(ctx)
 	if e != nil {
 		return nil, e
+	}
+	if overBytes {
+		return nil, domain.ErrCapacity
+	}
+	return out, nil
+}
+
+// List returns every segment of the volume, sorted by path, and overBytes
+// true when their sizes add up to more than MaxBytes. When the volume
+// directory has more than MaxFiles entries, it returns domain.ErrCapacity and
+// no segments.
+func (s *Source) List(ctx context.Context) (out []domain.Segment, overBytes bool, err error) {
+	d, e := s.root.Open(".")
+	if e != nil {
+		return nil, false, e
 	}
 	defer d.Close()
 	entries, e := d.ReadDir(s.MaxFiles + 1)
 	if e != nil && e != io.EOF {
-		return nil, e
+		return nil, false, e
 	}
 	if len(entries) > s.MaxFiles {
-		return nil, domain.ErrCapacity
+		return nil, false, domain.ErrCapacity
 	}
-	out := []domain.Segment{}
+	out = []domain.Segment{}
 	var size int64
 	for _, entry := range entries {
 		if e = ctx.Err(); e != nil {
-			return nil, e
+			return nil, false, e
 		}
 		v, ok, e := s.segment(entry.Name())
 		if e != nil {
-			return nil, e
+			return nil, false, e
 		}
 		if !ok {
 			continue
 		}
-		size += v.Size
-		if size > s.MaxBytes {
-			return nil, domain.ErrCapacity
+		// Once over, the sum is no longer needed.
+		if !overBytes {
+			size += v.Size
+			overBytes = size > s.MaxBytes
 		}
 		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out, nil
+	return out, overBytes, nil
 }
 
 // segment identifies the volume entry name. ok is false for a name that is
