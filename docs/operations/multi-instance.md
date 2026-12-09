@@ -52,7 +52,7 @@ raw logs 和 spool 必须位于与 runtime 不同的文件系统设备，可将�
 
 每次宿主启动先执行只读 `gatebeam-admin --operation verify-storage --request <storage.json>`；例如用 `deploy/host/gatebeam-node.service.example` 作为受控 systemd 启动模板，并配置真实挂载依赖。容器使用有界 `on-failure:5`，宿主 oneshot unit 只负责挂载校验和启动，不另建与 Docker 竞争的循环进程管理器。Docker daemon 重启不会通过该策略自动恢复容器；标准 unit 与 docker.service 关联后重新执行前提校验。不要改为可绕过这些前提的 `always`/`unless-stopped`。对应语义见 [Docker 官方重启策略说明](https://docs.docker.com/engine/containers/start-containers-automatically/)。Nginx 启动还检查日志卷的 node stamp，缺失或其他节点的卷不能冒充本机日志源。
 
-边缘本地轮转不依赖 PG/R2/job；默认轮转水位 64 MiB，日志采集容量水位 1 GiB/2048 文件，可在受控配置中调整。达到水位会记录本地容量状态并发出有界诊断，采集拒绝继续增长，不删除未归档文件。专门日志盘还必须设置实际容量及告警，spool 使用独立预算；永久 R2 故障不能保证日志无限保存。磁盘耗尽期间可能出现未写下的新日志，容量告警及缺口必须保留。Compose 的内存、CPU、PID、查询扫描/临时目录/打开文件上限独立约束各角色。
+边缘本地轮转不依赖 PG/R2/job；默认轮转水位 64 MiB，边缘自身的日志卷水位 1 GiB/2048 文件，可在受控配置中调整，达到水位会记录本地容量状态并发出有界诊断。worker 采集使用固定预算：访问日志共 1 GiB，日志卷 2,048 个目录项（含 `.closed` 标记和 node stamp）。超过字节预算时，该节点发出本节点的容量告警，继续读取、调度轮转并退役已归档段，不丢弃任何记录；此后日志卷只受实际日志盘及其告警约束。字节预算本身不会让 `local-logs` 失去 ready。超过目录项预算时停止读取和轮转调度，直到回到预算内；退役照常运行。超过目录项预算、该 worker 启动以来有批次因 spool 空间不足失败且此后尚无批次提交，或一次采集轮询在摄取批次之前或期间失败（例如无法打开或列出日志卷）时 `local-logs` 不 ready。任一日志预算超出时，drain cutoff（`POST /logs/cutoff`）返回 503，滚动升级的 log-flush 步骤会失败，直到节点回到两项预算内。容量告警按节点区分，批次提交本身不会解除它，触发和解除条件见 `deploy/observability/README.md`。采集不删除未归档文件。没有归档凭据的部署只适合短期使用，其限制和手工清理步骤见 `deploy/observability/README.md` 的 “Deployments without archive credentials”。专门日志盘还必须设置实际容量及告警，spool 使用独立预算；永久 R2 故障不能保证日志无限保存。磁盘耗尽期间可能出现未写下的新日志，容量告警及缺口必须保留。Compose 的内存、CPU、PID、查询扫描/临时目录/打开文件上限独立约束各角色。
 
 ## 首次授权和本地基线
 

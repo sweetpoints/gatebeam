@@ -10,7 +10,8 @@ The example worker configuration lists both explicitly. Provision these volumes
 and permissions before starting the process.
 
 The owning log loop runs independently of health/DNS and certificate preparation.
-It schedules only the fixed `deployment.rotate_logs` job, at most once a minute.
+It schedules only the fixed rotation job, at most once a minute: `deployment.rotate_logs`,
+or in runtime protocol 1 `deployment.node.rotate_logs.v1` for its own node and epoch.
 The edge retains its existing process/UID boundary and executes rename + USR1.
 A zero-byte `.closed` marker is fsynced only after the master and workers have
 released the renamed descriptors. Unmarked segments remain readable, but an
@@ -22,14 +23,34 @@ these checks assume a trusted append-only Nginx volume, not an adversarial write
 Each operation reads at most 1 MiB and emits at most 1,024 accepted rows, with a
 16 KiB line limit. Oversized records are drained across bounded batches with a
 persisted discard state and counted once. A partial live record never advances
-the cursor. Reader discovery allows at most 2,048 volume entries and 1 GiB of
-access-log bytes; the spool allows 16,384 entries and reserves 16 MiB beneath its
+the cursor. The log volume has two budgets: 1 GiB of access-log bytes and
+2,048 volume entries, `.closed` markers and the node stamp included. The spool allows 16,384 entries and reserves 16 MiB beneath its
 1 GiB budget before writing; it also reserves up to 4,097 directory/file entries for a batch. Spool enumeration reads at most 64 entries per page, shares entry/byte budgets across subdirectories, checks cancellation between reads, and rejects directory nesting below the site/date/hour layout. Use a filesystem quota on the separate spool volume
 as the physical backstop. These application limits do not cap Nginx's source
 writes: archive/retention cleanup uses the O2 lifecycle below, and source volume provisioning
-must keep source exhaustion from consuming the rest of the host. At a limit,
-collection reports `LogIngestFailed` with a fixed `capacity` reason and retains
-unread sources; it never silently deletes unarchived data.
+must keep source exhaustion from consuming the rest of the host.
+
+Over the byte budget the node raises its capacity alert and keeps reading,
+scheduling rotation and retiring archive-confirmed segments. It drops nothing;
+beyond the budget only the physical log disk and its alerts bound the volume.
+Over the entry budget, reading and rotation scheduling stop until the volume
+is back under it; retirement keeps running over both budgets. A spool without
+room for a batch fails that batch, whose records stay unread for a later
+pass. The capacity alert is one `LogPipelineChanged` alert per node,
+with fingerprint `capacity`. It fires when that node goes over either log
+budget or a batch fails for lack of spool room. It resolves on a pass that
+finds that node under both log budgets, unless a batch has failed for lack of
+spool room since the worker started and none has committed since; a batch
+commit does not resolve it by itself. Meanwhile
+`LogIngestFailed` with the fixed `capacity` reason is written at most once a
+minute. The byte budget alone leaves `local-logs` ready. `local-logs` is not
+ready over the entry budget, while that spool condition holds, and after a pass
+that fails before or while it ingests its batch, for example when the volume
+cannot be opened or listed. Over either log budget, drain cutoff capture
+(`POST /logs/cutoff`) answers 503, so a rolling upgrade's log-flush step fails
+until the node is back under both. Reading takes, in turn, the segments not yet
+read up to their size under an unchanged fingerprint, and skips the others.
+Collection never silently deletes unarchived data.
 
 Parquet uses Snappy, schema version 1, and site/UTC-date/hour partitions. Files
 are fsynced before publication, parent directories are fsynced before return,
@@ -78,6 +99,117 @@ Apply the embedded goose schema migrations, then have the DBA assign the
 reader and worker object privileges to their process logins. Identity/ingress authorization read permissions
 and the existing fixed job enqueue permission are separate owner grants; the
 observability roles confer no signing, CA or certificate secret capability.
+
+## Deployments without archive credentials
+
+A worker without `archive_credentials_file` never uploads, so archive-confirmed
+retirement and spool reconciliation never run on its node: read closed segments
+stay on the log volume and committed objects stay in the spool. Such a node
+reaches its limits as follows:
+
+- Log bytes: once its access-log files add up to more than 1 GiB, the node
+  raises its capacity alert and keeps reading and rotating, as any node does.
+  The log disk and its alerts are then the only bound.
+- Log entries: once the volume holds more than 2,048 entries, the node stops
+  reading and scheduling rotation, and `local-logs` is not ready until the
+  cleanup below.
+- Spool: once the spool no longer has the room it reserves for one batch within
+  its 16,384 entries or its 1 GiB, every batch fails, and `local-logs` is not
+  ready until the cleanup below.
+
+Such deployments suit short-term use only. Configure archive credentials for a
+node that keeps running.
+
+The manual cleanup below applies to a node-stamped volume. Run it on that
+node's host, with the database owner's connection:
+
+1. Stop the node's worker, so it no longer reads the log volume, writes the
+   spool or schedules rotation on that node. With the `environment_file`,
+   `storage_prefix` and `compose_file` of the node's inventory entry:
+   `docker compose --env-file <environment_file> -p <storage_prefix> -f <compose_file> stop background-jobs`.
+2. In `<storage root>/edge-logs`, read `NodeID` and `VolumeID` from
+   `.gatebeam-node.json`. List every closed segment, an `access.*.log` with a
+   `.closed` marker, with its device and inode, its size and its fingerprint:
+   the SHA-256 of its first line, or of its first 256 bytes when that line is
+   longer.
+
+   ```sh
+   files=$(for f in access.*.log; do
+     [ -e "$f.closed" ] || continue
+     printf '{"name":"%s","dev_ino":"%s","size":%s,"fingerprint":"%s"}\n' "$f" \
+       "$(stat -c %d:%i "$f")" "$(stat -c %s "$f")" \
+       "$(head -c 256 "$f" | head -n 1 | sha256sum | cut -d ' ' -f 1)"
+   done | paste -s -d , -)
+   ```
+
+3. Release the cursor rows of the fully read ones. Save the statement below as
+   `release.sql` and run
+   `psql -qAt -v ON_ERROR_STOP=1 -v node=<NodeID> -v volume=<VolumeID> -v files="[$files]" -f release.sql`.
+   It marks a row retired only when the file's committed offset equals its
+   size and its fingerprint is unchanged, and prints the names of those files.
+
+   ```sql
+   UPDATE observability_segments s
+   SET retired = true, retirement_size = f.size, source_name = f.name, updated_at = clock_timestamp()
+   FROM jsonb_to_recordset(:'files'::jsonb) AS f(name text, dev_ino text, size bigint, fingerprint text)
+   WHERE s.node_id = :'node' AND NOT s.retired
+     AND s.physical_id = encode(sha256(convert_to(:'node' || '/' || :'volume' || '/' || encode(sha256(convert_to(f.dev_ino, 'UTF8')), 'hex'), 'UTF8')), 'hex')
+     AND s.source_offset = f.size AND s.fingerprint = f.fingerprint
+   RETURNING f.name;
+   ```
+
+4. Remove each printed file and its `.closed` marker, and no other file. A
+   file that later reuses one of their inodes starts with a fresh cursor.
+5. Mark the node's not yet locally cleaned batches of retired segments as
+   locally cleaned, and list their spool objects. A batch with an object that
+   an unfinished local history query lists is left as it is. Save the
+   statements below as `clean.sql` and run
+   `psql -1 -qAt -v ON_ERROR_STOP=1 -v node=<NodeID> -f clean.sql`.
+
+   ```sql
+   LOCK TABLE observability_queries IN SHARE ROW EXCLUSIVE MODE;
+   WITH cleaned AS (
+     UPDATE observability_batches b SET local_cleaned = true
+     FROM observability_segments s
+     WHERE s.id = b.segment_id AND s.retired AND b.node_id = :'node' AND NOT b.local_cleaned
+       AND NOT EXISTS (
+         SELECT 1 FROM observability_queries q, jsonb_array_elements(q.objects) AS qo, jsonb_array_elements(b.objects) AS bo
+         WHERE q.filter->>'source' = 'local' AND q.state IN ('queued', 'running', 'coordinating')
+           AND q.expires_at > clock_timestamp() AND qo->>'Key' = bo->>'Key')
+     RETURNING b.objects)
+   SELECT o->>'Key' FROM cleaned, jsonb_array_elements(cleaned.objects) AS o ORDER BY 1;
+   ```
+
+6. Remove each listed key under `<storage root>/log-spool`.
+7. Start the worker:
+   `docker compose --env-file <environment_file> -p <storage_prefix> -f <compose_file> start background-jobs`.
+8. Count the batches that step 5 left. Save the statement below as `left.sql`
+   and run `psql -qAt -v ON_ERROR_STOP=1 -v node=<NodeID> -f left.sql`. While
+   it prints a number above 0, run steps 5 and 6 again once the local history
+   queries that list their objects have finished; the worker can keep running.
+
+   ```sql
+   SELECT count(*) FROM observability_batches b JOIN observability_segments s ON s.id = b.segment_id
+   WHERE s.retired AND b.node_id = :'node' AND NOT b.local_cleaned;
+   ```
+
+Once the volume is under its log byte and log entry budgets and the spool has
+room for a batch, the worker reads again and resolves the capacity alert.
+
+The cleanup never removes the node stamp or the active `access.log`, never
+removes a segment that is not fully read, and truncates no file. It loses the
+removed segments and the Parquet records of the removed spool objects, which
+exist nowhere else; the per-minute statistics in the database remain. The
+objects of batches read from the segments it keeps stay in the spool. It
+changes `retired`, `retirement_size`, `source_name` and `updated_at` of the
+released `observability_segments` rows and `local_cleaned` of the node's
+batches of retired segments, and leaves every other row as it is. Local
+history queries list only objects of batches that are not locally cleaned,
+and step 5 leaves each batch with an object that an unfinished local history
+query lists, so no local history query reaches a removed object. Adding
+archive credentials to a cleaned node needs no further step: the archive step
+skips locally cleaned batches, whose records never reach the archive, and
+uploads the others.
 
 ## Archive and historical query operation
 

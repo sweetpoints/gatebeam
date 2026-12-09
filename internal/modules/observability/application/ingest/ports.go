@@ -17,4 +17,8 @@ type Spool interface {
 type Store interface {
 	CursorWithin(transaction.Scope, Segment) (domain.Cursor, error)
 	CommitWithin(transaction.Scope, Segment, Batch) error
+	// CursorsWithin returns the committed offset and fingerprint of each of
+	// the segments that has an unretired cursor, keyed by segment ID. It
+	// creates no cursor and takes no row or advisory lock.
+	CursorsWithin(transaction.Scope, []Segment) (map[string]domain.Cursor, error)
 }
