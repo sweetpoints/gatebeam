@@ -12,6 +12,7 @@ import (
 	app "gatebeam/internal/modules/deployment/application"
 	edge "gatebeam/internal/modules/deployment/application/runtime"
 	constrained "gatebeam/internal/modules/deployment/infrastructure/dns"
+	"gatebeam/internal/platform/denypath"
 	"net"
 	"net/netip"
 	"regexp"
@@ -320,6 +321,12 @@ func (Compiler) Compile(s app.Snapshot, r edge.RuntimeState) (edge.Artifact, err
 	// from (RFC 9112, section 3.3), with its case and port as sent. For any
 	// other request line it is the Host header, unchanged.
 	w.WriteString(`map $request $site_host { default $http_host; "~^[A-Z_-]+ +[A-Za-z][A-Za-z0-9+.-]*://(?<request_authority>[^/? ]*)" $request_authority; }` + "\n")
+	for _, site := range s.Sites {
+		if site.Config.Enabled && len(site.Config.Access.DenyPaths) > 0 {
+			writeRefusedPathSyntax(w)
+			break
+		}
+	}
 	w.WriteString(`log_format edge escape=json '{"schema_version":1,"site_id":"$edge_site","request_id":"$request_id","time":"$time_iso8601","method":"$edge_method","path_pattern":"$edge_pattern","route":"$edge_route","config_id":"$edge_config","target_id":"$edge_target","upstream_outcome":"$edge_outcome","rate_req":"$limit_req_status","rate_conn":"$limit_conn_status","status":$status,"bytes_sent":$bytes_sent,"request_time":"$request_time"}';` + "\n")
 	fmt.Fprintf(w, "access_log %s/access.log edge;\n", logs)
 	fmt.Fprintf(w, "client_header_timeout %ds;\n", handshake)
@@ -449,11 +456,22 @@ func (Compiler) Compile(s app.Snapshot, r edge.RuntimeState) (edge.Artifact, err
 
 		if len(c.Access.DenyPaths) > 0 {
 			fmt.Fprintf(w, "map $uri $deny_%s { default 0;\n", id)
+			rules := map[string]bool{}
 			for _, p := range c.Access.DenyPaths {
-				if !safePath.MatchString(p) {
+				// An entry without a canonical form compiles to the
+				// case-sensitive prefix rule of its literal text. That
+				// text must be "/" and then only ASCII letters, digits
+				// and "/_~.%-", or Compile fails.
+				rule := strconv.Quote("~^" + regexp.QuoteMeta(p))
+				if canonical, ok := denypath.Canonical(p); ok {
+					rule = quoteKey("~" + denyPattern(canonical))
+				} else if !safePath.MatchString(p) {
 					return edge.Artifact{}, ErrInvalid
 				}
-				fmt.Fprintf(w, "%s 1;\n", strconv.Quote("~^"+regexp.QuoteMeta(p)))
+				if !rules[rule] {
+					rules[rule] = true
+					fmt.Fprintf(w, "%s 1;\n", rule)
+				}
 			}
 			w.WriteString("}\n")
 		}
@@ -562,16 +580,8 @@ func (Compiler) Compile(s app.Snapshot, r edge.RuntimeState) (edge.Artifact, err
 		if len(c.Access.Allow) > 0 {
 			w.WriteString("deny all;\n")
 		}
-		paths := map[string]bool{}
-		for _, p := range c.Access.DenyPaths {
-			if !safePath.MatchString(p) || paths[p] {
-				return edge.Artifact{}, ErrInvalid
-			}
-			paths[p] = true
-
-		}
-		if len(paths) > 0 {
-			fmt.Fprintf(w, "if ($deny_%s = 1) { return 403; }\n", id)
+		if len(c.Access.DenyPaths) > 0 {
+			fmt.Fprintf(w, "if ($path_syntax_refused = 1) { return 403; }\nif ($deny_%s = 1) { return 403; }\n", id)
 		}
 		conn := c.Connection
 		if conn.ConnectTimeoutSeconds == 0 {
@@ -694,6 +704,81 @@ func writeLocation(w *strings.Builder, id string, i int, siteRate app.RatePolicy
 	}
 	fmt.Fprintf(w, "proxy_pass %s://%s%s;\n}\n", t.config.Protocol, t.name, suffix)
 	return nil
+}
+
+// writeRefusedPathSyntax writes the map that sets $path_syntax_refused to 1
+// for a request that sites with deny paths refuse. Each pattern reads
+// $request_uri as sent, up to its first "?", in which %2e or %2E counts as
+// ".", %2f or %2F as "/" and %5c or %5C as "\":
+//   - a segment that carries ";" and whose text before its first ";" is "."
+//     or "..", or is empty in a segment that is not the last;
+//   - %2f or %2F inside a ";" parameter, which runs from ";" up to the next
+//     "/" as sent;
+//   - "\", sent raw or encoded;
+//   - %25 followed by two hex digits, each sent raw or encoded, which is "%"
+//     and two hex digits after one decode.
+func writeRefusedPathSyntax(w *strings.Builder) {
+	w.WriteString("map $request_uri $path_syntax_refused { default 0;\n")
+	for _, pattern := range []string{
+		`^[^?]*(?:/|%2[fF])(?:\.|%2[eE]){1,2};`,
+		`^[^?]*(?:/|%2[fF]);[^?]*/`,
+		`^[^?]*;[^/?]*%2[fF]`,
+		`^[^?]*(?:\x5C|%5[cC])`,
+		`^[^?]*%25(?:[0-9A-Fa-f]|%3[0-9]|%4[1-6]|%6[1-6]){2}`,
+	} {
+		fmt.Fprintf(w, "%s 1;\n", quoteKey("~"+pattern))
+	}
+	w.WriteString("}\n")
+}
+
+// letterFolds are the letters of denypath.Folds, in UTF-8 and in the order
+// of denypath.Folds, by the ASCII letter they fold onto.
+var letterFolds = func() map[byte][]string {
+	folds := map[byte][]string{}
+	for _, f := range denypath.Folds {
+		folds[f.ASCII] = append(folds[f.ASCII], string(f.Letter))
+	}
+	return folds
+}()
+
+// denyPattern is the regular expression of a deny rule for canonical, a
+// form from denypath.Canonical. It matches every path that starts with
+// canonical when ASCII letters are compared without regard to case, the
+// letters of letterFolds match the letter they fold onto, and the path may
+// carry a ";" parameter, ";" and anything up to the next "/", at the end of
+// any segment. Each byte of canonical is a literal: an ASCII letter becomes
+// a class of its two cases, joined for a letter of letterFolds by the
+// letters that fold onto it, a byte above 0x7F stays a raw byte, and any
+// other byte except digits and "/_~-" becomes a \xHH escape. nginx compiles
+// the pattern without UTF mode, so raw bytes match byte for byte.
+func denyPattern(canonical string) string {
+	var b strings.Builder
+	b.WriteString("^")
+	for i := 0; i < len(canonical); i++ {
+		switch c := canonical[i]; {
+		case c == '/' && i > 0:
+			b.WriteString("(?:;[^/]*)?/")
+		case letterFolds[c] != nil:
+			fmt.Fprintf(&b, "(?:[%c%c]|%s)", c, c-'a'+'A', strings.Join(letterFolds[c], "|"))
+		case c >= 0x80:
+			b.WriteByte(c)
+		case 'a' <= c && c <= 'z':
+			fmt.Fprintf(&b, "[%c%c]", c, c-'a'+'A')
+		case '0' <= c && c <= '9', c == '/', c == '_', c == '~', c == '-':
+			b.WriteByte(c)
+		default:
+			fmt.Fprintf(&b, `\x%02X`, c)
+		}
+	}
+	return b.String()
+}
+
+// quoteKey quotes s as one nginx configuration token: a double-quoted
+// string in which only backslash and double quote are escaped, so every
+// other byte, newline and bytes above 0x7F included, reaches the parsed
+// value unchanged.
+func quoteKey(s string) string {
+	return "\"" + strings.NewReplacer("\\", "\\\\", "\"", "\\\"").Replace(s) + "\""
 }
 
 // geo values are literal native strings, unlike complex-value return/map text.

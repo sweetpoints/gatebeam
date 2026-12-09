@@ -1975,6 +1975,36 @@ components:
               type: "array"
               items:
                 type: "string"
+              description: >-
+                Path prefixes that the site refuses, without passing the
+                request to a target. The matching described here holds for
+                each entry that a site save accepts. An entry denies every
+                request path that starts with it, so /admin also denies
+                /administrator, and /admin/ does not. Entry and request path are
+                compared once percent-decoded, the request path with . and ..
+                segments resolved and repeated / merged, so /%E7%AE%A1%E7%90%86
+                and /管理 deny the same paths. ASCII letters match without regard
+                to case, and ı (U+0131) and İ (U+0130) match i, ſ (U+017F)
+                matches s and the Kelvin sign K (U+212A) matches k. A request
+                path may also carry a ; parameter, a ; and the text after it up
+                to the next /, at the end of any segment, so /api/admin denies
+                /api;v=1/admin. On a site with at least one entry, the edge also
+                refuses a request whose path, as sent and before any ?, holds
+                any of these, where %2E, %2F and %5C, with hex digits in
+                either case, count as ., / and \: a segment that carries ; and
+                whose text before its first ; is . or .., or is empty in a
+                segment that is not the last; a %2F inside a ; parameter, which
+                runs from ; up to the next / sent as /; a backslash; or %25
+                followed by two hex digits, each sent raw or percent-encoded.
+                Sites without entries do not refuse these. A site save keeps
+                each entry as sent, and rejects as invalid input, among others,
+                an entry with a % that two hex digits do not follow, with %00,
+                or with text that, once decoded, is not UTF-8, holds an ASCII
+                control character or \, or holds //, /./ or /../; it also
+                rejects an entry that compares equal to an earlier one, such as
+                /ADMIN after /admin. A site whose stored deny paths compiled
+                before still compiles, and a save that keeps a stored entry
+                these rules reject is rejected as invalid input.
         rate:
           type: "object"
           additionalProperties: false
