@@ -34,6 +34,16 @@ class AggregateBudgetTests(unittest.TestCase):
    result=subprocess.run([sys.executable,str(HELPER),*opt,'5',sys.executable,'-c','import json,sys; print(json.dumps(sys.argv[1:]))','-test.timeout=60s','-request-timeout=5s'],env={**os.environ,'GATEBEAM_ACCEPTANCE_EXECUTION':'software-emulated-vm'},capture_output=True,text=True,timeout=5)
    self.assertEqual(result.returncode,0,result.stderr)
    self.assertEqual(json.loads(result.stdout),['-test.timeout='+expected,'-request-timeout=5s'])
+ def test_label_reports_elapsed_on_success_failure_and_deadline(self):
+  for command,deadline,status in [('pass','5',0),('raise SystemExit(23)','5',23),
+                                  ('import time; time.sleep(30)','0.2',124)]:
+   with self.subTest(status=status):
+    result=subprocess.run([sys.executable,str(HELPER),'--label','Go preparation',deadline,
+                           sys.executable,'-c',command],capture_output=True,text=True,timeout=5,
+                          env={**os.environ,'GATEBEAM_ACCEPTANCE_EXECUTION':'native'})
+    self.assertEqual(result.returncode,status,result.stderr)
+    self.assertRegex(result.stderr,rf'Go preparation: elapsed=[0-9]+\.[0-9]+s exit={status}\b')
+
  def test_unknown_execution_never_silently_expands_deadline(self):
   result=subprocess.run([sys.executable,str(HELPER),'1',sys.executable,'-c','raise SystemExit(0)'],env={**os.environ,'GATEBEAM_ACCEPTANCE_EXECUTION':'typo'},capture_output=True,timeout=5)
   self.assertNotEqual(result.returncode,0)

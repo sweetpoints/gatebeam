@@ -440,8 +440,6 @@ def prerequisites(name):
     if name in ('backup-recovery', 'archive-query', 'browser-operations'):
         # Their scripts poll the S3 fixture with curl.
         needs.append('curl')
-    if name == DUAL_NODE_STAGE:
-        needs.append('rg')
     if name.startswith('browser-'):
         # Playwright itself comes from the stage's own pnpm install.
         needs += ['pnpm', 'browser']
@@ -483,7 +481,7 @@ def succeeds(command, env):
 def check(requirement, env):
     """None when REQUIREMENT holds under ENV, else what is missing."""
     path = env.get('PATH', '')
-    if requirement in ('go', 'docker', 'rg', 'pnpm', 'curl'):
+    if requirement in ('go', 'docker', 'pnpm', 'curl'):
         return None if shutil.which(requirement, path=path) else '%s on PATH' % requirement
     if requirement == 'Docker daemon':
         return None if succeeds(['docker', 'version', '--format', '{{.Server.Version}}'], env) else 'a reachable Docker daemon'

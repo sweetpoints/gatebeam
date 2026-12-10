@@ -50,6 +50,6 @@ fi
 available=$("$test_binary" -test.list '^Test')
 for test in $cases; do
  # A missing scenario must never turn into a successful "no tests to run".
- printf '%s\n' "$available" | rg -Fx "$test" >/dev/null
+ printf '%s\n' "$available" | grep -Fx "$test" >/dev/null
 done
 sh scripts/check-db.sh --multinode-binary "$test_binary" $cases

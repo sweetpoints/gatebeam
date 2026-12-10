@@ -28,8 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # listed here, none of which runs go, and fails on any other helper.
 PYTHON3 = r'''#!/bin/sh
 case "${1:-}" in
- */aggregate-command.py) shift; [ "${1:-}" != --test-package ] || shift; shift ;;
- */bounded-command.py) shift; shift ;;
+ */aggregate-command.py) shift; [ "${1:-}" != --test-package ] || shift; [ "${1:-}" != --label ] || shift 2; shift ;;
+ */bounded-command.py) shift; [ "${1:-}" != --label ] || shift 2; shift ;;
  scripts/acceptance_budget.py) echo 90; exit 0 ;;
  -c) exec "$REAL_PYTHON" "$@" ;;
  -|scripts/check-multinode-inputs.py|scripts/ci-test-inputs.py|scripts/db-fixture-diagnostics.py) exit 0 ;;
@@ -59,6 +59,8 @@ elif args[:1] == ['test']:
 # A test binary stand-in records its own path and arguments.
 BINARY = r'''#!REAL_PYTHON
 import json, os, sys
+if sys.argv[1:2] == ['-test.list']:
+    print(os.environ['FAKE_TEST_LIST'])
 with open(os.environ['TRACE_LOG'], 'a') as log:
     log.write(json.dumps({'binary': os.path.realpath(sys.argv[0]), 'args': sys.argv[1:]}) + '\n')
 '''
@@ -108,7 +110,8 @@ class Trace:
         self.bin = self.root / 'standins'
         self.bin.mkdir()
         tools = {'python3': PYTHON3, 'go': GO, 'docker': DOCKER, 'binary-standin': BINARY}
-        tools.update({name: QUIET for name in ('gofmt', 'rg', 'pnpm', 'curl', 'git', 'openssl')})
+        tools.update({name: QUIET for name in ('gofmt', 'pnpm', 'curl', 'git', 'openssl')})
+        tools['rg'] = '#!/bin/sh\necho unexpected rg invocation >&2\nexit 98\n'
         for name, text in tools.items():
             path = self.bin / name
             path.write_text(text.replace('#!REAL_PYTHON', '#!' + sys.executable))
@@ -120,6 +123,7 @@ class Trace:
         log.write_text('')
         env = {
             'PATH': '%s:/usr/bin:/bin' % self.bin, 'HOME': str(self.root), 'REAL_PYTHON': sys.executable,
+            'FAKE_TEST_LIST': '\n'.join(MULTINODE_SUITES['all']),
             'TRACE_LOG': str(log), 'BINARY_STANDIN': str(self.bin / 'binary-standin'),
             'FAKE_GOHOSTOS': variant['host'][0], 'FAKE_GOHOSTARCH': variant['host'][1],
             # What the jobs of acceptance.yml, scripts/check-system.sh and
@@ -191,6 +195,24 @@ class StageRecordsMatchScripts(unittest.TestCase):
         for suite in stage.suites:
             with self.subTest(suite=suite):
                 self.check(stage, list(stage.command) + ['--suite', suite], runs(stage, suite))
+
+    def test_dual_node_requires_exact_list_entry_before_check_db(self):
+        scenario, = MULTINODE_SUITES['runtime']
+        stage = next(stage for stage in STAGES if stage.suites is not None)
+        command = [*stage.command, '--suite', 'runtime']
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Trace(directory)
+            marker = trace.root / 'check-db-called'
+            (trace.root / 'scripts/check-db.sh').write_text('touch check-db-called\n')
+            for listing, status in [(scenario + 'Suffix', 1), (scenario, 0)]:
+                with self.subTest(listing=listing):
+                    variant = {**VARIANTS[0], 'env': {'FAKE_TEST_LIST': listing}}
+                    if status:
+                        with self.assertRaisesRegex(AssertionError, r'exited 1 under'):
+                            trace.run(command, variant)
+                    else:
+                        trace.run(command, variant)
+                    self.assertEqual(marker.exists(), status == 0)
 
     def test_stage_names_match_ci_stages(self):
         self.assertEqual([stage.name for stage in STAGES], list(ci.STAGES))

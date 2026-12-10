@@ -39,6 +39,13 @@ class WorkflowTests(unittest.TestCase):
         for unwanted in ('pull_request_target:', 'upload-artifact', 'download-artifact'):
             self.assertNotIn(unwanted, workflow + platform)
 
+    def test_native_dependencies_step_names_no_apt_command(self):
+        action = (ROOT / '.github/actions/native-acceptance/action.yml').read_text()
+        step = action.split('name: Prepare native acceptance dependencies', 1)[1].split('    - name:', 1)[0]
+        self.assertIn('python3 scripts/ci-pull-images.py', step)
+        self.assertNotIn('apt-get', step)
+        self.assertNotIn('apt ', step)
+
     def test_host_can_access_bind_mounts_owned_by_fixture_container_users(self):
         action = (ROOT / '.github/actions/native-acceptance/action.yml').read_text()
         start = action.index('name: Run acceptance against local images')

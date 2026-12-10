@@ -204,7 +204,6 @@ class Plan(unittest.TestCase):
     def test_prerequisites_name_what_each_stage_needs(self):
         self.assertEqual(touched_script.prerequisites('core-transactions'), ['go', 'docker', 'Docker daemon'])
         self.assertIn('docker buildx', touched_script.prerequisites('fixed-images'))
-        self.assertIn('rg', touched_script.prerequisites(DUAL_NODE_STAGE))
         self.assertIn('GATEBEAM_TEST_OPENSSL', touched_script.prerequisites('standard-ca-rotation-restart'))
         self.assertIn('nginx image', touched_script.prerequisites('native-edge-supervisor'))
         self.assertIn('curl', touched_script.prerequisites('archive-query'))
@@ -219,6 +218,11 @@ class Plan(unittest.TestCase):
             self.assertIsNone(touched_script.check('GATEBEAM_TEST_OPENSSL', {'PATH': '', 'GATEBEAM_TEST_OPENSSL': str(openssl)}))
             self.assertIsNone(touched_script.check('openssl', {'PATH': directory}))
             self.assertIsNotNone(touched_script.check('openssl', {'PATH': ''}))
+
+    def test_no_stage_requires_ripgrep(self):
+        for stage in touched_script.STAGES:
+            with self.subTest(stage=stage.name):
+                self.assertNotIn('rg', touched_script.prerequisites(stage.name))
 
     def test_check_edge_and_check_web_pin_the_same_nginx_image(self):
         image = touched_script.pinned_nginx_image()
