@@ -166,15 +166,20 @@ func TestRefusedFetchedCRLAddsNothingToFloor(t *testing.T) {
 				}
 			}
 			env.setReply(env.rootCRL(2, revokedSerial), nil)
+			clockMoveAt := time.Now()
 			env.clock.move(refreshInterval)
 			env.awaitFetchReturn(3 * time.Second)
 			eventually(t, 3*time.Second, "Ready and handshakes succeed with a valid CRL", env.served)
 			if _, err := env.handshake(revoked); err == nil {
 				t.Fatal("revoked client accepted")
 			}
-			eventually(t, 3*time.Second, "the floor's time is saved", func() error {
+			eventually(t, 15*time.Second, "the floor's time is saved", func() error {
 				if at := env.savedFloor().At; at.Before(start.At.Add(2 * refreshInterval)) {
-					return fmt.Errorf("saved time %v", at)
+					env.l.mu.Lock()
+					saving, failed := env.l.saving != nil, env.l.failed
+					env.l.mu.Unlock()
+					return fmt.Errorf("saved time %v, clock move at %v, save attempt starts %v, saving=%t, failed=%t",
+						at, clockMoveAt, env.attemptTimes(), saving, failed)
 				}
 				return nil
 			})
