@@ -1,7 +1,8 @@
-"""check-touched.py finds the Go packages a branch touches, the stages that run them and the test
-functions no stage selects, and the unit tests that its changed scripts and docs map to; runs those
-unit tests and then those stages in order; records the commit and tree it ran on, each stage's
-failed tests and the steps of scripts/check-go.sh; and moves its summary to a commit with the same tree."""
+"""check-touched.py runs the workflow and tooling contract tests, plans checks for changed files
+from their Go packages, unit tests, stage command arguments and web/ paths, runs them in order,
+and records the changed files with no check run, the commit and tree it ran on, each stage's
+failed tests and the steps of scripts/check-go.sh. It can move its evidence summary to a commit
+with the same tree."""
 import contextlib
 import importlib.util
 import io
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -24,6 +26,7 @@ touched_script = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(touched_script)
 
 ROOTS = ['.', 'gatebeam-ca']
+TOOLING = 'workflow-tooling-contracts'
 RUNTIME = 'internal/modules/deployment/application/runtime'
 SUPERVISOR_FILTER = 'TestNative|TestOfflineOCSPNativeColdRestart|TestOfflineLogRotationPreservesUnarchivedData'
 
@@ -268,7 +271,7 @@ class Plan(unittest.TestCase):
 
 
 class Run(unittest.TestCase):
-    """main() on a temporary repository, with stand-ins for running a stage and checking a prerequisite."""
+    """main() on a temporary repository, with stand-ins for acceptance stages, tooling commands and probes."""
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -283,13 +286,28 @@ class Run(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
-    def main(self, codes=None, missing=None, during=None, argv=('--base', 'base'), logs=None, environ=None):
+    def main(self, codes=None, missing=None, during=None, argv=('--base', 'base'), logs=None, environ=None,
+             tooling_codes=()):
         """Run main() in ENVIRON, by default only PATH; each stage exits with its status in CODES, 0 by
         default, and writes its log from LOGS, by default GO_PASSED for go-and-architecture and one
-        passing package otherwise. The exit code is main()'s return value, or the status of a
-        SystemExit that main() raises."""
+        passing package otherwise. TOOLING_CODES supplies exit codes for the tooling commands in
+        order. The exit code is main()'s return value, or the status of a SystemExit that main() raises."""
         codes, missing, logs = codes or {}, missing or {}, logs or {}
         self.probed = []
+        self.tooling_calls = []
+        self.mapped_unit_log = None
+        call = subprocess.call
+
+        def run_command(command, **kwargs):
+            if command[:len(UNITTEST)] == UNITTEST and command[-1] != 'test_*.py':
+                return call(command, **kwargs)
+            log = self.repo.root / '.work/touched/script-unit-tests.log'
+            if log.exists():
+                self.mapped_unit_log = log.read_text()
+            self.tooling_calls.append(command)
+            return next(tooling_statuses, 0)
+
+        tooling_statuses = iter(tooling_codes)
 
         def probe(need, env):
             self.probed.append(need)
@@ -304,7 +322,7 @@ class Run(unittest.TestCase):
             return codes.get(name, 0)
 
         output = io.StringIO()
-        with contextlib.redirect_stdout(output):
+        with contextlib.redirect_stdout(output), mock.patch('subprocess.call', side_effect=run_command):
             try:
                 code = touched_script.main(list(argv), root=self.repo.root,
                                            environ=environ or {'PATH': os.environ['PATH']}, run=run, probe=probe)
@@ -316,6 +334,158 @@ class Run(unittest.TestCase):
 
     def stages(self, summary):
         return {entry['name']: entry for entry in summary['stages']}
+
+    def test_tooling_commands_match_the_native_acceptance_step(self):
+        action = (SCRIPT.parent.parent / '.github/actions/native-acceptance/action.yml').read_text()
+        step = action.split('    - name: Check workflow and tooling contracts\n', 1)[1].split('\n    - ', 1)[0]
+        body = step.split('      run: |\n', 1)[1]
+        commands = [shlex.split(line) for line in body.splitlines() if line.strip()]
+        code, summary, _ = self.main()
+        self.assertEqual(self.tooling_calls, commands)
+        self.assertEqual(code, 0)
+        self.assertNotIn(TOOLING, {stage.name for stage in touched_script.STAGES})
+        self.assertEqual([entry['name'] for entry in summary['stages']], [TOOLING])
+        self.assertEqual(self.stages(summary)[TOOLING]['command'], commands)
+        self.assertEqual(self.stages(summary)[TOOLING]['exit_code'], 0)
+
+    def test_tooling_entry_can_run_alone_and_records_a_failure(self):
+        self.repo.write('scripts/test_tool.py', PASSING)
+        self.repo.write('internal/a/a.go', 'package a\n')
+        self.repo.commit('change package and add a test')
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, summary, output = self.main(argv=('--base', 'base', '--stage', TOOLING), tooling_codes=(5, 0))
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual([entry['name'] for entry in summary['stages']], [TOOLING])
+        self.assertEqual(summary['selected_stages'], [TOOLING])
+        self.assertEqual(self.stages(summary)[TOOLING]['exit_code'], 5)
+        self.assertIn(TOOLING + ': exit 5', output)
+        self.assertEqual(summary['uncovered_files'], ['internal/a/a.go'])
+
+    def test_tooling_runs_after_mapped_unit_tests(self):
+        self.repo.write('scripts/test_tool.py', PASSING)
+        self.repo.commit('add a test')
+        code, summary, _ = self.main()
+        self.assertEqual(code, 0)
+        self.assertEqual([entry['name'] for entry in summary['stages']], ['script-unit-tests', TOOLING])
+        self.assertIn('test_passes', self.mapped_unit_log)
+
+    def test_tooling_prerequisites_apply_only_when_it_is_selected(self):
+        # Fixture paths of real scripts that this file does not already name are split, as in
+        # 'scripts/check-pki' + '.sh', so that this file does not become their unit test mapping.
+        path = 'scripts/test_install_pnpm' + '.mjs'
+        self.repo.write(path, '')
+        self.repo.write('scripts/test_tool.py', PASSING)
+        self.repo.commit('change tooling tests')
+        missing = {'node': 'node on PATH'}
+        code, summary, output = self.main(missing=missing)
+        self.assertEqual(code, 1)
+        self.assertIn('not covered by this run: ' + path, output)
+        self.assertEqual(set(self.probed), {'python3', 'node'})
+        self.assertEqual(self.tooling_calls, [])
+        self.assertEqual(self.stages(summary)[TOOLING]['skipped'], 'missing prerequisite: node on PATH')
+        self.assertEqual(summary.get('uncovered_files'), [path])
+        code, summary, _ = self.main(missing=missing, argv=('--base', 'base', '--stage', 'script-unit-tests'))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.probed, [])
+        self.assertEqual(summary.get('uncovered_files'), [path])
+        code, summary, _ = self.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(summary.get('uncovered_files'), [])
+
+    def test_files_named_in_stage_commands_plan_those_stages(self):
+        browser = ['browser-auth', 'browser-ingress', 'browser-pki', 'browser-operations']
+        for path, expected in (
+            ('scripts/check-backup' + '.sh', ['go-and-architecture', 'backup-recovery']),
+            ('scripts/check-web.sh', ['go-and-architecture', 'fixed-images', *browser]),
+            ('scripts/check-pki' + '.sh', ['go-and-architecture', 'public-client-process-faults',
+                                           'standard-ca-rotation-restart']),
+            ('tests/fixtures/multinode/config.json',
+             ['go-and-architecture', 'fixed-images', DUAL_NODE_STAGE, 'compose-runtime']),
+        ):
+            with self.subTest(path=path):
+                self.repo.git('branch', '-f', 'base')
+                if path.endswith('/config.json'):
+                    self.repo.write('tests/fixtures/multinode/fixture.go')
+                    self.repo.commit('add Go fixture')
+                    self.repo.git('branch', '-f', 'base')
+                self.repo.write(path, '')
+                self.repo.commit('change ' + path)
+                self.calls.clear()
+                _, summary, _ = self.main()
+                self.assertEqual(self.calls, expected)
+                self.assertEqual(summary.get('uncovered_files'), [])
+
+    def test_files_under_web_plan_their_browser_stages(self):
+        self.repo.write('scripts/test_check_doc_pointers.py', PASSING)
+        self.repo.commit('add doc pointer test')
+        for path, expected in (
+            ('web/playwright.config.ts', ['go-and-architecture', 'fixed-images', 'browser-auth',
+                                          'browser-ingress', 'browser-pki', 'browser-operations']),
+            ('web/tests/pki.spec.ts', ['go-and-architecture', 'browser-pki']),
+            ('web/README.md', []),
+        ):
+            with self.subTest(path=path):
+                self.repo.git('branch', '-f', 'base')
+                self.repo.write(path, '')
+                self.repo.commit('change ' + path)
+                self.calls.clear()
+                _, summary, _ = self.main()
+                self.assertEqual(self.calls, expected)
+                self.assertEqual(summary.get('uncovered_files'), [])
+                if path.endswith('.md'):
+                    self.assertEqual(summary['unit_tests'], [
+                        {'path': path, 'tests': ['scripts/test_check_doc_pointers.py']},
+                    ])
+
+    def test_files_reached_through_stage_scripts_do_not_plan_stages(self):
+        for name in ('bounded_command', 'aggregate_command', 'build_edge'):
+            self.repo.write('scripts/test_' + name + '.py', PASSING)
+        self.repo.commit('add tooling tests')
+        self.repo.git('branch', '-f', 'base')
+        bounded = 'scripts/bounded-command' + '.py'
+        aggregate_script = 'scripts/aggregate-command' + '.py'
+        build = 'scripts/build-edge' + '.sh'
+        untested = 'scripts/local-helper.sh'
+        for path in (bounded, aggregate_script, build, untested):
+            self.repo.write(path, '')
+        self.repo.commit('change tooling')
+        code, summary, _ = self.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(summary.get('uncovered_files'), [untested])
+        self.assertEqual(summary['unit_tests'], [
+            {'path': aggregate_script, 'tests': ['scripts/test_aggregate_command.py']},
+            {'path': bounded, 'tests': ['scripts/test_bounded_command.py']},
+            {'path': build, 'tests': ['scripts/test_build_edge.py']},
+        ])
+
+    def test_files_only_read_by_tests_are_listed_as_uncovered(self):
+        path = 'deploy/ci/environment/Dockerfile'
+        self.repo.write('scripts/test_ci_environment.py', 'from pathlib import Path\n' + PASSING.replace(
+            '        pass', "        self.assertEqual(Path('%s').read_text(), '')" % path))
+        self.repo.commit('add tooling test')
+        self.repo.git('branch', '-f', 'base')
+        self.repo.write(path, '')
+        self.repo.commit('change environment image')
+        _, summary, _ = self.main()
+        self.assertEqual(summary.get('uncovered_files'), [path])
+        self.assertEqual(self.stages(summary)[TOOLING]['exit_code'], 0)
+
+    def test_files_of_a_committed_deploy_only_change_are_listed_as_uncovered(self):
+        paths = ['deploy/edge/Dockerfile', 'deploy/edge/edge.example.json']
+        for path in paths:
+            self.repo.write(path, '')
+        head = self.repo.commit('change deploy files')
+        code, summary, output = self.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(summary.get('uncovered_files'), paths)
+        for path in paths:
+            self.assertIn('only the required checks cover: ' + path, output)
+        self.assertEqual([entry['name'] for entry in summary['stages']], [TOOLING])
+        self.assertEqual(summary['head'], head)
+        self.assertTrue(summary['evidence_for_head'])
 
     def test_a_clean_run_records_the_commit_and_every_stage(self):
         self.repo.write('tests/integration/logquery/q.go')
@@ -560,13 +730,13 @@ class Run(unittest.TestCase):
         self.assertEqual(summary.get('tree'), tree)
 
     def test_files_outside_go_packages_are_listed_as_not_mapped(self):
-        self.repo.write('web/x.ts', 'export {}\n')
-        self.repo.commit('touch web')
+        self.repo.write('go.sum', '')
+        self.repo.commit('touch go.sum')
         code, summary, output = self.main()
         self.assertEqual(code, 0)
         self.assertEqual(self.calls, [])
-        self.assertEqual(summary['not_mapped'], ['web/x.ts'])
-        self.assertIn('not mapped: web/x.ts', output)
+        self.assertEqual(summary['not_mapped'], ['go.sum'])
+        self.assertIn('not mapped: go.sum', output)
 
     def test_an_unknown_base_is_a_usage_error(self):
         with contextlib.redirect_stderr(io.StringIO()) as errors:
@@ -617,9 +787,9 @@ class Run(unittest.TestCase):
         self.assertIn('no unit test: scripts/lonely.sh', output)
         self.assertIn('no unit test: scripts/test_retired.py', output)
         self.assertNotIn('not mapped', output)
-        self.assertEqual([entry['command'] for entry in summary['stages']], [[UNITTEST + [name] for name in (
+        self.assertEqual(self.stages(summary)['script-unit-tests']['command'], [UNITTEST + [name] for name in (
             'test_alpha_tool.py', 'test_check_doc_pointers.py', 'test_gamma_check.py', 'test_imports_alpha.py',
-            'test_old_helper_user.py', 'test_reads_beta.py')]])
+            'test_old_helper_user.py', 'test_reads_beta.py')])
         self.assertEqual(self.calls, [])
 
     def test_an_untracked_script_maps_to_untracked_unit_tests_that_git_does_not_ignore(self):
@@ -634,7 +804,7 @@ class Run(unittest.TestCase):
             {'path': 'scripts/new_tool.py', 'tests': ['scripts/test_new_tool.py']},
             {'path': 'scripts/test_new_tool.py', 'tests': ['scripts/test_new_tool.py']},
         ])
-        self.assertEqual([entry['command'] for entry in summary['stages']], [[UNITTEST + ['test_new_tool.py']]])
+        self.assertEqual(self.stages(summary)['script-unit-tests']['command'], [UNITTEST + ['test_new_tool.py']])
         self.assertIn('test_passes (', (self.repo.root / '.work/touched/script-unit-tests.log').read_text())
 
     def test_a_script_the_working_tree_holds_does_not_map_through_the_text_of_unit_tests_at_the_merge_base(self):
@@ -677,7 +847,7 @@ class Run(unittest.TestCase):
         seen = []
         code, summary, output = self.main(during=lambda: seen.append(log.exists()))
         self.assertEqual(code, 0)
-        self.assertEqual([entry['name'] for entry in summary['stages']], ['script-unit-tests', 'go-and-architecture'])
+        self.assertEqual([entry['name'] for entry in summary['stages']], ['script-unit-tests', TOOLING, 'go-and-architecture'])
         self.assertEqual(seen, [True])
         entry = summary['stages'][0]
         self.assertEqual(entry['command'], [UNITTEST + ['test_tool.py']])
@@ -686,7 +856,7 @@ class Run(unittest.TestCase):
         self.assertTrue(entry['log'].endswith('.work/touched/script-unit-tests.log'))
         self.assertIn('seconds', entry)
         self.assertIn('test_value (', log.read_text())
-        self.assertIn('Stages: script-unit-tests, go-and-architecture', output)
+        self.assertIn('Stages: script-unit-tests, %s, go-and-architecture' % TOOLING, output)
         self.assertTrue(summary['evidence_for_head'])
 
     def test_failed_script_unit_tests_fail_the_run_and_are_listed_in_failures(self):
@@ -730,7 +900,7 @@ class Run(unittest.TestCase):
         self.repo.write('scripts/tool.py', 'VALUE = 1\n')
         self.repo.write('scripts/test_tool.py', PASSING)
         self.repo.commit('add tool')
-        code, summary, _ = self.main()
+        code, summary, _ = self.main(argv=('--base', 'base', '--stage', 'script-unit-tests'))
         self.assertEqual([entry['name'] for entry in summary['stages']], ['script-unit-tests'])
         self.assertEqual(self.probed, [])
         self.assertEqual(code, 0)

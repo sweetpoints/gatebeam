@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Run the unit tests that a branch's changed scripts and docs map to, and the acceptance stages that test the Go
-packages it touches, and record the commit they ran on.
+"""Run the workflow and tooling contract tests and the checks that a branch's changed files map
+to, and record the commit they ran on.
 
 Usage: python3 scripts/check-touched.py [--base REF] [--stage NAME]...
        python3 scripts/check-touched.py --carry
@@ -25,10 +25,14 @@ merge base did. Every changed file whose name ends in .md, in any directory,
 maps to scripts/test_check_doc_pointers.py, one of whose tests runs
 scripts/check-doc-pointers.py on this repository. A changed file under
 scripts/ that maps to no unit test file, such as a deleted scripts/test_*.py
-file, is listed as no unit test, a warning only. Any other changed file in no
-Go package directory that maps to no unit test file is listed as not mapped:
-one under web/ or deploy/, for example, or the go.mod of a module whose root
-holds no .go file.
+file, is listed as no unit test, a warning only about this Python mapping.
+
+A changed file named by a command argument in scripts/acceptance_stages.py
+maps to that stage, excluding contracts. A changed non-Markdown file under
+web/ maps to the browser stages, except web/tests/<suite>.spec.ts for a
+recorded browser suite, which maps only to browser-<suite>. A file can map
+through both its path and its Go package. Files reached through a stage
+script or read by a test do not gain a stage mapping from that reference.
 
 Each touched package is listed with the runs recorded in
 scripts/acceptance_stages.py that test it: their stage, build tags, and -run
@@ -42,6 +46,12 @@ python3 -m unittest discover -v -s scripts -p <file name>, in the environment
 the script started in, each after a line `$ <command>` in
 .work/touched/script-unit-tests.log.
 
+Next, workflow-tooling-contracts runs the commands of the Check workflow
+and tooling contracts step in .github/actions/native-acceptance/action.yml
+in the caller's environment. The commands share a log, and each runs even
+if an earlier command fails. The Python discovery includes the unit test
+files run by script-unit-tests.
+
 It then runs each needed acceptance stage once, as a whole-suite run of
 scripts/check-system.py runs it (CI's runtime shards add --suite to the
 dual-node stage): the row command unchanged, under the same budget, in the
@@ -53,12 +63,13 @@ gatebeam-*:local images, fixed-images runs, then the dual-node stage if it is
 needed, before scripts/check-pki.sh rebuilds the binary that stage checks
 against the image manifest. The other stages follow in row order. contracts
 never runs: scripts/check-go.sh runs its tests. Below, the stages of the run
-include script-unit-tests.
+include script-unit-tests and workflow-tooling-contracts.
 
 With --stage NAME, given once for each stage, the run holds only the named
-stages of that plan, in the same order. A NAME that is neither
-script-unit-tests nor a stage of scripts/acceptance_stages.py, or a stage the
-plan does not hold, contracts included, is a usage error, and so is a stage
+stages of that plan, in the same order. A NAME that is none of
+script-unit-tests, workflow-tooling-contracts and the stages of
+scripts/acceptance_stages.py, or a stage the plan does not hold, contracts
+included, is a usage error, and so is a stage
 that uses the gatebeam-*:local images unless fixed-images is named too.
 
 Before any stage starts, it checks the tools and settings that
@@ -71,18 +82,31 @@ does not stop the run.
 run starts, the base and merge base, whether the checkout was clean both
 before and after the run, the touched packages, the changed files that map to
 unit test files, with those files, the changed files listed as no unit test
-and as not mapped,
+and as not mapped, the changed files in uncovered_files,
 the --stage names in plan order or null, and each stage's command, exit code,
 duration, log and failed_tests, or why it was skipped. For
-script-unit-tests, command lists its commands, the exit code is the first
-nonzero exit status among them or 0, and failed_tests holds the lines of its
-log that start with FAIL: or ERROR:. For the other stages, failed_tests holds
+script-unit-tests and workflow-tooling-contracts, command lists the commands,
+the exit code is the first nonzero exit status among them or 0, and
+failed_tests holds the lines of the log that start with FAIL: or ERROR:.
+For stages of scripts/acceptance_stages.py, failed_tests holds
 the lines of the stage's log that failed_tests() in
 scripts/acceptance_log.py picks. For go-and-architecture, steps holds each
 step of scripts/check-go.sh with its result, as go_steps() reads it from the
 log. When go-and-architecture is in the run and contracts is needed, an entry
 for contracts follows and says why contracts did not run: contracts_reason()
-gives the cases. A run that starts or ends on a dirty checkout, or that ends
+gives the cases.
+
+A file is uncovered when no stage it maps to ran, including on a
+--stage run or when prerequisites are missing. A run that fails still
+counts as a run. A unit test mapping counts when script-unit-tests or
+workflow-tooling-contracts runs, a contracts mapping counts when
+go-and-architecture runs, and a Node test file named by
+workflow-tooling-contracts counts when that entry runs. A file outside
+scripts/ with no Go package, unit test or stage mapping is also listed as not
+mapped. An uncovered file with a mapping is printed as not covered by this
+run; one with none is printed as only covered by the required checks.
+
+A run that starts or ends on a dirty checkout, or that ends
 on another HEAD than it started on, is not evidence for HEAD. After the
 summary, when a stage other than contracts failed or was skipped, a FAILURES
 block gives, for each such stage, why it was skipped, or its exit code, the
@@ -113,6 +137,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -150,6 +175,12 @@ STEP_END = re.compile(r'(passed|failed): (.+?)(?: \(exit (\d+)\))?$')
 FAILURE_LINES = 20
 # The summary entry that runs the unit tests of changed files, named unlike any stage of acceptance_stages.py.
 SCRIPT_TESTS = 'script-unit-tests'
+TOOLING_CONTRACTS = 'workflow-tooling-contracts'
+NODE_TESTS = ('scripts/test_install_pnpm.mjs', 'scripts/test_install_pnpm_native.mjs')
+TOOLING_COMMANDS = (
+    ('python3', '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py'),
+    ('node', '--test', *NODE_TESTS),
+)
 # The unit test file, one of whose tests runs scripts/check-doc-pointers.py on this repository.
 DOC_POINTER_TESTS = 'scripts/test_check_doc_pointers.py'
 UNITTEST_FAILURE = re.compile(r'(?:FAIL|ERROR): ')
@@ -336,7 +367,7 @@ def run_unit_tests(root, commands, log_path, env):
     status = 0
     with open(log_path, 'wb') as log:
         for command in commands:
-            log.write(('$ %s\n' % ' '.join(command)).encode())
+            log.write(('$ %s\n' % shlex.join(command)).encode())
             log.flush()
             code = subprocess.call(command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
             status = status or code
@@ -344,18 +375,18 @@ def run_unit_tests(root, commands, log_path, env):
 
 
 def print_result(name, code, seconds, log_path):
-    """Print the line that ends the run of stage NAME, or of SCRIPT_TESTS."""
+    """Print the line that ends the run of stage NAME."""
     print('%s %s elapsed=%.3fs log=%s' % ('PASS' if code == 0 else 'FAIL', name, seconds, log_path))
 
 
-def unit_test_entry(root, commands, log_path, env):
+def unit_test_entry(name, root, commands, log_path, env):
     """Run COMMANDS with run_unit_tests(), print the run as a stage's, and return its summary entry."""
-    print('RUN %s' % SCRIPT_TESTS, flush=True)
+    print('RUN %s' % name, flush=True)
     start = time.monotonic()
     code = run_unit_tests(root, commands, log_path, env)
-    entry = {'name': SCRIPT_TESTS, 'command': commands, 'exit_code': code,
+    entry = {'name': name, 'command': commands, 'exit_code': code,
              'seconds': round(time.monotonic() - start, 3), 'log': str(log_path)}
-    print_result(SCRIPT_TESTS, code, entry['seconds'], log_path)
+    print_result(name, code, entry['seconds'], log_path)
     lines = log_path.read_text(errors='replace').splitlines()
     entry['failed_tests'] = [line for line in lines if UNITTEST_FAILURE.match(line)]
     print('\n'.join(line for line in lines if UNITTEST_RESULT.match(line)), flush=True)
@@ -423,10 +454,23 @@ def plan(needed):
     return first + rest, CONTRACTS in needed
 
 
+def file_stages(path):
+    """Stages whose command names PATH, plus the browser stages that cover a web file."""
+    names = {stage.name for stage in STAGES if stage.name != CONTRACTS
+             and any(arg.removeprefix('./') == path for arg in stage.command)}
+    if path.startswith('web/') and not path.endswith('.md'):
+        browser = {stage.name for stage in STAGES if stage.name.startswith('browser-')}
+        suites = {'web/tests/%s.spec.ts' % name.removeprefix('browser-'): name for name in browser}
+        names.update({suites[path]} if path in suites else browser)
+    return names
+
+
 def prerequisites(name):
     """The tools and settings that stage NAME needs, as check() names them; none for SCRIPT_TESTS."""
     if name == SCRIPT_TESTS:
         return []
+    if name == TOOLING_CONTRACTS:
+        return ['python3', 'node']
     needs = ['go', 'docker', 'Docker daemon']
     if name == IMAGE_BUILD:
         # scripts/build-system.sh builds the images with buildx.
@@ -481,7 +525,7 @@ def succeeds(command, env):
 def check(requirement, env):
     """None when REQUIREMENT holds under ENV, else what is missing."""
     path = env.get('PATH', '')
-    if requirement in ('go', 'docker', 'pnpm', 'curl'):
+    if requirement in ('go', 'docker', 'pnpm', 'curl', 'python3', 'node'):
         return None if shutil.which(requirement, path=path) else '%s on PATH' % requirement
     if requirement == 'Docker daemon':
         return None if succeeds(['docker', 'version', '--format', '{{.Server.Version}}'], env) else 'a reachable Docker daemon'
@@ -590,7 +634,7 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
         args.base = 'origin/main'
     by_name = {stage.name: stage for stage in STAGES}
     for name in args.stage or ():
-        if name not in by_name and name != SCRIPT_TESTS:
+        if name not in by_name and name not in (SCRIPT_TESTS, TOOLING_CONTRACTS):
             print('check-touched.py: unknown stage %s' % name, file=sys.stderr)
             return 2
     try:
@@ -612,20 +656,24 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
         return 2
 
     calls = [stage_calls(stage) for stage in STAGES]
-    reports, needed = [], set()
+    reports, package_stages = [], {}
     for directory in packages:
         entries = stage_runs(directory, roots)
         missing, problems = unselected(root, directory, roots, calls)
-        needed.update(name for name, _ in entries)
+        package_stages[directory] = {name for name, _ in entries}
         reports.append({'package': directory or '.', 'stages': [text for _, text in entries],
                         'selected_by_no_stage': missing, 'undecidable_build_constraints': problems})
-    order, contracts_needed = plan(needed)
+    stages_by_file = {path: file_stages(path) | package_stages.get(posixpath.dirname(path), set())
+                      for path in changed}
+    order, contracts_needed = plan(set().union(*stages_by_file.values()))
     unit = [{'path': path, 'tests': tests} for path, tests in sorted(mapped.items()) if tests]
     no_unit_test = [path for path, tests in sorted(mapped.items()) if not tests and in_scripts(path)]
-    not_mapped = [path for path in unmapped if not in_scripts(path) and not mapped.get(path)]
+    not_mapped = [path for path in unmapped if not in_scripts(path) and not mapped.get(path) and not stages_by_file[path]]
     commands = unit_test_commands(sorted({test for entry in unit for test in entry['tests']}))
+    unit_commands = {TOOLING_CONTRACTS: [list(command) for command in TOOLING_COMMANDS]}
     if commands:
-        order = [SCRIPT_TESTS] + order
+        unit_commands = {SCRIPT_TESTS: commands, **unit_commands}
+    order = list(unit_commands) + order
     if args.stage:
         unplanned = [name for name in args.stage if name not in order]
         for name in unplanned:
@@ -673,7 +721,7 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
         'head': head, 'tree': tree, 'base': {'ref': args.base, 'commit': base, 'merge_base': merge_base},
         'clean': not dirty, 'evidence_for_head': False,
         'importers_included': False, 'packages': reports, 'not_mapped': not_mapped,
-        'unit_tests': unit, 'no_unit_test': no_unit_test,
+        'unit_tests': unit, 'no_unit_test': no_unit_test, 'uncovered_files': None,
         'selected_stages': order if args.stage else None, 'stages': [], 'exit_code': None,
     }
     path = out / 'summary.json'
@@ -684,22 +732,21 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
     save()
     passed = set()
     for name in order:
-        if name == SCRIPT_TESTS:
-            summary['stages'].append(unit_test_entry(root, commands, out / (name + '.log'), caller_env))
-            save()
-            continue
-        stage = by_name[name]
-        entry = {'name': name, 'command': list(stage.command)}
+        command = unit_commands[name] if name in unit_commands else list(by_name[name].command)
+        entry = {'name': name, 'command': command}
         if lacking[name]:
             entry['skipped'] = 'missing prerequisite: ' + '; '.join(lacking[name])
         elif name in IMAGE_STAGES and IMAGE_BUILD not in passed:
             entry['skipped'] = 'missing prerequisite: a passing %s run' % IMAGE_BUILD
+        elif name in unit_commands:
+            entry = unit_test_entry(name, root, command, out / (name + '.log'), caller_env)
         else:
+            stage = by_name[name]
             budget = aggregate(stage.budget)
             log_path = out / (name + '.log')
             print('RUN %s budget=%gs base_budget=%ss' % (name, budget, stage.budget), flush=True)
             start = time.monotonic()
-            code = run(root, budget, list(stage.command), log_path, env)
+            code = run(root, budget, command, log_path, env)
             entry.update(exit_code=code, seconds=round(time.monotonic() - start, 3), log=str(log_path))
             print_result(name, code, entry['seconds'], log_path)
             log_text = log_path.read_text(errors='replace')
@@ -717,6 +764,20 @@ def main(argv=None, root=ROOT, environ=None, run=run_stage, probe=check):
                 print('SKIP %s: %s' % (item['name'], item['skipped']), flush=True)
             summary['stages'].append(item)
         save()
+
+    ran = {entry['name'] for entry in summary['stages'] if 'exit_code' in entry}
+    summary['uncovered_files'] = []
+    for file, stages in stages_by_file.items():
+        if CONTRACTS in stages:
+            stages = stages | {GO_STAGE}
+        if mapped.get(file):
+            stages = stages | {SCRIPT_TESTS, TOOLING_CONTRACTS}
+        if file in NODE_TESTS:
+            stages = stages | {TOOLING_CONTRACTS}
+        if not stages & ran:
+            summary['uncovered_files'].append(file)
+            label = 'not covered by this run' if stages else 'only the required checks cover'
+            print('  %s: %s' % (label, file))
 
     head_after, dirty_after = head_and_status(root)
     summary['clean'] = not (dirty or dirty_after)
