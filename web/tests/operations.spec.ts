@@ -1,4 +1,4 @@
-import { test, expect, request as apiRequest } from '@playwright/test';
+import { test, expect, request as apiRequest, type Page } from '@playwright/test';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
 import { connect } from 'node:tls';
@@ -6,9 +6,24 @@ import { execFileSync } from 'node:child_process';
 // Observe asynchronous query completion separately from its unchanged backend deadline.
 const queryObservationTimeout=process.env.GATEBEAM_ACCEPTANCE_EXECUTION==='software-emulated-vm'?60000:5000;
 const faultPreparationTimeout=process.env.GATEBEAM_ACCEPTANCE_EXECUTION==='software-emulated-vm'?120000:10000;
-const fixture=JSON.parse(readFileSync(process.env.GATEBEAM_WEB_FIXTURE!,'utf8'));
-function code(offset=0){let bits='';for(const c of new URL(fixture.enrollment.provisioning_uri).searchParams.get('secret')!)bits+='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5,'0');const bytes=Buffer.from((bits.match(/.{8}/g)||[]).map(v=>parseInt(v,2))),counter=Buffer.alloc(8);counter.writeBigUInt64BE(BigInt(Math.floor(Date.now()/30000)+offset));const h=createHmac('sha1',bytes).update(counter).digest(),n=h[h.length-1]!&15;return((h.readUInt32BE(n)&0x7fffffff)%1000000).toString().padStart(6,'0')}
+// How long the Logs view may take to show an answered action while an older read is still held.
+const heldReadObservationTimeout=process.env.GATEBEAM_ACCEPTANCE_EXECUTION==='software-emulated-vm'?24000:2000;
+async function cancelLogQuery(page: Page, id: string) {
+ const result = page.getByTestId('log-result');
+ await expect(result.locator('p.mono')).toHaveText(id);
+ const cancel = result.getByRole('button', { name: '取消任务' });
+ await expect(cancel).toBeEnabled();
+ const [receipt] = await Promise.all([
+  page.waitForResponse(r => new URL(r.url()).pathname === '/log-queries/' + id + '/cancel' &&
+   r.request().method() === 'POST', { timeout: 10000 }),
+  cancel.click({ timeout: queryObservationTimeout }),
+ ]);
+ expect(receipt.status()).toBe(204);
+}
+
 test('真实 API / 查询 Worker / 数据库：运营范围、覆盖与持久状态',async({page})=>{
+ const fixture=JSON.parse(readFileSync(process.env.GATEBEAM_WEB_FIXTURE!,'utf8'));
+ function code(offset=0){let bits='';for(const c of new URL(fixture.enrollment.provisioning_uri).searchParams.get('secret')!)bits+='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5,'0');const bytes=Buffer.from((bits.match(/.{8}/g)||[]).map(v=>parseInt(v,2))),counter=Buffer.alloc(8);counter.writeBigUInt64BE(BigInt(Math.floor(Date.now()/30000)+offset));const h=createHmac('sha1',bytes).update(counter).digest(),n=h[h.length-1]!&15;return((h.readUInt32BE(n)&0x7fffffff)%1000000).toString().padStart(6,'0')}
  await page.goto('/enroll');await page.getByLabel('一次性绑定资料').fill(JSON.stringify(fixture.enrollment));await page.getByRole('button',{name:'读取绑定资料'}).click();await page.getByLabel('设置密码').fill(fixture.password);await page.getByLabel('动态验证码',{exact:true}).fill(code());await page.getByRole('button',{name:'完成绑定'}).click();await page.getByRole('button',{name:'已保存，关闭并登录'}).click();await page.getByLabel('账号',{exact:true}).fill(fixture.name);await page.getByLabel('密码',{exact:true}).fill(fixture.password);await page.getByRole('button',{name:'继续验证'}).click();await page.getByLabel('动态验证码',{exact:true}).fill(code(1));await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.getByRole('heading',{name:'会话概览'})).toBeVisible();
 
  const headers=async()=>({Origin:fixture.origin,'X-CSRF-Token':(await page.evaluate(()=>sessionStorage.getItem('gatebeam.csrf')))!});
@@ -35,9 +50,9 @@ test('真实 API / 查询 Worker / 数据库：运营范围、覆盖与持久状
  await page.getByLabel('固定路由编号').fill('1');const capacityID=await submitQuery('local','1');await expect(page.getByTestId('log-result').getByRole('status')).toContainText('failed',{timeout:queryObservationTimeout});await expect(page.getByTestId('log-result')).toContainText('capacity');await page.reload();await page.getByRole('button',{name:capacityID,exact:true}).click();await expect(page.getByTestId('log-result')).toContainText('failed');await expect(page.getByTestId('log-result')).toContainText('capacity');expect((await page.request.get('/log-queries/'+capacityID+'/download')).status()).toBe(409);
  await action('pause');
  const pendingLocal=await(await page.request.post('/log-queries',{headers:await headers(),data:{source:'local',SiteIDs:[fixture.siteA],From:fixture.from,To:fixture.to}})).json();await action('coordinate-local');
- await page.getByRole('button',{name:'刷新任务列表'}).click();await page.getByRole('button',{name:pendingLocal.ID,exact:true}).click();await expect(page.getByTestId('log-result')).toContainText('coordinating');await expect(page.getByRole('button',{name:'取消任务'})).toBeEnabled();await page.getByRole('button',{name:'取消任务'}).click();await expect(page.getByTestId('log-result')).toContainText('cancelled');
+ await page.getByRole('button',{name:'刷新任务列表'}).click();await page.getByRole('button',{name:pendingLocal.ID,exact:true}).click();await expect(page.getByTestId('log-result').getByRole('status')).toContainText('coordinating');await cancelLogQuery(page,pendingLocal.ID);await expect(page.getByTestId('log-result').getByRole('status')).toContainText('cancelled');
  const incompleteLocal=await(await page.request.post('/log-queries',{headers:await headers(),data:{source:'local',SiteIDs:[fixture.siteA],From:fixture.from,To:fixture.to}})).json();await action('coordinate-local');await action('expire-local');await page.getByRole('button',{name:'刷新任务列表'}).click();await page.getByRole('button',{name:incompleteLocal.ID,exact:true}).click();await expect(page.getByTestId('log-result')).toContainText('local_incomplete');
- const cancelled=await(await page.request.post('/log-queries',{headers:await headers(),data:{source:'local',SiteIDs:[fixture.siteA],From:fixture.from,To:fixture.to,Route:'0'}})).json();await page.getByRole('button',{name:'刷新任务列表'}).click();await page.getByRole('button',{name:cancelled.ID,exact:true}).click();await page.getByRole('button',{name:'取消任务'}).click();await expect(page.getByTestId('log-result')).toContainText('cancelled');await action('resume');await page.reload();await page.getByRole('button',{name:cancelled.ID,exact:true}).click();await expect(page.getByTestId('log-result')).toContainText('cancelled');
+ const cancelled=await(await page.request.post('/log-queries',{headers:await headers(),data:{source:'local',SiteIDs:[fixture.siteA],From:fixture.from,To:fixture.to,Route:'0'}})).json();await page.getByRole('button',{name:'刷新任务列表'}).click();await page.getByRole('button',{name:cancelled.ID,exact:true}).click();await cancelLogQuery(page,cancelled.ID);await expect(page.getByTestId('log-result').getByRole('status')).toContainText('cancelled');await action('resume');await page.reload();await page.getByRole('button',{name:cancelled.ID,exact:true}).click();await expect(page.getByTestId('log-result')).toContainText('cancelled');
  expect((await page.request.post('/log-queries',{headers:await headers(),data:{SiteIDs:[fixture.siteA],From:fixture.from,To:new Date(Date.parse(fixture.from)+32*86400000).toISOString()}})).status()).toBe(400);
  const knownB=await(await page.request.post('/log-queries',{headers:await headers(),data:{SiteIDs:[fixture.siteB],From:fixture.from,To:fixture.to}})).json();expect(!!knownB.ID).toBe(true);
 
@@ -86,4 +101,129 @@ test('真实 API / 查询 Worker / 数据库：运营范围、覆盖与持久状
  await page.getByText('运营站点 A',{exact:true}).check();await page.getByRole('button',{name:'提交历史查询'}).click();await expect(page.getByRole('alert').filter({hasText:'请等待已有任务结束或到期'})).toBeVisible();
  expect((await page.request.post('/statistics/query',{headers:await headers(),data:{SiteIDs:[fixture.siteB],From:fixture.from,To:fixture.to}})).status()).toBe(403);await page.goto('/console/accounts');await expect(page.getByRole('button',{name:'创建账号并显示一次性绑定'})).toHaveCount(0);await page.goto('/console/backups');await expect(page.getByRole('alert')).toBeVisible();await expect(page.getByTestId('recovery-report')).toHaveCount(0);
  await tokenClient.dispose();console.log('Real API + independent query-worker/DuckDB + local/R2 Parquet + PostgreSQL + local restore CLI/provider failures + current ACL/token revoke browser PASS');
+});
+
+test.describe('日志刷新', () => {
+ const currentID = 'first-query';
+ const chosenID = 'second-query';
+ const listPath = '/log-queries';
+ const detailPath = listPath + '/' + currentID;
+ const cancelPath = detailPath + '/cancel';
+
+ function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+ }
+
+ async function openQueuedJob(page: Page, heldPath: string, releaseOnCancel = false) {
+  let holdNext = false;
+  let state = 'queued';
+  const held = deferred();
+  const release = deferred();
+  const jobs = [{ ID: currentID, State: 'queued' }, { ID: chosenID, State: 'succeeded' }];
+  await page.route(url => ['/auth/session', '/sites', listPath, detailPath,
+   cancelPath, listPath + '/' + chosenID].includes(url.pathname), async route => {
+   const path = new URL(route.request().url()).pathname;
+   if (path === cancelPath && route.request().method() === 'POST') {
+    if (holdNext && path === heldPath) {
+     holdNext = false;
+     held.resolve();
+     await release.promise;
+    }
+    state = 'cancelled';
+    await route.fulfill({ status: 204 });
+    if (releaseOnCancel) release.resolve();
+    return;
+   }
+   const payload = {
+    '/auth/session': { user_id: 'operator', role: 'admin', credential_kind: 'session' },
+    '/sites': { items: [] },
+    [listPath]: { items: [{ ...jobs[0], State: state }, jobs[1]] },
+    [detailPath]: { Job: { ...jobs[0], State: state }, Rows: [] },
+    [listPath + '/' + chosenID]: { Job: jobs[1], Rows: [] },
+   }[path];
+   if (holdNext && path === heldPath) {
+    holdNext = false;
+    held.resolve();
+    await release.promise;
+   }
+   await route.fulfill({ json: payload });
+  });
+  await page.goto('/console/logs');
+  await page.getByRole('button', { name: currentID, exact: true }).click();
+  const result = page.getByTestId('log-result');
+  await expect(result.getByRole('status')).toContainText('queued');
+  holdNext = true;
+  if (heldPath !== cancelPath) await held.promise;
+  return { result, held: held.promise, release: release.resolve };
+ }
+
+ for (const [label, path] of [['任务列表', listPath], ['任务详情', detailPath]]) {
+  test(`日志刷新等待${label}时可取消排队任务`, async ({ page }) => {
+   const { result, release } = await openQueuedJob(page, path, true);
+   try {
+    await expect(result).toBeVisible();
+    await cancelLogQuery(page, currentID);
+    await expect(result.getByRole('status')).toContainText('cancelled');
+   } finally {
+    release();
+   }
+  });
+ }
+
+ async function deliverHeldDetail(page: Page, release: () => void) {
+  const received = page.waitForEvent('requestfinished', request =>
+   new URL(request.url()).pathname === detailPath && request.method() === 'GET');
+  release();
+  await received;
+  await page.evaluate(() => new Promise<void>(resolve =>
+   requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+ }
+
+ test('日志刷新返回先前状态后仍显示已取消任务', async ({ page }) => {
+  const { result, release } = await openQueuedJob(page, detailPath);
+  const status = result.getByRole('status');
+  try {
+   await cancelLogQuery(page, currentID);
+   try {
+    await expect(status).toContainText('cancelled', { timeout: heldReadObservationTimeout });
+   } finally {
+    await deliverHeldDetail(page, release);
+   }
+   expect(await status.textContent()).toContain('cancelled');
+  } finally {
+   release();
+  }
+ });
+
+ test('取消回执未返回时不能改选任务', async ({ page }) => {
+  const { result, held, release } = await openQueuedJob(page, cancelPath);
+  try {
+   await result.getByRole('button', { name: '取消任务' }).click();
+   await held;
+   await expect(page.getByRole('button', { name: chosenID, exact: true })).toBeDisabled();
+   release();
+   await expect(result.getByRole('status')).toContainText('cancelled');
+   await expect(page.getByRole('button', { name: chosenID, exact: true })).toBeEnabled();
+  } finally {
+   release();
+  }
+ });
+
+ test('日志刷新返回先前任务后仍显示所选任务', async ({ page }) => {
+  const { result, release } = await openQueuedJob(page, detailPath);
+  const id = result.locator('p.mono');
+  try {
+   await page.getByRole('button', { name: chosenID, exact: true }).click();
+   try {
+    await expect(id).toHaveText(chosenID, { timeout: heldReadObservationTimeout });
+   } finally {
+    await deliverHeldDetail(page, release);
+   }
+   expect(await id.textContent()).toBe(chosenID);
+  } finally {
+   release();
+  }
+ });
 });
