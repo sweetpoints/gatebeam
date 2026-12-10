@@ -28,13 +28,13 @@ func (l *Lab) startCA(t testing.TB, project, root string, cert, key []byte, clie
 	l.CADirectory = root
 	l.CAContainer = l.Run + "-ca"
 	dbContainer := l.Run + "-ca-db"
-	prepareDocker(t, "run", "-d", "--name", dbContainer, "--network", l.Network, "--network-alias", "ca-database",
+	prepareDocker(t, "ca-database-start", "", "", "run", "-d", "--name", dbContainer, "--network", l.Network, "--network-alias", "ca-database",
 		"--label", "gatebeam.fixture.run="+l.Run, "--memory", "512m", "--cpus", "1", "--pids-limit", "64",
 		"-e", "POSTGRES_PASSWORD=test-only", "-e", "POSTGRES_DB=authority",
 		"postgres:18.6@sha256:979bccfde35445db618c65107d27d08c6c21339d8dc3ad4c830c6633947be0e4")
 	t.Cleanup(func() { CleanupDocker(t, "rm", "-fv", dbContainer) })
-	prepareDocker(t, "exec", dbContainer, "sh", "-ec", "for i in $(seq 1 25); do pg_isready -h 127.0.0.1 -U postgres -d authority && exit 0; sleep 1; done; exit 1")
-	prepareDocker(t, "exec", dbContainer, "psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "CREATE ROLE owned_ca_runtime LOGIN PASSWORD 'test-only'; CREATE ROLE owned_ca_admin LOGIN PASSWORD 'test-only';")
+	prepareDocker(t, "ca-database-ready", "", "", "exec", dbContainer, "sh", "-ec", "for i in $(seq 1 25); do pg_isready -h 127.0.0.1 -U postgres -d authority && exit 0; sleep 1; done; exit 1")
+	prepareDocker(t, "ca-database-roles", "", "", "exec", dbContainer, "psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "CREATE ROLE owned_ca_runtime LOGIN PASSWORD 'test-only'; CREATE ROLE owned_ca_admin LOGIN PASSWORD 'test-only';")
 
 	for file, raw := range map[string][]byte{
 		"owner.dsn":   []byte("postgres://postgres:test-only@ca-database:5432/authority?sslmode=disable"),
@@ -59,8 +59,8 @@ func (l *Lab) startCA(t testing.TB, project, root string, cert, key []byte, clie
 		"fixture_ca_issuer", "owned_ca_runtime",
 		"fixture_ca_operator", "owned_ca_admin",
 	).Replace(string(grants))
-	prepareDocker(t, "exec", dbContainer, "psql", "-U", "postgres", "-d", "authority", "-v", "ON_ERROR_STOP=1", "-c", privileges)
-	prepareDocker(t, "exec", dbContainer, "psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "REVOKE CONNECT ON DATABASE authority FROM PUBLIC; GRANT CONNECT ON DATABASE authority TO owned_ca_runtime, owned_ca_admin;")
+	prepareDocker(t, "ca-database-privileges", "", "", "exec", dbContainer, "psql", "-U", "postgres", "-d", "authority", "-v", "ON_ERROR_STOP=1", "-c", privileges)
+	prepareDocker(t, "ca-database-connect-privileges", "", "", "exec", dbContainer, "psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-c", "REVOKE CONNECT ON DATABASE authority FROM PUBLIC; GRANT CONNECT ON DATABASE authority TO owned_ca_runtime, owned_ca_admin;")
 	recipient, err := os.ReadFile(filepath.Join(root, "online", "recipient.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -90,12 +90,12 @@ func (l *Lab) startCA(t testing.TB, project, root string, cert, key []byte, clie
 		t.Fatal(err)
 	}
 	l.caFile(t, "admin.json", raw)
-	prepareDocker(t, "run", "-d", "--name", l.CAContainer, "--network", l.Network, "--network-alias", "ca.dual.test",
+	prepareDocker(t, "ca-server-start", "", "", "run", "-d", "--name", l.CAContainer, "--network", l.Network, "--network-alias", "ca.dual.test",
 		"--ip", "10.254.248.15", "-p", "127.0.0.1::8444", "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
 		"--mount", "type=bind,src="+root+",dst=/ca,readonly",
 		"--mount", "type=bind,src="+filepath.Join(root, "continuity")+",dst=/continuity", "gatebeam-ca:local", "serve", "-config", "/ca/serve.json")
 	t.Cleanup(func() { CleanupDocker(t, "rm", "-fv", l.CAContainer) })
-	l.CAAddress = prepareDocker(t, "port", l.CAContainer, "8444/tcp")
+	l.CAAddress = prepareDocker(t, "ca-server-port", "", "", "port", l.CAContainer, "8444/tcp")
 }
 
 func (l *Lab) RestartCA(t testing.TB) {
@@ -148,10 +148,10 @@ func (l *Lab) caFile(t testing.TB, name string, raw []byte) {
 	}
 }
 
-func (l *Lab) caCommand(t testing.TB, args ...string) string {
+func (l *Lab) caCommand(t testing.TB, operation string, args ...string) string {
 	t.Helper()
-	return prepareDocker(t, append([]string{"run", "--rm", "--network", l.Network, "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "--cap-drop", "ALL",
-		"--security-opt", "no-new-privileges:true", "--mount", "type=bind,src=" + l.CADirectory + ",dst=/ca", "gatebeam-ca:local"}, args...)...)
+	return prepareDocker(t, "ca-"+operation, "", "", append([]string{"run", "--rm", "--network", l.Network, "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges:true", "--mount", "type=bind,src=" + l.CADirectory + ",dst=/ca", "gatebeam-ca:local", operation}, args...)...)
 }
 
 func (l *Lab) caEAB(t testing.TB, name string, usage domain.Usage) []byte {

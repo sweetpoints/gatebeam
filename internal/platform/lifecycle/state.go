@@ -9,6 +9,10 @@ import (
 )
 
 const (
+	ManagementStartupFailure            = "management_startup_failure"
+	DatabaseUnavailable                 = "database_unavailable"
+	ManagementTLSPublicationUnavailable = "management_tls_publication_unavailable"
+
 	Data         = "data"
 	Management   = "management"
 	ACME         = "acme"
@@ -63,6 +67,7 @@ func (s *State) SetReady(cap string, ready bool) {
 // SetProbeResult records only a fixed result class, never the probe's error
 // text. The existing readiness predicate and maintenance/drain rules remain the
 // sole admission decisions; probe details explain the last completed check.
+// A management result also removes the management startup failure class.
 func (s *State) SetProbeResult(cap string, err error) {
 	if !known(cap) {
 		return
@@ -83,6 +88,26 @@ func (s *State) SetProbeResult(cap string, err error) {
 		s.details = map[string]string{}
 	}
 	s.details["probe_"+cap] = class
+	if cap == Management {
+		delete(s.details, ManagementStartupFailure)
+	}
+}
+
+// RecordManagementStartupRetry reports the last retried class until the
+// first management probe completes.
+func (s *State) RecordManagementStartupRetry(class string) {
+	if class != DatabaseUnavailable && class != ManagementTLSPublicationUnavailable {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, checked := s.details["probe_"+Management]; checked {
+		return
+	}
+	if s.details == nil {
+		s.details = map[string]string{}
+	}
+	s.details[ManagementStartupFailure] = class
 }
 
 func (s *State) Live() bool { s.mu.RLock(); defer s.mu.RUnlock(); return !s.stopped }

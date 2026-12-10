@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"gatebeam/tests/fixtures/dockerdiagnostics"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"math/big"
 	"net/netip"
@@ -27,6 +28,24 @@ import (
 
 const webNginxImage = "ghcr.io/nginx/nginx-unprivileged@sha256:2f67b750ab262c5821e067286dd0dc1adaee0ee8418fbe4956e751ac614b668a"
 
+func webDockerCommand(t *testing.T, budget time.Duration, step, container string, args ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	started := time.Now()
+	b, e := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	if e != nil {
+		elapsed, contextErr := time.Since(started), ctx.Err()
+		diagnostic := fmt.Sprintf("step=%s elapsed=%s budget=%s context=%v", step, elapsed.Round(time.Millisecond), budget, contextErr)
+		if container != "" && contextErr == context.DeadlineExceeded {
+			diagnostic += " " + dockerdiagnostics.Container(container, false)
+		}
+		t.Logf("owned Docker fixture diagnostics: %s", diagnostic)
+		t.Fatalf("owned Docker fixture command %s: %v\n%s", args[0], e, b)
+	}
+	return strings.TrimSpace(string(b))
+}
+
 // The browser fixture uses the production edge process, publication coordinator,
 // PostgreSQL lease consumer and native Nginx. No HTTP route can fabricate an apply receipt.
 func webEdge(t *testing.T, p *pgxpool.Pool, fixture map[string]any) {
@@ -36,21 +55,15 @@ func webEdge(t *testing.T, p *pgxpool.Pool, fixture map[string]any) {
 	if binary == "" || db == "" {
 		t.Fatal("owned edge binary and PostgreSQL required for ingress acceptance")
 	}
-	command := func(args ...string) string {
+	command := func(step, container string, args ...string) string {
 		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		b, e := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
-		if e != nil {
-			t.Fatalf("owned Docker fixture command %s: %v\n%s", args[0], e, b)
-		}
-		return strings.TrimSpace(string(b))
+		return webDockerCommand(t, 15*time.Second, step, container, args...)
 	}
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	network := "gatebeam-web-" + suffix
 	edge := network + "-edge"
 	upstream := network + "-upstream"
-	command("network", "create", "--internal", network)
+	command("network-create", "", "network", "create", "--internal", network)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -58,22 +71,22 @@ func webEdge(t *testing.T, p *pgxpool.Pool, fixture map[string]any) {
 		_ = exec.CommandContext(ctx, "docker", "network", "disconnect", network, db).Run()
 		_ = exec.CommandContext(ctx, "docker", "network", "rm", network).Run()
 	})
-	prefix, e := netip.ParsePrefix(command("network", "inspect", "--format", "{{(index .IPAM.Config 0).Subnet}}", network))
+	prefix, e := netip.ParsePrefix(command("network-subnet", "", "network", "inspect", "--format", "{{(index .IPAM.Config 0).Subnet}}", network))
 	if e != nil {
 		t.Fatal(e)
 	}
 	// The network uses Docker's automatic IPAM pool. Docker26 rejects static
 	// endpoint addresses unless the network has an explicitly configured subnet.
 	// Discover the real assigned addresses rather than guessing allocation order.
-	networkIP := func(container string) netip.Addr {
-		address, err := netip.ParseAddr(command("inspect", "--format", fmt.Sprintf("{{(index .NetworkSettings.Networks %q).IPAddress}}", network), container))
+	networkIP := func(step, container, ownedContainer string) netip.Addr {
+		address, err := netip.ParseAddr(command(step, ownedContainer, "inspect", "--format", fmt.Sprintf("{{(index .NetworkSettings.Networks %q).IPAddress}}", network), container))
 		if err != nil || !address.Is4() || !prefix.Contains(address) {
 			t.Fatal("owned fixture address is outside its Docker network", container, address, err)
 		}
 		return address
 	}
-	command("network", "connect", network, db)
-	dbIP := networkIP(db)
+	command("database-network-connect", "", "network", "connect", network, db)
+	dbIP := networkIP("database-address", db, "")
 	root := t.TempDir()
 	if e = os.Chmod(root, 0755); e != nil {
 		t.Fatal(e)
@@ -133,13 +146,13 @@ func webEdge(t *testing.T, p *pgxpool.Pool, fixture map[string]any) {
 			t.Fatal(e)
 		}
 	}
-	command("run", "-d", "--name", upstream, "--network", network, "--memory", "128m", "--cpus", "0.5", "--pids-limit", "32", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", webNginxImage)
-	upstreamIP := networkIP(upstream)
-	command("create", "--name", edge, "--user", "101:101", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--network", "bridge", "--memory", "256m", "--cpus", "1", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "--tmpfs", "/tmp:size=32m,mode=1777", "-p", "127.0.0.1::8080", "-p", "127.0.0.1::8443", "--mount", "type=bind,src="+files+",dst=/fixture,readonly", "--mount", "type=bind,src="+state+",dst=/state", "--mount", "type=bind,src="+binary+",dst=/gatebeam,readonly", "--entrypoint", "/gatebeam", webNginxImage, "--config", "/fixture/edge.json")
-	command("network", "connect", network, edge)
-	command("start", edge)
+	command("upstream-start", upstream, "run", "-d", "--name", upstream, "--network", network, "--memory", "128m", "--cpus", "0.5", "--pids-limit", "32", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", webNginxImage)
+	upstreamIP := networkIP("upstream-address", upstream, upstream)
+	command("native-edge-create", edge, "create", "--name", edge, "--user", "101:101", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--network", "bridge", "--memory", "256m", "--cpus", "1", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "--tmpfs", "/tmp:size=32m,mode=1777", "-p", "127.0.0.1::8080", "-p", "127.0.0.1::8443", "--mount", "type=bind,src="+files+",dst=/fixture,readonly", "--mount", "type=bind,src="+state+",dst=/state", "--mount", "type=bind,src="+binary+",dst=/gatebeam,readonly", "--entrypoint", "/gatebeam", webNginxImage, "--config", "/fixture/edge.json")
+	command("native-edge-network-connect", edge, "network", "connect", network, edge)
+	command("native-edge-start", edge, "start", edge)
 	if os.Getenv("GATEBEAM_WEB_SUITE") == "pki" {
-		fixture["edgeTLSAddress"] = command("port", edge, "8443/tcp")
+		fixture["edgeTLSAddress"] = command("native-edge-tls-port", edge, "port", edge, "8443/tcp")
 		fixture["edgeContainer"] = edge
 		fixture["upstreamAddress"] = upstreamIP.String()
 		fixture["upstreamNetwork"] = prefix.String()
@@ -177,11 +190,11 @@ func webEdge(t *testing.T, p *pgxpool.Pool, fixture map[string]any) {
 			}
 			started := time.Now()
 			t.Log("preparing owned browser fault edge")
-			command("stop", "-t", "2", edge)
-			command("create", "--name", faultName, "--user", "101:101", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--network", "bridge", "--memory", "256m", "--cpus", "1", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "--tmpfs", "/tmp:size=32m,mode=1777", "-p", "127.0.0.1::8080", "--mount", "type=bind,src="+files+",dst=/fixture,readonly", "--mount", "type=bind,src="+state+",dst=/state", "--mount", "type=bind,src="+control+",dst=/control", "--mount", "type=bind,src="+faultBinary+",dst=/web-edge.test,readonly", "-e", "GATEBEAM_WEB_FAULT_EDGE=1", "--entrypoint", "/web-edge.test", webNginxImage, "-test.run", "^TestWebFaultEdge$", "-test.timeout", "80s")
-			command("network", "connect", network, faultName)
-			command("start", faultName)
-			if e = os.WriteFile(filepath.Join(control, "url"), []byte("http://"+command("port", faultName, "8080/tcp")), 0666); e != nil {
+			command("native-edge-stop", edge, "stop", "-t", "2", edge)
+			command("fault-edge-create", faultName, "create", "--name", faultName, "--user", "101:101", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--network", "bridge", "--memory", "256m", "--cpus", "1", "--pids-limit", "64", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "--tmpfs", "/tmp:size=32m,mode=1777", "-p", "127.0.0.1::8080", "--mount", "type=bind,src="+files+",dst=/fixture,readonly", "--mount", "type=bind,src="+state+",dst=/state", "--mount", "type=bind,src="+control+",dst=/control", "--mount", "type=bind,src="+faultBinary+",dst=/web-edge.test,readonly", "-e", "GATEBEAM_WEB_FAULT_EDGE=1", "--entrypoint", "/web-edge.test", webNginxImage, "-test.run", "^TestWebFaultEdge$", "-test.timeout", "80s")
+			command("fault-edge-network-connect", faultName, "network", "connect", network, faultName)
+			command("fault-edge-start", faultName, "start", faultName)
+			if e = os.WriteFile(filepath.Join(control, "url"), []byte("http://"+command("fault-edge-port", faultName, "port", faultName, "8080/tcp")), 0666); e != nil {
 				t.Error(e)
 			}
 			t.Logf("owned browser fault edge started; native baseline readiness still required, elapsed=%s", time.Since(started).Round(time.Millisecond))
@@ -197,7 +210,7 @@ func webEdge(t *testing.T, p *pgxpool.Pool, fixture map[string]any) {
 	})
 	fixture["faultURLFile"] = filepath.Join(control, "url")
 	fixture["edgeContainer"] = edge
-	fixture["edgeURL"] = "http://" + command("port", edge, "8080/tcp")
+	fixture["edgeURL"] = "http://" + command("native-edge-port", edge, "port", edge, "8080/tcp")
 	fixture["upstreamAddress"] = upstreamIP.String()
 	fixture["upstreamNetwork"] = prefix.String()
 }

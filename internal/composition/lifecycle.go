@@ -66,21 +66,34 @@ func Run(ctx context.Context, mode string, cfg bootstrap.Config) error {
 			}
 		}
 	}()
+	err := retryStartup(roleCtx, mode, state, func() error { return runProcess(roleCtx, mode, cfg) })
+	if roleCtx.Err() != nil && state.Snapshot().Mode == "draining" {
+		return nil
+	}
+	return err
+}
+func retryStartup(ctx context.Context, mode string, state *lifecycle.State, run func() error) error {
 	var err error
-	for roleCtx.Err() == nil {
-		err = runProcess(roleCtx, mode, cfg)
-		if !errors.Is(err, postgres.ErrUnavailable) && !errors.Is(err, ErrManagementUnavailable) {
-			break
+	for ctx.Err() == nil {
+		err = run()
+		var class string
+		switch {
+		case errors.Is(err, postgres.ErrUnavailable):
+			class = lifecycle.DatabaseUnavailable
+		case errors.Is(err, ErrManagementUnavailable):
+			class = lifecycle.ManagementTLSPublicationUnavailable
+		default:
+			return err
+		}
+		if mode == "api" {
+			state.RecordManagementStartupRetry(class)
 		}
 		timer := time.NewTimer(time.Second)
 		select {
-		case <-roleCtx.Done():
+		case <-ctx.Done():
 			timer.Stop()
 		case <-timer.C:
 		}
-	}
-	if roleCtx.Err() != nil && state.Snapshot().Mode == "draining" {
-		return nil
 	}
 	return err
 }
