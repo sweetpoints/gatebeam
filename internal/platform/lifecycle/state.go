@@ -11,6 +11,7 @@ import (
 const (
 	ManagementStartupFailure            = "management_startup_failure"
 	DatabaseUnavailable                 = "database_unavailable"
+	ManagementCRLUnavailable            = "management_crl_unavailable"
 	ManagementTLSPublicationUnavailable = "management_tls_publication_unavailable"
 
 	Data         = "data"
@@ -96,7 +97,9 @@ func (s *State) SetProbeResult(cap string, err error) {
 // RecordManagementStartupRetry reports the last retried class until the
 // first management probe completes.
 func (s *State) RecordManagementStartupRetry(class string) {
-	if class != DatabaseUnavailable && class != ManagementTLSPublicationUnavailable {
+	switch class {
+	case DatabaseUnavailable, ManagementTLSPublicationUnavailable, ManagementCRLUnavailable:
+	default:
 		return
 	}
 	s.mu.Lock()

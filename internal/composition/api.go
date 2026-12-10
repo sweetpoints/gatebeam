@@ -118,38 +118,34 @@ func runAPI(ctx context.Context, cfg bootstrap.Config) error {
 	if e != nil {
 		return e
 	}
-	listener, e := net.Listen("tcp", address)
-	if e != nil {
-		return errors.New("API listener unavailable")
-	}
-	if cfg.APITLSCertificateFile == "" {
-		observeReadiness(ctx, lifecycle.Management, func(c context.Context) error { return verifyRoleHistory(c, cfg, p) })
-	}
-	server := &http.Server{BaseContext: func(net.Listener) context.Context { return ctx }, Handler: roleAdmission(ctx, lifecycle.Management, withWeb(handler, os.DirFS("web/dist"))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
+	var loader *tlsidentity.Loader
 	if cfg.APITLSCertificateFile != "" || cfg.APITLSKeyFile != "" || cfg.APITLSTrustFile != "" {
 		if len(cfg.APITLSClientNames) == 0 || len(cfg.APITLSClientNames) > 32 {
-			listener.Close()
 			return errors.New("API client identities required")
 		}
 		var fetchCRL func(context.Context) ([]byte, error)
 		if cfg.CertificateStatusProfilesFile != "" {
 			trust, err := os.ReadFile(cfg.APITLSTrustFile)
 			if err != nil {
-				listener.Close()
 				return err
 			}
 			source, err := certificates.NewPrivateCRLSource(cfg.CertificateStatusProfilesFile, trust)
 			if err != nil {
-				listener.Close()
 				return err
 			}
 			fetchCRL = source.Fetch
 		}
-		loader, err := tlsidentity.New(tlsidentity.Config{RenewedCertificateFile: privateTLSOutput(cfg), FetchCRL: fetchCRL, CertificateFile: cfg.APITLSCertificateFile, KeyFile: cfg.APITLSKeyFile, TrustFile: cfg.APITLSTrustFile, CRLFile: cfg.APITLSCRLFile, StateFile: cfg.APITLSStateFile, NodeID: fmt.Sprintf("%s/%d", cfg.NodeID, cfg.NodeEpoch), ClientNames: cfg.APITLSClientNames})
+		var err error
+		loader, err = loadManagementTLS(ctx, tlsidentity.Config{RenewedCertificateFile: privateTLSOutput(cfg), FetchCRL: fetchCRL, CertificateFile: cfg.APITLSCertificateFile, KeyFile: cfg.APITLSKeyFile, TrustFile: cfg.APITLSTrustFile, CRLFile: cfg.APITLSCRLFile, StateFile: cfg.APITLSStateFile, NodeID: fmt.Sprintf("%s/%d", cfg.NodeID, cfg.NodeEpoch), ClientNames: cfg.APITLSClientNames})
 		if err != nil {
-			listener.Close()
 			return err
 		}
+	}
+	listener, e := net.Listen("tcp", address)
+	if e != nil {
+		return errors.New("API listener unavailable")
+	}
+	if loader != nil {
 		hint := &tlsFloorHint{log: os.Stderr}
 		observeReadiness(ctx, lifecycle.Management, func(c context.Context) error {
 			if e := hint.probe(lifecycle.FromContext(ctx), loader, time.Now()); e != nil {
@@ -158,7 +154,10 @@ func runAPI(ctx context.Context, cfg bootstrap.Config) error {
 			return verifyRoleHistory(c, cfg, p)
 		})
 		listener = tls.NewListener(listener, loader.TLSConfig())
+	} else {
+		observeReadiness(ctx, lifecycle.Management, func(c context.Context) error { return verifyRoleHistory(c, cfg, p) })
 	}
+	server := &http.Server{BaseContext: func(net.Listener) context.Context { return ctx }, Handler: roleAdmission(ctx, lifecycle.Management, withWeb(handler, os.DirFS("web/dist"))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 
 	stopRenewal := startPrivateTLS(ctx, cfg, p)
 	defer stopRenewal()
@@ -179,6 +178,32 @@ func runAPI(ctx context.Context, cfg bootstrap.Config) error {
 		}
 		<-done
 		return e
+	}
+}
+
+// loadManagementTLS retries the recoverable CRL startup refusal before serving.
+func loadManagementTLS(ctx context.Context, cfg tlsidentity.Config) (*tlsidentity.Loader, error) {
+	state := lifecycle.FromContext(ctx)
+	logged := false
+	for {
+		loader, err := tlsidentity.New(cfg)
+		if !errors.Is(err, tlsidentity.ErrStartupCRLUnavailable) {
+			return loader, err
+		}
+		if state != nil {
+			state.RecordManagementStartupRetry(lifecycle.ManagementCRLUnavailable)
+		}
+		if !logged {
+			fmt.Fprintln(os.Stderr, err)
+			logged = true
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		}
 	}
 }
 

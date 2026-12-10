@@ -84,3 +84,17 @@ func TestProbeResultKeepsAdmissionAndFixedFailureClassTogether(t *testing.T) {
 		t.Fatal("a successful probe bypassed maintenance admission")
 	}
 }
+
+func TestManagementStartupCRLClassLastsUntilFirstProbe(t *testing.T) {
+	s := New(nil)
+	const class = "management_crl_unavailable"
+	s.RecordManagementStartupRetry(class)
+	if got := s.Snapshot().Details[ManagementStartupFailure]; got != class {
+		t.Errorf("management startup class = %q, want %q", got, class)
+	}
+	s.SetProbeResult(Management, nil)
+	s.RecordManagementStartupRetry(class)
+	if got := s.Snapshot().Details[ManagementStartupFailure]; got != "" {
+		t.Errorf("management startup class after first probe = %q, want empty", got)
+	}
+}
