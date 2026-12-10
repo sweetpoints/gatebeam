@@ -26,21 +26,24 @@ class GoToolchainTests(unittest.TestCase):
 if __name__=='__main__':unittest.main()
 
 class InstallerContractTests(unittest.TestCase):
- def test_changed_duckdb_version_or_checksum_fails_before_any_tool_execution(self):
+ def test_installer_differences_fail_before_any_tool_execution(self):
   import tempfile
   from pathlib import Path
   from unittest.mock import patch
   import ci_tools
-  for change in ('version','checksum','missing','matching'):
+  for change in ('version','checksum','missing','browser differs','browser missing','matching'):
    with self.subTest(change=change),tempfile.TemporaryDirectory() as td:
     root=Path(td);source=root/'source';environment=root/'environment';(source/'scripts').mkdir(parents=True);environment.mkdir()
-    for name in ('install-duckdb.py','install-pnpm.mjs'):
+    for name in ('install-duckdb.py','install-pnpm.mjs','install-playwright.mjs'):
      data='VERSION=2.0.0\nSHA256=original\n'
      (source/'scripts'/name).write_text(data);(environment/name).write_text(data)
     if change=='version':(source/'scripts/install-duckdb.py').write_text('VERSION=2.1.0\nSHA256=original\n')
     if change=='checksum':(source/'scripts/install-duckdb.py').write_text('VERSION=2.0.0\nSHA256=updated\n')
     if change=='missing':(environment/'install-duckdb.py').unlink()
+    if change=='browser differs':(environment/'install-playwright.mjs').write_text('different\n')
+    if change=='browser missing':(environment/'install-playwright.mjs').unlink()
     if change=='matching':ci_tools.verify_installers(source,environment)
     else:
+     with self.assertRaises(ValueError):ci_tools.verify_installers(source,environment)
      with patch.object(ci_tools.subprocess,'check_output') as command,self.assertRaises(ValueError):ci_tools.verify_tools(root=source,environment=environment)
      command.assert_not_called()

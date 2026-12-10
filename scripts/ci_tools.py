@@ -23,7 +23,7 @@ def validate_tools(go_mod,package,actual):
 
 
 def verify_installers(root,environment):
- for name in ('install-duckdb.py','install-pnpm.mjs'):
+ for name in ('install-duckdb.py','install-pnpm.mjs','install-playwright.mjs'):
   source=Path(root)/'scripts'/name;installed=Path(environment)/name
   if source.is_symlink() or installed.is_symlink() or not source.is_file() or not installed.is_file() or sha_file(source)!=sha_file(installed):
    raise ValueError('fixed CI environment installer contract differs from source; rebuild the environment')

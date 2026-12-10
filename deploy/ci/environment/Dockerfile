@@ -5,7 +5,7 @@ FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f
 FROM debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4 AS tools
 ARG TARGETARCH
 ARG DEBIAN_MIRROR=https://repo.huaweicloud.com
-ARG ENVIRONMENT_VERSION=2026-11-19.1
+ARG ENVIRONMENT_VERSION=2026-12-10.1
 ENV PATH=/opt/pnpm:/usr/local/go/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin GOCACHE=/opt/gocache GOPATH=/root/go GOPROXY=https://goproxy.cn CGO_ENABLED=0 NPM_CONFIG_REGISTRY=https://registry.npmmirror.com PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
 # Bootstrap HTTPS with the fixed SDK public bundle. The slim base has no
 # ca-certificates package to configure OpenSSL default trust paths yet.
@@ -16,7 +16,9 @@ COPY --from=node /usr/local/ /usr/local/
 COPY --from=clients /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=clients /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 COPY scripts/install-pnpm.mjs /opt/ci/install-pnpm.mjs
-RUN node /opt/ci/install-pnpm.mjs && rm /tmp/pnpm.tgz && mkdir -p /opt/ci-browser && cd /opt/ci-browser && npm install --registry=https://registry.npmmirror.com @playwright/test@1.65.0 && node node_modules/playwright/cli.js install --with-deps chromium
+COPY deploy/ci/environment/browser/ /opt/ci-browser/
+COPY scripts/install-playwright.mjs /opt/ci/install-playwright.mjs
+RUN node /opt/ci/install-pnpm.mjs && rm /tmp/pnpm.tgz && cd /opt/ci-browser && npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmmirror.com && node /opt/ci/install-playwright.mjs /opt/ci-browser/node_modules/playwright/cli.js
 COPY scripts/install-duckdb.py /opt/ci/install-duckdb.py
 RUN python3 /opt/ci/install-duckdb.py /opt/ci/duckdb
 LABEL org.opencontainers.image.version=$ENVIRONMENT_VERSION
@@ -39,7 +41,7 @@ RUN mkdir -p /export && cp "/boot/vmlinuz-${GUEST_KERNEL}+deb13-${TARGETARCH}" /
 # Treat target files as data; tar and compression execute on the build platform.
 FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4 AS guest-pack
 ARG TARGETARCH
-ARG ENVIRONMENT_VERSION=2026-11-19.1
+ARG ENVIRONMENT_VERSION=2026-12-10.1
 RUN --mount=type=bind,from=guest,target=/guest,ro mkdir -p /export && cp /guest/export/vmlinuz /guest/export/initrd.img /export/ && tar -C /guest --exclude=./export --exclude=./proc --exclude=./sys --exclude=./dev --exclude=./boot -czf /export/rootfs.tar.gz .
 RUN cd /export && printf '{"schema_version":1,"version":"%s","architecture":"%s"}\n' "$ENVIRONMENT_VERSION" "$TARGETARCH" > environment.json && sha256sum vmlinuz initrd.img rootfs.tar.gz > SHA256SUMS && tar -cf guest.tar environment.json SHA256SUMS vmlinuz initrd.img rootfs.tar.gz
 FROM scratch AS guest-image

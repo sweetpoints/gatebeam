@@ -176,7 +176,8 @@ FAILURE_LINES = 20
 # The summary entry that runs the unit tests of changed files, named unlike any stage of acceptance_stages.py.
 SCRIPT_TESTS = 'script-unit-tests'
 TOOLING_CONTRACTS = 'workflow-tooling-contracts'
-NODE_TESTS = ('scripts/test_install_pnpm.mjs', 'scripts/test_install_pnpm_native.mjs')
+NODE_TESTS = ('scripts/test_install_pnpm.mjs', 'scripts/test_install_pnpm_native.mjs',
+              'scripts/test_install_playwright.mjs')
 TOOLING_COMMANDS = (
     ('python3', '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py'),
     ('node', '--test', *NODE_TESTS),

@@ -36,7 +36,7 @@ runs:
             node scripts/install-pnpm.mjs
             echo /opt/pnpm >> "$GITHUB_PATH"
             /opt/pnpm/pnpm --dir web install --frozen-lockfile
-            /opt/pnpm/pnpm --dir web exec playwright install --with-deps chromium
+            node scripts/install-playwright.mjs web/node_modules/@playwright/test/cli.js
             ;;
         esac
 
@@ -45,7 +45,7 @@ runs:
       shell: bash
       run: |
         python3 -m unittest discover -s scripts -p 'test_*.py'
-        node --test scripts/test_install_pnpm.mjs scripts/test_install_pnpm_native.mjs
+        node --test scripts/test_install_pnpm.mjs scripts/test_install_pnpm_native.mjs scripts/test_install_playwright.mjs
 
     - name: Build fixed local images
       if: inputs.group == 'images'

@@ -1,0 +1,11 @@
+**
+!deploy
+!deploy/ci
+!deploy/ci/environment
+!deploy/ci/environment/browser
+!deploy/ci/environment/browser/package.json
+!deploy/ci/environment/browser/package-lock.json
+!scripts
+!scripts/install-duckdb.py
+!scripts/install-pnpm.mjs
+!scripts/install-playwright.mjs
