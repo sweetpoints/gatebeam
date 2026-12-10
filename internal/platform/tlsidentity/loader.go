@@ -12,16 +12,24 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"maps"
 	"math/big"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
 var ErrUnavailable = errors.New("private TLS identity or status unavailable")
+
+// ErrStartupCRLUnavailable allows management to retry a failed fetch when
+// neither the stored CRL nor the configured CRL can satisfy the saved floor.
+var ErrStartupCRLUnavailable = unavailable("CRL fetch failed and the CRL file is below the saved floor")
+
+var errCRLBelowFloor = unavailable("CRL number below the saved floor")
+
+func unavailable(check string) error { return fmt.Errorf("%s: %w", check, ErrUnavailable) }
 
 type Config struct {
 	RenewedCertificateFile                                                      string
@@ -82,8 +90,9 @@ func (f statusFloor) validFirstSeen() bool {
 // call. A call drops such serials before it starts a save, and dropping them
 // starts none.
 type Loader struct {
-	cfg   Config
-	hooks hooks
+	cfg        Config
+	hooks      hooks
+	checkpoint floorCheckpoint
 
 	// current is the material parsed from the bytes that the last parse read.
 	current atomic.Pointer[material]
@@ -101,11 +110,12 @@ type Loader struct {
 	// floor is the floor in memory. Its At is the time of the last saved
 	// floor. A change replaces its maps rather than changing them, so that a
 	// save in flight encodes the floor as it was when the save started.
-	floor statusFloor
+	floor       statusFloor
+	acceptedCRL []byte
 	// crls are the CRLs last admitted, by issuer fingerprint.
 	crls map[string]*x509.RevocationList
-	// version counts the changes to the floor's numbers and revocations, and
-	// saved is the version of the last saved floor.
+	// version identifies the state and fetched CRL to save. saved identifies
+	// the last completed save.
 	version, saved uint64
 	// saving is the save in flight, or nil.
 	saving *saveRound
@@ -140,6 +150,7 @@ type hooks struct {
 }
 
 const (
+	inputLimit = 1 << 20
 	// A saved floor has at most floorRevokedLimit revoked serials and
 	// floorNumbersLimit CRL numbers.
 	floorRevokedLimit = 1 << 16
@@ -171,12 +182,15 @@ const (
 	retryGap = time.Second
 )
 
-func read(path string) ([]byte, error) { return readUpTo(path, 1<<20) }
+func read(path string) ([]byte, error) { return readUpTo(path, inputLimit) }
 
 // readUpTo reads the regular file at path when it has at most limit bytes.
 func readUpTo(path string, limit int) ([]byte, error) {
 	s, e := os.Lstat(path)
-	if e != nil || !s.Mode().IsRegular() || s.Size() > int64(limit) {
+	if e != nil {
+		return nil, e
+	}
+	if !s.Mode().IsRegular() || s.Size() > int64(limit) {
 		return nil, ErrUnavailable
 	}
 	return os.ReadFile(path)
@@ -206,32 +220,15 @@ func newLoader(c Config, h hooks) (*Loader, error) {
 	l := &Loader{cfg: c, hooks: h, floor: statusFloor{NodeID: c.NodeID, Numbers: map[string]string{}, Revoked: map[string]bool{}, FirstSeen: map[string]int64{}}}
 	if len(c.ClientNames) > 0 {
 		if c.CRLFile == "" || c.StateFile == "" || c.NodeID == "" {
-			return nil, ErrUnavailable
+			return nil, unavailable("revocation configuration")
 		}
-		if raw, e := readUpTo(c.StateFile, stateLimit); e == nil {
-			minimum, e := read(c.StateFile + ".minimum")
-			h := sha256.Sum256(raw)
-			if e != nil || string(minimum) != hex.EncodeToString(h[:]) {
-				return nil, ErrUnavailable
-			}
-			if json.Unmarshal(raw, &l.floor) != nil || l.floor.NodeID != c.NodeID || l.floor.Numbers == nil || l.floor.Revoked == nil || !l.floor.validFirstSeen() {
-				return nil, ErrUnavailable
-			}
-			if l.floor.FirstSeen == nil {
-				l.floor.FirstSeen = map[string]int64{}
-			}
-		} else if !errors.Is(e, os.ErrNotExist) {
-			if _, minimumErr := os.Lstat(c.StateFile + ".minimum"); minimumErr == nil {
-				return nil, ErrUnavailable
-			}
-			if _, e = os.Lstat(c.StateFile); !os.IsNotExist(e) {
-				return nil, ErrUnavailable
-			}
+		if e := l.restoreFloor(); e != nil {
+			return nil, e
 		}
 	}
 	now := h.now()
 	if now.Before(l.floor.At) {
-		return nil, ErrUnavailable
+		return nil, unavailable("state clock")
 	}
 	if l.floor.At.After(time.Unix(0, 0)) {
 		l.seen.Store(l.floor.At.UnixNano())
@@ -258,53 +255,6 @@ func (f statusFloor) encode() ([]byte, error) {
 	return raw, nil
 }
 
-// save writes floor to the state file and its .minimum file. It replaces
-// neither file unless encode accepts the floor.
-func (l *Loader) save(floor statusFloor) error {
-	raw, e := floor.encode()
-	if e != nil {
-		return e
-	}
-	dir := filepath.Dir(l.cfg.StateFile)
-	st, e := os.Lstat(dir)
-	if e != nil || !st.IsDir() || st.Mode().Perm() != 0700 {
-		return ErrUnavailable
-	}
-	write := func(path string, data []byte) error {
-		f, e := os.CreateTemp(dir, ".tls-floor-")
-		if e != nil {
-			return e
-		}
-		name := f.Name()
-		defer os.Remove(name)
-		if e = f.Chmod(0600); e == nil {
-			_, e = f.Write(data)
-		}
-		if e == nil {
-			e = f.Sync()
-		}
-		e = errors.Join(e, f.Close())
-		if e != nil {
-			return e
-		}
-		return os.Rename(name, path)
-	}
-	h := sha256.Sum256(raw)
-	if e = write(l.cfg.StateFile+".minimum", []byte(hex.EncodeToString(h[:]))); e != nil {
-		return e
-	}
-	if e = write(l.cfg.StateFile, raw); e != nil {
-		return e
-	}
-
-	d, e := os.Open(dir)
-	if e != nil {
-		return e
-	}
-	defer d.Close()
-	return d.Sync()
-}
-
 // saveRound is one attempt to save the floor. done is closed when it ends.
 type saveRound struct{ done chan struct{} }
 
@@ -312,7 +262,7 @@ type saveRound struct{ done chan struct{} }
 // held and no save is in flight.
 func (l *Loader) startSave() *saveRound {
 	r := l.beginSave()
-	go l.runSave(r, l.floor, l.version)
+	go l.runSave(r, l.floor, l.version, l.acceptedCRL)
 	return r
 }
 
@@ -328,13 +278,13 @@ func (l *Loader) beginSave() *saveRound {
 // at seen when the clock is behind it. It then records the result. When the
 // floor changed while it ran, it starts a save of the new floor unless failed
 // is set.
-func (l *Loader) runSave(r *saveRound, floor statusFloor, version uint64) error {
+func (l *Loader) runSave(r *saveRound, floor statusFloor, version uint64, crl []byte) error {
 	floor.At = l.hooks.now()
 	if seen := l.seen.Load(); floor.At.UnixNano() < seen {
 		floor.At = time.Unix(0, seen).UTC()
 	}
 	l.observe(floor.At)
-	e := l.hooks.save(func() error { return l.save(floor) })
+	e := l.hooks.save(func() error { return l.save(floor, crl) })
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.saving = nil
@@ -365,9 +315,9 @@ func (l *Loader) saveNow() error {
 		l.mu.Lock()
 	}
 	r := l.beginSave()
-	floor, version := l.floor, l.version
+	floor, version, crl := l.floor, l.version, l.acceptedCRL
 	l.mu.Unlock()
-	return l.runSave(r, floor, version)
+	return l.runSave(r, floor, version, crl)
 }
 
 // awaitSaved returns once a save of the floor at version v or later has
@@ -449,30 +399,53 @@ func (l *Loader) fetch() {
 // FetchCRL, it first fetches the CRL and checks at the clock reading taken
 // when the fetch returned instead, so that a CRL signed while the request was
 // in flight is accepted, and it fails when that reading is behind
-// requestTime.
+// requestTime. When the fetch fails, it uses the last fetched CRL that a save
+// stored beside the floor if that CRL passes its checks, and the CRL file
+// otherwise; when the CRL file passes its other checks but is below the saved
+// floor, it returns ErrStartupCRLUnavailable.
 func (l *Loader) load(requestTime time.Time) error {
 	now := requestTime
+	fetchFailed := false
+	var stored *fetchedCRL
 	if len(l.cfg.ClientNames) > 0 && l.cfg.FetchCRL != nil {
 		body, received, e := l.callFetch()
 		if received.Before(requestTime) {
-			return ErrUnavailable
+			return unavailable("CRL fetch clock")
 		}
 		now = received
-		l.mu.Lock()
 		l.nextFetch = received.Add(refreshInterval)
-		l.mu.Unlock()
-		if e == nil {
+		fetchFailed = e != nil
+		if !fetchFailed {
 			l.fetched.Store(&fetchedCRL{body: body})
+		} else if raw := l.readStoredCRL(); len(raw) > 0 {
+			stored = &fetchedCRL{body: raw}
 		}
 	}
 	l.observe(now)
-	if _, _, e := l.checkAt(now, l.fetched.Load(), false); e != nil {
-		return e
+	if stored != nil {
+		if _, _, e := l.checkAt(now, stored, false, false); e == nil {
+			l.fetched.Store(stored)
+		} else {
+			l.current.Store(nil)
+		}
 	}
-	if len(l.cfg.ClientNames) == 0 {
-		return nil
+	if stored == nil || l.fetched.Load() != stored {
+		if _, _, e := l.checkAt(now, l.fetched.Load(), false, fetchFailed); e != nil {
+			if fetchFailed && errors.Is(e, errCRLBelowFloor) {
+				return ErrStartupCRLUnavailable
+			}
+			if fetchFailed {
+				return fmt.Errorf("CRL fetch failed, fallback check: %w", e)
+			}
+			return e
+		}
 	}
-	return l.saveNow()
+	if len(l.cfg.ClientNames) > 0 {
+		if e := l.saveNow(); e != nil {
+			return unavailable("save state")
+		}
+	}
+	return nil
 }
 
 // observe raises seen to t.
@@ -857,10 +830,23 @@ func parseCRLs(raw []byte, fetched bool, issuers []*x509.Certificate) *revocatio
 // set. Otherwise, with wait set and a floor in memory that is not saved, it
 // starts a save unless one is in flight, and when the CRL is from the CRL file
 // and raised the floor, it returns once that floor is saved, or ErrUnavailable
-// when the save fails. With wait unset, it starts no save.
-func (l *Loader) admit(s *revocations, now time.Time, wait bool) error {
-	if s.err != nil || s.latest.After(now) || !now.Before(s.earliest) {
-		return ErrUnavailable
+// when the save fails. With wait unset, it starts no save. With
+// startupFallback set, it compares the CRL's numbers with the floor before it
+// checks the validity window, so that a CRL file below the floor is refused as
+// below the floor even when it is outside its window.
+func (l *Loader) admit(s *revocations, raw []byte, now time.Time, wait, startupFallback bool) error {
+	if s.err != nil {
+		if wait {
+			return ErrUnavailable
+		}
+		return unavailable("CRL validation")
+	}
+	outsideWindow := s.latest.After(now) || !now.Before(s.earliest)
+	if outsideWindow && !startupFallback {
+		if wait {
+			return ErrUnavailable
+		}
+		return unavailable("CRL validity window")
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -868,8 +854,15 @@ func (l *Loader) admit(s *revocations, now time.Time, wait bool) error {
 	if e != nil {
 		return e
 	}
+	if outsideWindow {
+		return unavailable("CRL validity window")
+	}
+	remember := s.fetched && s != l.inUse && len(raw) <= inputLimit && !bytes.Equal(l.acceptedCRL, raw)
 	l.crls, l.inUse = s.byIssuer, s
-	if numbers != nil || revoked != nil {
+	if remember {
+		l.acceptedCRL = raw
+	}
+	if numbers != nil || revoked != nil || remember {
 		if numbers != nil {
 			l.floor.Numbers = numbers
 		}
@@ -900,6 +893,7 @@ func (l *Loader) admit(s *revocations, now time.Time, wait bool) error {
 // floor. l.mu is held.
 func (l *Loader) merge(s *revocations, now time.Time) (map[string]string, map[string]bool, map[string]int64, error) {
 	var numbers map[string]string
+	belowFloor := false
 	for _, c := range s.lists {
 		current := l.floor.Numbers[c.issuer]
 		if v, ok := numbers[c.issuer]; ok {
@@ -910,14 +904,21 @@ func (l *Loader) merge(s *revocations, now time.Time) (map[string]string, map[st
 		}
 		if current != "" {
 			n, ok := new(big.Int).SetString(current, 16)
-			if !ok || c.list.Number.Cmp(n) < 0 {
-				return nil, nil, nil, ErrUnavailable
+			if !ok {
+				return nil, nil, nil, unavailable("saved CRL number")
+			}
+			if c.list.Number.Cmp(n) < 0 {
+				belowFloor = true
+				continue
 			}
 		}
 		if numbers == nil {
 			numbers = maps.Clone(l.floor.Numbers)
 		}
 		numbers[c.issuer] = c.number
+	}
+	if belowFloor {
+		return nil, nil, nil, errCRLBelowFloor
 	}
 	var revoked map[string]bool
 	var firstSeen map[string]int64
@@ -993,13 +994,13 @@ func (l *Loader) check() (*material, *pair, error) {
 		l.tend(now)
 		l.mu.Unlock()
 	}
-	return l.checkAt(now, f, true)
+	return l.checkAt(now, f, true, false)
 }
 
 // checkAt checks the identity and, with client names, the CRL in use at now,
 // parsing what the files and f hold when it differs from the current
 // material.
-func (l *Loader) checkAt(now time.Time, f *fetchedCRL, wait bool) (*material, *pair, error) {
+func (l *Loader) checkAt(now time.Time, f *fetchedCRL, wait, startupFallback bool) (*material, *pair, error) {
 	in := l.readInput(f)
 	m := l.current.Load()
 	if m == nil || !m.equal(&in.source) {
@@ -1011,15 +1012,29 @@ func (l *Loader) checkAt(now time.Time, f *fetchedCRL, wait bool) (*material, *p
 		l.parsing.Unlock()
 	}
 	clear(in.key)
+	startup := !wait && len(l.cfg.ClientNames) > 0
+	if startup && l.cfg.TrustFile != "" && m.trust == nil {
+		return nil, nil, unavailable("trust file")
+	}
 	p, e := l.identity(m, now)
 	if e != nil {
+		if startup {
+			return nil, nil, unavailable("server certificate and key")
+		}
 		return nil, nil, ErrUnavailable
 	}
 	if m.served.Load() != p {
 		m.served.Store(p)
 	}
 	if len(l.cfg.ClientNames) > 0 {
-		if e = l.admit(m.status, now, wait); e != nil {
+		if e = l.admit(m.status, m.crl, now, wait, startupFallback); e != nil {
+			if !wait {
+				check := "CRL file"
+				if m.fetched {
+					check = "fetched CRL"
+				}
+				return nil, nil, fmt.Errorf("%s: %w", check, e)
+			}
 			return nil, nil, ErrUnavailable
 		}
 	}

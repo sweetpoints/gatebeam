@@ -5,6 +5,7 @@ package multinode_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	age "filippo.io/age"
 	fixture "gatebeam/tests/fixtures/multinode"
 	"net/http"
@@ -67,23 +68,25 @@ func TestPrivateTLSRotationAndRevocationAcrossRestart(t *testing.T) {
 	if b.Get(t, a, "/") != 200 {
 		t.Fatal("private API status affected unrelated business")
 	}
-	// Restoring the old signed list does not erase the retained status minimum.
 	fixture.Docker(t, "stop", "--time", "2", l.CAContainer)
 	a.Compose(t, "rm", "-sf", "management")
 	a.Compose(t, "up", "-d", "--no-build", "--no-deps", "management")
+	a.Wait(t, "management", "management")
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	request, _ := http.NewRequestWithContext(ctx, "GET", "https://management-api.dual.test/auth/session", nil)
 	if r, e := a.APIClient.Do(request); e == nil {
 		r.Body.Close()
-		t.Fatal("old CRL revived revoked identity after role cold restart")
+		t.Fatal("restarted management admitted the revoked gateway")
+	} else if errors.Is(e, context.DeadlineExceeded) {
+		t.Fatal("revoked gateway request reached its deadline", e)
 	}
 	fixture.Docker(t, "start", l.CAContainer)
 	code, _ := l.Nodes[1].Request(t, "GET", "/sites/"+b.SiteID, nil, b.Session.Cookie, b.Session.CSRF)
 	if code != 200 {
 		t.Fatal("peer management failed", code)
 	}
-	t.Log("actual API and CA listeners automatically loaded replacement X.509 pairs without process restart; actual revoked gateway rejected and persistent minimum blocked stale signed CRL after API replacement")
+	t.Log("Management and CA served renewed certificates without restarting. Recreated management became ready and refused the revoked gateway with the CA stopped.")
 }
 func TestFunctionalCanaryRejectsQueryAndArchiveFailures(t *testing.T) {
 	l := fixture.Start(t)

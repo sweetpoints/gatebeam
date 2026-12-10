@@ -61,6 +61,7 @@ type Node struct {
 	Configs             map[string]bootstrap.Config
 	APIClient           *http.Client `json:"-"`
 	CAAddress           string
+	CAContainer         string
 	CAClient            *http.Client `json:"-"`
 	PublicClient        *http.Client `json:"-"`
 }
@@ -317,12 +318,26 @@ func (n *Node) wait(t testing.TB, role, cap string, budget time.Duration) {
 			t.Logf("owned readiness peer role: node=%s role=%s state=%s state_unavailable=%t transport_class=%s probe_classes=%v", n.label, other, state, unavailable, transport, probeClasses(snapshot))
 		}
 	}
-	t.Fatal("owned role readiness deadline", "node", n.label, "role", role, "capability", cap, "last_status", lastStatus, "last_error", lastError, "logs", n.Compose(t, "logs", "--tail", "8", role))
+	logTail := func(args ...string) string {
+		ctx, cancel := context.WithTimeout(t.Context(), cleanupBudget(25*time.Second))
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+		if err != nil {
+			return strings.TrimSpace(fmt.Sprintf("unavailable: %v\n%s", err, out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	roleLogs := logTail("compose", "-p", n.Info.StoragePrefix, "-f", n.ComposeFile, "logs", "--tail", "8", role)
+	caLogs := "unavailable"
+	if n.CAContainer != "" {
+		caLogs = logTail("logs", "--tail", "8", n.CAContainer)
+	}
+	t.Fatal("owned role readiness deadline", "node", n.label, "role", role, "capability", cap, "last_status", lastStatus, "last_error", lastError, "logs", roleLogs, "CA logs", caLogs)
 }
 
 func managementStartupClass(snapshot lifecycle.Snapshot) string {
 	switch class := snapshot.Details[lifecycle.ManagementStartupFailure]; class {
-	case lifecycle.DatabaseUnavailable, lifecycle.ManagementTLSPublicationUnavailable:
+	case lifecycle.DatabaseUnavailable, lifecycle.ManagementTLSPublicationUnavailable, lifecycle.ManagementCRLUnavailable:
 		return class
 	default:
 		return "unreported"
@@ -881,6 +896,7 @@ func startNodes(t testing.TB, count int, sharedLogin bool, firstReady func(*Lab)
 		}
 		node.APIClient = fixtureTLSClient(rootPool, "management-api.dual.test", node.Port(t, 9443), &pair)
 		node.CAAddress = lab.CAAddress
+		node.CAContainer = lab.CAContainer
 		node.CAClient = fixtureTLSClient(rootPool, "ca.dual.test", lab.CAAddress, nil)
 		if i == 0 && firstReady != nil {
 			firstReady(lab)
