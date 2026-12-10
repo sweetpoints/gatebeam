@@ -29,6 +29,7 @@ import (
 	"gatebeam/internal/platform/testkit"
 	"gatebeam/internal/platform/transaction"
 	rolefixture "gatebeam/tests/fixtures/deployment"
+	"gatebeam/tests/fixtures/dockerdiagnostics"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.yaml.in/yaml/v3"
 	"io"
@@ -51,6 +52,7 @@ var Modes = map[string]string{"nginx": "edge", "management": "api", "background-
 var HealthPorts = map[string]int{"nginx": 19091, "management": 19092, "background-jobs": 19093, "log-query": 19095}
 
 type Node struct {
+	label               string
 	portsMu             sync.Mutex
 	ports               map[string]string
 	Info                domain.NodeDeployment
@@ -76,28 +78,62 @@ type Lab struct {
 
 func Docker(t testing.TB, args ...string) string {
 	t.Helper()
-	return dockerCommand(t, 25*time.Second, args...)
+	return dockerCommand(t, 25*time.Second, "", "", "", args...)
 }
 
 // Only initial owned lab preparation receives the aggregate CI budget. Fault,
 // upgrade and recovery commands keep Docker's original 25-second bound.
-func prepareDocker(t testing.TB, args ...string) string {
+func prepareDocker(t testing.TB, step, node, role string, args ...string) string {
 	t.Helper()
-	return dockerCommand(t, cleanupBudget(25*time.Second), args...)
+	return dockerCommand(t, cleanupBudget(25*time.Second), step, node, role, args...)
 }
-func dockerCommand(t testing.TB, budget time.Duration, args ...string) string {
+
+func dockerCommand(t testing.TB, budget time.Duration, step, node, role string, args ...string) string {
 	t.Helper()
+	command := args
+	var cidfile string
+	if step != "" && args[0] == "run" {
+		cidfile = filepath.Join(t.TempDir(), "container-id")
+		command = append([]string{"run", "--cidfile", cidfile}, args[1:]...)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	defer cancel()
 	started := time.Now()
-	out, e := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	out, e := exec.CommandContext(ctx, "docker", command...).CombinedOutput()
 	if e != nil {
+		elapsed, contextErr := time.Since(started), ctx.Err()
+		if step != "" {
+			fields := "step=" + step
+			if node != "" {
+				fields += " node=" + node
+			}
+			if role != "" {
+				fields += " role=" + role
+			}
+			if cidfile != "" && contextErr == context.DeadlineExceeded {
+				created, ref := "unknown", ""
+				raw, err := os.ReadFile(cidfile)
+				switch {
+				case os.IsNotExist(err):
+					created = "no"
+				case err == nil:
+					// Docker creates the file before its create request and
+					// writes the ID after it, so an empty file rules out nothing.
+					ref = strings.TrimSpace(string(raw))
+					if ref != "" {
+						created = "yes"
+					}
+				}
+				fields += " created=" + created + " " + dockerdiagnostics.Container(ref, created == "no")
+			}
+			t.Logf("owned lab Docker diagnostics: %s", fields)
+		}
 		// Keep fault/upgrade command deadlines unchanged. Record only a fixed
 		// network operation class, never arbitrary arguments or private config.
 		if args[0] == "network" && len(args) > 1 && (args[1] == "connect" || args[1] == "disconnect") {
 			t.Logf("owned network operation failed: operation=%s elapsed=%s budget=%s command_context=%v test_context=%v", args[1], time.Since(started), budget, ctx.Err(), t.Context().Err())
 		}
-		t.Fatalf("owned lab Docker %s failed (elapsed %s, budget %s, context %v): %v %s", args[0], time.Since(started).Round(time.Millisecond), budget, ctx.Err(), e, out)
+		t.Fatalf("owned lab Docker %s failed (elapsed %s, budget %s, context %v): %v %s", args[0], elapsed.Round(time.Millisecond), budget, contextErr, e, out)
 	}
 	return strings.TrimSpace(string(out))
 }
@@ -127,13 +163,13 @@ func (n *Node) Compose(t testing.TB, args ...string) string {
 	command := append([]string{"compose", "-p", n.Info.StoragePrefix, "-f", n.ComposeFile}, args...)
 	if len(args) > 0 && (args[0] == "start" || args[0] == "up") {
 		// Docker readiness is measured separately by the scenario after process startup.
-		return dockerCommand(t, 45*time.Second, command...)
+		return dockerCommand(t, 45*time.Second, "", "", "", command...)
 	}
 	return Docker(t, command...)
 }
-func (n *Node) prepareCompose(t testing.TB, args ...string) string {
+func (n *Node) prepareCompose(t testing.TB, step, role string, args ...string) string {
 	t.Helper()
-	return prepareDocker(t, append([]string{"compose", "-p", n.Info.StoragePrefix, "-f", n.ComposeFile}, args...)...)
+	return prepareDocker(t, step, n.label, role, append([]string{"compose", "-p", n.Info.StoragePrefix, "-f", n.ComposeFile}, args...)...)
 }
 func (n *Node) Port(t testing.TB, port int) string {
 	t.Helper()
@@ -185,8 +221,12 @@ func (n *Node) Health(t testing.TB, role string) lifecycle.Snapshot {
 // startup from an actual not-ready role. A failed probe is never a snapshot.
 func (n *Node) ProbeHealth(t testing.TB, role string) (lifecycle.Snapshot, error) {
 	t.Helper()
+	return probeHealthAt(n.Port(t, HealthPorts[role]))
+}
+
+func probeHealthAt(address string) (lifecycle.Snapshot, error) {
 	client := &http.Client{Timeout: operations.HealthRequestTimeout}
-	r, err := client.Get("http://" + n.Port(t, HealthPorts[role]) + "/status")
+	r, err := client.Get("http://" + address + "/status")
 	if err != nil {
 		return lifecycle.Snapshot{}, err
 	}
@@ -233,7 +273,7 @@ func (n *Node) wait(t testing.TB, role, cap string, budget time.Duration) {
 		time.Sleep(40 * time.Millisecond)
 	}
 	{
-		health, healthError := n.ProbeHealth(t, role)
+		health, healthError := probeHealthAt(address)
 		t.Logf("owned readiness probe after deadline: transport_class=%s probe_classes=%v", observationFailureClass(healthError), probeClasses(health))
 		metadata := func(args ...string) (string, bool) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -241,12 +281,52 @@ func (n *Node) wait(t testing.TB, role, cap string, budget time.Duration) {
 			out, err := exec.CommandContext(ctx, "docker", args...).Output()
 			return strings.TrimSpace(string(out)), err != nil
 		}
+		roleState := func(role string) (string, bool) {
+			return metadata("ps", "-a", "--filter", "label=com.docker.compose.project="+n.Info.StoragePrefix, "--filter", "label=com.docker.compose.service="+role, "--format", "{{.State}} {{.Status}}")
+		}
+		probeRole := func(role string) (lifecycle.Snapshot, string) {
+			port, failed := metadata("port", n.Router, fmt.Sprint(HealthPorts[role])+"/tcp")
+			if failed || port == "" {
+				return lifecycle.Snapshot{}, "unavailable"
+			}
+			snapshot, err := probeHealthAt(port)
+			return snapshot, observationFailureClass(err)
+		}
+		management := health
+		managementTransport := observationFailureClass(healthError)
+		if role != "management" {
+			management, managementTransport = probeRole("management")
+		}
+		t.Logf("owned readiness startup: node=%s management_startup_failure=%s", n.label, managementStartupClass(management))
 		fresh, portUnavailable := metadata("port", n.Router, fmt.Sprint(HealthPorts[role])+"/tcp")
 		state, stateUnavailable := metadata("inspect", "--format", "{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}", n.Router)
-		roleState, roleUnavailable := metadata("ps", "-a", "--filter", "label=com.docker.compose.project="+n.Info.StoragePrefix, "--filter", "label=com.docker.compose.service="+role, "--format", "{{.State}} {{.Status}}")
-		t.Logf("owned readiness endpoint: cached=%s current=%s metadata_unavailable=%t router=%s router_state_unavailable=%t role_state=%s role_state_unavailable=%t", address, fresh, portUnavailable, state, stateUnavailable, roleState, roleUnavailable)
+		waitedState, roleUnavailable := roleState(role)
+		t.Logf("owned readiness endpoint: cached=%s current=%s metadata_unavailable=%t router=%s router_state_unavailable=%t role_state=%s role_state_unavailable=%t", address, fresh, portUnavailable, state, stateUnavailable, waitedState, roleUnavailable)
+		for _, other := range []string{"nginx", "management", "background-jobs", "log-query"} {
+			if other == role {
+				continue
+			}
+			state, unavailable := roleState(other)
+			snapshot, transport := management, managementTransport
+			if other != "management" {
+				snapshot, transport = probeRole(other)
+			}
+			if state == "" && !unavailable {
+				state = "absent"
+			}
+			t.Logf("owned readiness peer role: node=%s role=%s state=%s state_unavailable=%t transport_class=%s probe_classes=%v", n.label, other, state, unavailable, transport, probeClasses(snapshot))
+		}
 	}
-	t.Fatal("owned role readiness deadline", "role", role, "capability", cap, "last_status", lastStatus, "last_error", lastError, "logs", n.Compose(t, "logs", "--tail", "8", role))
+	t.Fatal("owned role readiness deadline", "node", n.label, "role", role, "capability", cap, "last_status", lastStatus, "last_error", lastError, "logs", n.Compose(t, "logs", "--tail", "8", role))
+}
+
+func managementStartupClass(snapshot lifecycle.Snapshot) string {
+	switch class := snapshot.Details[lifecycle.ManagementStartupFailure]; class {
+	case lifecycle.DatabaseUnavailable, lifecycle.ManagementTLSPublicationUnavailable:
+		return class
+	default:
+		return "unreported"
+	}
 }
 
 // Initial administrative fixture creation is preparation, before any timed
@@ -352,7 +432,7 @@ func startNodes(t testing.TB, count int, sharedLogin bool, firstReady func(*Lab)
 	}
 	run := fmt.Sprintf("gatebeam-dual-%d", time.Now().UnixNano())
 	network := run + "-vpc"
-	prepareDocker(t, "network", "create", "--subnet", "10.254.248.0/24", "--label", "gatebeam.fixture.run="+run, network)
+	prepareDocker(t, "network-create", "", "", "network", "create", "--subnet", "10.254.248.0/24", "--label", "gatebeam.fixture.run="+run, network)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), cleanupBudget(15*time.Second))
 		defer cancel()
@@ -361,8 +441,8 @@ func startNodes(t testing.TB, count int, sharedLogin bool, firstReady func(*Lab)
 			t.Error("owned lab network cleanup failed", e)
 		}
 	})
-	prepareDocker(t, "network", "connect", "--alias", "database", network, dbContainer)
-	dbIP := prepareDocker(t, "inspect", "--format", "{{(index .NetworkSettings.Networks "+strconv.Quote(network)+").IPAddress}}", dbContainer)
+	prepareDocker(t, "database-network-connect", "", "", "network", "connect", "--alias", "database", network, dbContainer)
+	dbIP := prepareDocker(t, "database-address", "", "", "inspect", "--format", "{{(index .NetworkSettings.Networks "+strconv.Quote(network)+").IPAddress}}", dbContainer)
 	pool := testkit.Postgres(t)
 	lab := &Lab{Pool: pool, Network: network, Run: run}
 	var consumers []*Node
@@ -468,7 +548,7 @@ func startNodes(t testing.TB, count int, sharedLogin bool, firstReady func(*Lab)
 	lab.startCA(t, project, caRoot, caCert, caKey, clientNames)
 	images := map[string]string{}
 	for role, mode := range Modes {
-		images[role] = prepareDocker(t, "image", "inspect", "gatebeam-"+mode+":local", "--format", "{{.Id}}")
+		images[role] = prepareDocker(t, "role-image-inspect", "", role, "image", "inspect", "gatebeam-"+mode+":local", "--format", "{{.Id}}")
 	}
 	for i := range count {
 		label := string(rune('a' + i))
@@ -486,7 +566,7 @@ func startNodes(t testing.TB, count int, sharedLogin bool, firstReady func(*Lab)
 		if count == 2 && (firstReady == nil || i != 0) {
 			peer = fmt.Sprintf("10.254.248.%d", 21-i)
 		}
-		node := &Node{Info: domain.NodeDeployment{Node: domain.NodeRef{ID: []string{"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"}[i], Epoch: 1}, PrivateAddress: vm, PeerAddress: peer, StoragePrefix: name, Instance: "projects/owned/zones/us-west1-c/instances/" + name, InstanceGroup: "projects/owned/zones/us-west1-c/instanceGroups/" + name, PublicBackend: "projects/owned/regions/us-west1/backendServices/entry", PrivateBackend: "projects/owned/regions/us-west1/backendServices/ca", ComposeFile: filepath.Join(dir, "compose.yaml"), EnvironmentFile: filepath.Join(dir, "node.env"), Roles: map[string]domain.RoleDeployment{}}, ComposeFile: filepath.Join(dir, "compose.yaml"), Router: name + "-router", Secrets: map[string]string{}, Configs: map[string]bootstrap.Config{}}
+		node := &Node{label: label, Info: domain.NodeDeployment{Node: domain.NodeRef{ID: []string{"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"}[i], Epoch: 1}, PrivateAddress: vm, PeerAddress: peer, StoragePrefix: name, Instance: "projects/owned/zones/us-west1-c/instances/" + name, InstanceGroup: "projects/owned/zones/us-west1-c/instanceGroups/" + name, PublicBackend: "projects/owned/regions/us-west1/backendServices/entry", PrivateBackend: "projects/owned/regions/us-west1/backendServices/ca", ComposeFile: filepath.Join(dir, "compose.yaml"), EnvironmentFile: filepath.Join(dir, "node.env"), Roles: map[string]domain.RoleDeployment{}}, ComposeFile: filepath.Join(dir, "compose.yaml"), Router: name + "-router", Secrets: map[string]string{}, Configs: map[string]bootstrap.Config{}}
 		lab.Nodes = append(lab.Nodes, node)
 		database := pool.Config().ConnConfig
 		login := rolefixture.Login{Name: database.User, Password: database.Password}
@@ -741,23 +821,23 @@ func startNodes(t testing.TB, count int, sharedLogin bool, firstReady func(*Lab)
 		if i == 0 {
 			routerArgs = append(routerArgs[:1], append([]string{"--network-alias", "management-api.dual.test"}, routerArgs[1:]...)...)
 		}
-		prepareDocker(t, routerArgs...)
-		node.prepareCompose(t, "create", "--no-build")
-		prepareDocker(t, "network", "connect", "--ip", mainBase+"4", name+"_node-private", node.Router)
-		prepareDocker(t, "network", "connect", "--ip", queryBase+"3", name+"_query-egress", node.Router)
-		prepareDocker(t, "start", node.Router)
+		prepareDocker(t, "router-create", label, "", routerArgs...)
+		node.prepareCompose(t, "compose-create", "", "create", "--no-build")
+		prepareDocker(t, "router-private-network-connect", label, "", "network", "connect", "--ip", mainBase+"4", name+"_node-private", node.Router)
+		prepareDocker(t, "router-query-network-connect", label, "", "network", "connect", "--ip", queryBase+"3", name+"_query-egress", node.Router)
+		prepareDocker(t, "router-start", label, "", "start", node.Router)
 		initArgs := []string{"run", "--rm", "--user", "0:0", "--read-only", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE"}
 		for class := range volumes {
 			initArgs = append(initArgs, "-v", name+"-"+class+":/owned/"+class)
 		}
 		initArgs = append(initArgs, "--entrypoint", "sh", "gatebeam-edge:local", "-ec", "for d in /owned/*; do chmod 700 \"$d\"; chown 101:101 \"$d\"; done; chmod 700 /owned/edge-runtime/releases")
-		prepareDocker(t, initArgs...)
+		prepareDocker(t, "node-volume-permissions", label, "", initArgs...)
 		for role, source := range node.Secrets {
 			seed := name + "-seed-" + role
-			prepareDocker(t, "create", "--name", seed, "--network", "none", "-v", name+"-"+role+"-secret:/dest", "gatebeam-edge:local")
-			prepareDocker(t, "cp", source+"/.", seed+":/dest")
-			prepareDocker(t, "rm", seed)
-			prepareDocker(t, "run", "--rm", "--user", "0:0", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE", "-v", name+"-"+role+"-secret:/dest", "--entrypoint", "sh", "gatebeam-edge:local", "-ec", "chmod 700 /dest; chmod 600 /dest/*; chown -R 101:101 /dest")
+			prepareDocker(t, "node-secret-seed-create", label, role, "create", "--name", seed, "--network", "none", "-v", name+"-"+role+"-secret:/dest", "gatebeam-edge:local")
+			prepareDocker(t, "node-secret-seed-copy", label, role, "cp", source+"/.", seed+":/dest")
+			prepareDocker(t, "node-secret-seed-remove", label, role, "rm", seed)
+			prepareDocker(t, "node-secret-permissions", label, role, "run", "--rm", "--user", "0:0", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "DAC_OVERRIDE", "-v", name+"-"+role+"-secret:/dest", "--entrypoint", "sh", "gatebeam-edge:local", "-ec", "chmod 700 /dest; chmod 600 /dest/*; chown -R 101:101 /dest")
 		}
 		node.admin(t, "prepare-management", cleanupBudget(25*time.Second))
 		previewBudget := cleanupBudget(20 * time.Second)
@@ -790,8 +870,8 @@ func startNodes(t testing.TB, count int, sharedLogin bool, firstReady func(*Lab)
 		}); e != nil {
 			t.Fatal(e)
 		}
-		node.prepareCompose(t, "run", "--no-deps", "--rm", "-T", "nginx", "--config", "/run/gatebeam/edge.json", "--initialize-edge")
-		node.prepareCompose(t, "start", "nginx", "management", "background-jobs", "log-query")
+		node.prepareCompose(t, "compose-initialize-edge", "nginx", "run", "--no-deps", "--rm", "-T", "nginx", "--config", "/run/gatebeam/edge.json", "--initialize-edge")
+		node.prepareCompose(t, "compose-start", "", "start", "nginx", "management", "background-jobs", "log-query")
 		rootPool := x509.NewCertPool()
 		rootPool.AppendCertsFromPEM(trust)
 		node.PublicClient = fixtureTLSClient(rootPool, "management.dual.test", node.Port(t, 8445), nil)
