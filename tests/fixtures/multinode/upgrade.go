@@ -468,7 +468,17 @@ func (o *UpgradeOperations) logRecordedProbes(captured map[string]upgradeObserva
 // These reads run in cleanup only if the test ultimately failed. Expected
 // rejected-version checks must not spend recovery deadlines on diagnostics.
 // They never retry a gate, mutate authority or expose runtime payloads/materials.
-func (o *UpgradeOperations) logFailedNodeStates(ctx context.Context, n *Node) {
+func (o *UpgradeOperations) logFailedNodeStates(ctx context.Context, n *Node, captured map[string]upgradeObservation) {
+	// One cleanupBudget(12*time.Second) deadline bounds the Docker calls of all
+	// role reads together, on top of each call's own
+	// cleanupBudget(3*time.Second).
+	roles, cancelRoles := context.WithTimeout(context.WithoutCancel(ctx), cleanupBudget(12*time.Second))
+	logUpgradeRoleDiagnostics(o.T.Logf, captured, func(role string) (upgradeContainerState, error) {
+		return n.upgradeRoleContainerState(roles, role)
+	}, func(role string) (string, error) {
+		return n.upgradeRoleLog(roles, role)
+	}, upgradeSourceErrorTexts)
+	cancelRoles()
 	if o.Lab.Pool == nil {
 		return
 	}
@@ -571,7 +581,7 @@ func (o *UpgradeOperations) Wait(ctx context.Context, op upgrade.OperationRef) e
 				o.T.Cleanup(func() {
 					if o.T.Failed() {
 						o.logRecordedProbes(captured)
-						o.logFailedNodeStates(ctx, n)
+						o.logFailedNodeStates(ctx, n, captured)
 					}
 				})
 			}
