@@ -14,11 +14,14 @@ import (
 	"gatebeam/internal/platform/bootstrap"
 	"gatebeam/internal/platform/lifecycle"
 	"go.yaml.in/yaml/v3"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -42,6 +45,7 @@ type UpgradeOperations struct {
 }
 
 func NewUpgradeOperations(t testing.TB, l *Lab) *UpgradeOperations {
+	t.Helper()
 	l.Business(t)
 	l.CanarySite(t)
 	o := &UpgradeOperations{T: t, Lab: l, Store: repo.UpgradeStore{Pool: l.Pool}, Images: map[string]string{}, Public: map[string]bool{}, Private: map[string]bool{}}
@@ -49,7 +53,69 @@ func NewUpgradeOperations(t testing.TB, l *Lab) *UpgradeOperations {
 		o.Public[n.Info.Node.ID] = true
 		o.Private[n.Info.Node.ID] = true
 	}
+	if err := o.waitForSetupReadiness(t.Context(), cleanupBudget(10*time.Second)); err != nil {
+		t.Fatalf("owned upgrade setup readiness: %v", err)
+	}
 	return o
+}
+
+func (o *UpgradeOperations) waitForSetupReadiness(ctx context.Context, budget time.Duration) error {
+	type probe struct {
+		node, role, address string
+		state               lifecycle.Snapshot
+		err                 error
+		sampled, fresh      bool
+	}
+	var probes []probe
+	roles := slices.Sorted(maps.Keys(Modes))
+	for _, n := range o.Lab.Nodes {
+		for _, role := range roles {
+			probes = append(probes, probe{node: n.Info.Node.ID, role: role, address: n.Port(o.T, HealthPorts[role])})
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	for {
+		var group sync.WaitGroup
+		for i := range probes {
+			p := &probes[i]
+			p.fresh = false
+			group.Go(func() {
+				state, err := upgradeSnapshot(ctx, p.address)
+				// After the context ends, a failed request keeps the previous sample.
+				if !p.sampled || err == nil || ctx.Err() == nil {
+					p.state, p.err, p.sampled, p.fresh = state, err, true, true
+				}
+			})
+		}
+		group.Wait()
+		ready := true
+		for _, p := range probes {
+			if !p.fresh || p.err != nil || !fixtureReady(p.role, p.state) {
+				ready = false
+				break
+			}
+		}
+		if ready {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			var details strings.Builder
+			for _, p := range probes {
+				s := p.state
+				if p.err == nil && fixtureReady(p.role, s) {
+					continue
+				}
+				fmt.Fprintf(&details, "\nnode=%s role=%s transport=%s live=%t mode=%q data=%t management=%t global-jobs=%t local-cleanup=%t query=%t",
+					p.node, p.role, observationFailureClass(p.err), s.Live, s.Mode, s.Ready[lifecycle.Data],
+					s.Ready[lifecycle.Management], s.Ready[lifecycle.GlobalJobs], s.Ready[lifecycle.LocalCleanup], s.Ready[lifecycle.Query])
+			}
+			return fmt.Errorf("%w%s", ctx.Err(), details.String())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 func (o *UpgradeOperations) node(id string) *Node {
 	for _, n := range o.Lab.Nodes {
@@ -141,8 +207,12 @@ func fixtureReady(role string, s lifecycle.Snapshot) bool {
 	return true
 }
 func (o *UpgradeOperations) snapshot(ctx context.Context, n *Node, role string) (lifecycle.Snapshot, error) {
+	return upgradeSnapshot(ctx, n.Port(o.T, HealthPorts[role]))
+}
+
+func upgradeSnapshot(ctx context.Context, address string) (lifecycle.Snapshot, error) {
 	var s lifecycle.Snapshot
-	req, _ := http.NewRequestWithContext(ctx, "GET", "http://"+n.Port(o.T, HealthPorts[role])+"/status", nil)
+	req, _ := http.NewRequestWithContext(ctx, "GET", "http://"+address+"/status", nil)
 	client := &http.Client{Timeout: operations.HealthRequestTimeout}
 	r, e := client.Do(req)
 	if e != nil {

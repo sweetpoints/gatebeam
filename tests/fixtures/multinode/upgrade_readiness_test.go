@@ -5,6 +5,7 @@ package multinode
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"gatebeam/internal/modules/deployment/application/upgrade"
 	"gatebeam/internal/modules/deployment/domain"
 	"gatebeam/internal/platform/lifecycle"
@@ -13,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -139,4 +141,86 @@ func TestHealthProbeReturnsRestartEOFThenActualUnreadyState(t *testing.T) {
 	if err != nil || !state.Live || state.Mode != "serving" || state.Ready["global-jobs"] {
 		t.Fatalf("actual role state unavailable after retry: state=%+v error=%v", state, err)
 	}
+}
+
+func TestNewUpgradeOperationsWaitsForNginxData(t *testing.T) {
+	var probes atomic.Int32
+	node := upgradeSetupNode(t, "node-a", func() bool { return probes.Add(1) > 1 })
+	NewUpgradeOperations(t, upgradeSetupLab(node))
+	if got := probes.Load(); got < 2 {
+		t.Fatalf("setup returned before nginx reported data ready: probes=%d", got)
+	}
+}
+
+func TestNewUpgradeOperationsNamesUnreadyRoleAtDeadline(t *testing.T) {
+	t.Setenv("GATEBEAM_ACCEPTANCE_EXECUTION", "native")
+	unready := upgradeSetupNode(t, "node-a", func() bool { return false })
+	ready := upgradeSetupNode(t, "node-b", func() bool { return true })
+	lab := upgradeSetupLab(unready, ready)
+	start := time.Now()
+	failure := upgradeSetupFailure(t, lab)
+	if !strings.Contains(failure, "context deadline exceeded") ||
+		strings.Count(failure, "role=") != 1 ||
+		!strings.Contains(failure, "node=node-a role=nginx") ||
+		!strings.Contains(failure, "data=false") {
+		t.Fatalf("setup failure did not name just the unready role and its state: %q", failure)
+	}
+	if elapsed := time.Since(start); elapsed < 10*time.Second || elapsed > 12*time.Second {
+		t.Fatalf("setup did not fail within the expected deadline window: %s", elapsed)
+	}
+}
+
+func upgradeSetupLab(nodes ...*Node) *Lab {
+	return &Lab{Nodes: nodes, BusinessInstance: &Business{}, CanarySiteID: "canary"}
+}
+
+func upgradeSetupNode(t *testing.T, id string, nginxData func() bool) *Node {
+	t.Helper()
+	n := &Node{Router: id, Info: domain.NodeDeployment{Node: domain.NodeRef{ID: id}}, ports: map[string]string{}}
+	for role, port := range HealthPorts {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/status" {
+				http.NotFound(w, r)
+				return
+			}
+			ready := map[string]bool{}
+			switch role {
+			case "nginx":
+				ready[lifecycle.Data] = nginxData()
+			case "management":
+				ready[lifecycle.Management] = true
+			case "background-jobs":
+				ready[lifecycle.GlobalJobs], ready[lifecycle.LocalCleanup] = true, true
+			case "log-query":
+				ready[lifecycle.Query] = true
+			}
+			json.NewEncoder(w).Encode(lifecycle.Snapshot{Live: true, Mode: "serving", Ready: ready})
+		}))
+		t.Cleanup(server.Close)
+		n.ports[fmt.Sprintf("%s/%d", n.Router, port)] = server.Listener.Addr().String()
+	}
+	return n
+}
+
+type upgradeSetupFatal string
+
+type upgradeSetupTB struct{ testing.TB }
+
+func (t upgradeSetupTB) Fatalf(format string, args ...any) {
+	panic(upgradeSetupFatal(fmt.Sprintf(format, args...)))
+}
+
+func upgradeSetupFailure(t *testing.T, lab *Lab) (failure string) {
+	t.Helper()
+	defer func() {
+		if v := recover(); v != nil {
+			if msg, ok := v.(upgradeSetupFatal); ok {
+				failure = string(msg)
+			} else {
+				panic(v)
+			}
+		}
+	}()
+	NewUpgradeOperations(upgradeSetupTB{t}, lab)
+	return ""
 }
