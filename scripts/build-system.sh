@@ -14,8 +14,13 @@ set -- --build-arg "SOURCE_DATE_EPOCH=$epoch" --label "org.opencontainers.image.
  --label "org.opencontainers.image.source=https://github.com/$repository" \
  --build-arg "WEB_CHECK_TIMEOUT=$(python3 scripts/acceptance_budget.py 90)" \
  --build-arg "WEB_INSTALL_TIMEOUT=$(python3 scripts/acceptance_budget.py 120)"
-scripts/build-edge.sh
-python3 scripts/aggregate-command.py 90 env GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -p 2 -trimpath -o .work/build/gatebeam-ca ./gatebeam-ca/cmd/gatebeam-ca
+ca_package=./gatebeam-ca/cmd/gatebeam-ca
+scripts/build-edge.sh "$ca_package"
+if [ -n "${GATEBEAM_CI_BUILD_INPUT:-}" ]; then
+ python3 scripts/aggregate-command.py --label 'Go module fetch' 120 \
+  env GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go list -mod=readonly -deps "$ca_package" >/dev/null
+fi
+python3 scripts/aggregate-command.py --label "go build $ca_package" 90 env GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -p 2 -trimpath -o .work/build/gatebeam-ca "$ca_package"
 mkdir -p .work/artifacts
 builder="gatebeam-build-$(date +%s)-$$"
 cleanup(){ bounded 20 docker buildx rm -f "$builder" >/dev/null 2>&1 || :; }
