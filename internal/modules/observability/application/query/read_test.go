@@ -90,7 +90,10 @@ func (j *readJobs) ClaimWithin(transaction.Scope) (Input, bool, error) {
 func (j *readJobs) CompleteWithin(transaction.Scope, Input, []domain.QueryRow, string) error {
 	return errors.New("unexpected complete")
 }
-func (j *readJobs) ExpireLocalWithin(transaction.Scope) error {
+func (j *readJobs) ExpireLocalWithin(_ transaction.Scope, id string) error {
+	if id != j.in.Job.ID {
+		return errors.New("expected the read job")
+	}
 	j.log.add("expire")
 	if j.in.Job.State == "coordinating" {
 		j.in.Job.State = "succeeded"

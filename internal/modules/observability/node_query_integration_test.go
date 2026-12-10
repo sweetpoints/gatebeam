@@ -157,7 +157,7 @@ func TestLocalQueryPartsCannotBeClaimedByPeer(t *testing.T) {
 	if _, e = pool.Exec(ctx, `UPDATE observability_queries SET created_at=clock_timestamp()-interval '2 minutes' WHERE id=$1`, job.ID); e != nil {
 		t.Fatal(e)
 	}
-	if e = runner.Within(ctx, func(sc transaction.Scope) error { return stores[1].ExpireLocalWithin(sc) }); e != nil {
+	if e = runner.Within(ctx, func(sc transaction.Scope) error { return stores[1].ExpireLocalWithin(sc, job.ID) }); e != nil {
 		t.Fatal(e)
 	}
 	page, e := service.Fetch(ctx, actor, job.ID, "")
