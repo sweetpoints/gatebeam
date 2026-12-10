@@ -15,6 +15,24 @@ import (
 	"time"
 )
 
+func TestProcStatTaskRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stat    string
+		running bool
+	}{
+		{name: "sleeping", stat: "42 (worker) Z copy) S 1 42 42 0 -1 4194304\n", running: true},
+		{name: "zombie", stat: "42 (worker) Z 1 42 42 0 -1 4194304\n", running: false},
+		{name: "dead", stat: "42 (worker) X 1 42 42 0 -1 4194304\n", running: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := procStatTaskRunning(tc.stat); got != tc.running {
+				t.Errorf("procStatTaskRunning(%q) = %t, want %t", tc.stat, got, tc.running)
+			}
+		})
+	}
+}
+
 func TestCancellationKillsProcessGroupAndCleansSlot(t *testing.T) {
 	dir := t.TempDir()
 	pidfile := filepath.Join(dir, "child")
@@ -33,6 +51,7 @@ func TestCancellationKillsProcessGroupAndCleansSlot(t *testing.T) {
 	if _, e = engine.Execute(t.Context(), f, []domain.Object{o}); !errors.Is(e, ErrTimeout) {
 		t.Fatal(e)
 	}
+	deadline := time.Now().Add(time.Second)
 	raw, e := os.ReadFile(pidfile)
 	if e != nil {
 		t.Fatal("child never started", e)
@@ -41,31 +60,34 @@ func TestCancellationKillsProcessGroupAndCleansSlot(t *testing.T) {
 	// A container PID 1 may not reap orphaned children. kill(pid, 0) then
 	// still finds a zombie even though it cannot execute or retain open files.
 	// Verify termination, rather than requiring the container init to reap it.
-	running := func() bool {
+	checkChild := func() (running bool, status string) {
 		if syscall.Kill(pid, 0) != nil {
-			return false
+			return false, ""
 		}
-		if runtime.GOOS == "linux" {
-			status, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
-				return false
-			}
-			if err == nil {
-				end := strings.LastIndex(string(status), ") ")
-				if end >= 0 && strings.HasPrefix(string(status[end+2:]), "Z ") {
-					return false
-				}
-			}
+		if runtime.GOOS != "linux" {
+			return true, ""
 		}
-		return true
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return false, ""
+		}
+		if err != nil {
+			return true, err.Error()
+		}
+		return procStatTaskRunning(string(stat)), string(stat)
 	}
-	deadline := time.Now().Add(time.Second)
-	for running() && time.Now().Before(deadline) {
+	for {
+		running, status := checkChild()
+		if !running {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			if runtime.GOOS == "linux" {
+				t.Fatal("child survived cancellation", pid, "process status:", status)
+			}
+			t.Fatal("child survived cancellation", pid)
+		}
 		time.Sleep(10 * time.Millisecond)
-	}
-	if running() {
-		status, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-		t.Fatal("child survived cancellation", pid, "process status:", string(status))
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "query-*"))
 	if len(files) != 0 {
@@ -85,6 +107,15 @@ func TestCancellationKillsProcessGroupAndCleansSlot(t *testing.T) {
 	if _, e = engine.Execute(t.Context(), f, []domain.Object{o}); e != nil {
 		t.Fatal(fmt.Sprint("slot not reusable: ", e))
 	}
+}
+
+func procStatTaskRunning(stat string) bool {
+	end := strings.LastIndex(stat, ") ")
+	if end < 0 {
+		return true
+	}
+	state := stat[end+2:]
+	return !strings.HasPrefix(state, "Z ") && !strings.HasPrefix(state, "X ")
 }
 
 func TestRestartRemovesOnlyOwnedTemporaryDirectories(t *testing.T) {
