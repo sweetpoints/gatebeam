@@ -1,0 +1,7 @@
+{
+  "name": "ci-browser",
+  "private": true,
+  "dependencies": {
+    "@playwright/test": "1.65.0"
+  }
+}

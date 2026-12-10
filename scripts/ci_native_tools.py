@@ -14,7 +14,7 @@ def install(image,destination=Path('/')):
  if not architecture:raise ValueError('unsupported Linux build host')
  with tempfile.TemporaryDirectory(prefix='native-ci-tools-') as temporary:
   root=Path(temporary);load_guest(image,architecture,root)
-  subprocess.run(['tar','-xzf',str(root/'rootfs.tar.gz'),'-C',str(destination),'./usr/local/go','./opt/ci-browser','./opt/ci/install-pnpm.mjs','./opt/ci/install-duckdb.py'],check=True,timeout=300)
+  subprocess.run(['tar','-xzf',str(root/'rootfs.tar.gz'),'-C',str(destination),'./usr/local/go','./opt/ci-browser','./opt/ci/install-pnpm.mjs','./opt/ci/install-duckdb.py','./opt/ci/install-playwright.mjs'],check=True,timeout=300)
 
 
 if __name__=='__main__':install(os.environ.get('GATEBEAM_CI_GUEST_IMAGE',''))

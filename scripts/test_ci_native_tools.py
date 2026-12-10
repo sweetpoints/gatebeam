@@ -18,4 +18,6 @@ class NativeToolsTests(unittest.TestCase):
     args=command.call_args.args[0]
     self.assertIn('./usr/local/go',args);self.assertNotIn('./opt/pnpm',args)
     self.assertIn('./opt/ci-browser',args)
+    for name in ('install-pnpm.mjs','install-duckdb.py','install-playwright.mjs'):
+     self.assertIn('./opt/ci/'+name,args)
     self.assertNotIn('curl',args)
