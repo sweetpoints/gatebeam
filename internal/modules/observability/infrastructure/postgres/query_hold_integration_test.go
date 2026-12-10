@@ -174,7 +174,7 @@ func TestNodeQueryHoldsCleanupOnlyWhileAPartCanRead(t *testing.T) {
 		}
 		f.requireStates(j.ID, "coordinating", map[string]string{holdNodeA: "queued", holdNodeB: "queued"})
 		f.requireReleased(whileCoordinating)
-		if e := f.runner.Within(t.Context(), func(sc transaction.Scope) error { return repo.NewNodeScope(holdNodeB, 1).ExpireLocalWithin(sc) }); e != nil {
+		if e := f.runner.Within(t.Context(), func(sc transaction.Scope) error { return repo.NewNodeScope(holdNodeB, 1).ExpireLocalWithin(sc, j.ID) }); e != nil {
 			t.Fatal(e)
 		}
 		f.requireStates(j.ID, "succeeded", map[string]string{holdNodeA: "queued", holdNodeB: "queued"})

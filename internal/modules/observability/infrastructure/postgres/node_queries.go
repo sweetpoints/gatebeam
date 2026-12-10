@@ -13,8 +13,8 @@ import (
 
 // partWindow is the SQL interval, counted from a local query's creation,
 // within which its node parts can be claimed, keep a current lease and be
-// completed, and heldKeys can hold their objects. ExpireLocalWithin selects the
-// coordinating queries that have reached it.
+// completed, and heldKeys can hold their objects. expireLocalWithin finishes
+// the coordinating queries that have reached it.
 const partWindow = `interval '90 seconds'`
 
 func (s *Store) PrepareLocalWithin(sc transaction.Scope, job query.Job, targets []query.LocalNode) (out query.Job, err error) {
@@ -210,42 +210,45 @@ func aggregateLocal(ctx context.Context, tx pgx.Tx, id string, expired bool) err
 	return evictFinished(ctx, tx, account)
 }
 
-// ExpireLocalWithin finishes, as aggregateLocal does with expired set, each
-// coordinating job created partWindow or more ago that no other transaction
-// holds. At most domain.MaxActiveQueries jobs are active, so one call
-// reaches every such job.
-func (s *Store) ExpireLocalWithin(sc transaction.Scope) error {
-	return platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
+// ExpireLocalWithin finishes job id, as aggregateLocal does with expired set,
+// when it is coordinating, was created partWindow or more ago, and no other
+// transaction holds its row; otherwise it changes nothing.
+func (s *Store) ExpireLocalWithin(sc transaction.Scope, id string) error {
+	_, err := s.expireLocalWithin(sc, &id)
+	return err
+}
+
+// ExpireNextLocalWithin finishes, as aggregateLocal does with expired set, the
+// oldest coordinating job, by created_at and id, that was created partWindow or
+// more ago and that no other transaction holds. It reports false when there is
+// no such job. Call it in a separate transaction for each job.
+func (s *Store) ExpireNextLocalWithin(sc transaction.Scope) (bool, error) {
+	return s.expireLocalWithin(sc, nil)
+}
+
+func (s *Store) expireLocalWithin(sc transaction.Scope, target *string) (finished bool, err error) {
+	const dueJob = `state='coordinating' AND created_at<=clock_timestamp()-` + partWindow + ` AND ($1::uuid IS NULL OR id=$1)`
+	err = platform.Use(sc, func(ctx context.Context, tx pgx.Tx) error {
 		var due bool
-		if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM observability_queries WHERE state='coordinating' AND created_at<=clock_timestamp()-`+partWindow+`)`).Scan(&due); e != nil || !due {
+		if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM observability_queries WHERE `+dueJob+`)`, target).Scan(&due); e != nil || !due {
 			return e
 		}
 		if _, e := tx.Exec(ctx, finishedLock); e != nil {
 			return e
 		}
-		rows, e := tx.Query(ctx, `SELECT id::text FROM observability_queries WHERE state='coordinating' AND created_at<=clock_timestamp()-`+partWindow+` ORDER BY created_at LIMIT $1 FOR UPDATE SKIP LOCKED`, domain.MaxActiveQueries)
+		var id string
+		e := tx.QueryRow(ctx, `SELECT id::text FROM observability_queries WHERE `+dueJob+` ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, target).Scan(&id)
+		if e == pgx.ErrNoRows {
+			return nil
+		}
 		if e != nil {
 			return e
 		}
-		ids := []string{}
-		for rows.Next() {
-			var id string
-			if e = rows.Scan(&id); e != nil {
-				rows.Close()
-				return e
-			}
-			ids = append(ids, id)
-		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
+		if e = aggregateLocal(ctx, tx, id, true); e != nil {
 			return e
 		}
-		for _, id := range ids {
-			if e = aggregateLocal(ctx, tx, id, true); e != nil {
-				return e
-			}
-		}
+		finished = true
 		return nil
 	})
+	return
 }

@@ -145,8 +145,8 @@ func downloadable(j Job) bool { return j.State == "succeeded" && !j.ExpiresAt.Be
 // readableWithin reads job id for a without its stored result. The job must
 // belong to a exactly, and a must currently have view access to every site
 // of its filter. For a coordinating job, when the jobs store has
-// ExpireLocalWithin, it then runs it, as the Coordinator does, and reads the
-// job again.
+// ExpireLocalWithin, it runs it for id alone, which finishes the job if it is
+// due, and reads the job again.
 func (s *Service) readableWithin(sc transaction.Scope, a ActorRef, id string) (Input, error) {
 	in, e := s.jobs.JobWithin(sc, id)
 	if e != nil {
@@ -158,8 +158,10 @@ func (s *Service) readableWithin(sc transaction.Scope, a ActorRef, id string) (I
 	if e = s.security.RequireWithin(sc, a, in.Filter.SiteIDs); e != nil {
 		return Input{}, e
 	}
-	if expirer, ok := s.jobs.(interface{ ExpireLocalWithin(transaction.Scope) error }); ok && in.Job.State == "coordinating" {
-		if e = expirer.ExpireLocalWithin(sc); e != nil {
+	if expirer, ok := s.jobs.(interface {
+		ExpireLocalWithin(transaction.Scope, string) error
+	}); ok && in.Job.State == "coordinating" {
+		if e = expirer.ExpireLocalWithin(sc, id); e != nil {
 			return Input{}, e
 		}
 		return s.jobs.JobWithin(sc, id)
@@ -179,15 +181,29 @@ func (c *Coordinator) Step(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 70*time.Second)
 	defer cancel()
 	s := c.service
+	if expirer, ok := s.jobs.(interface {
+		ExpireNextLocalWithin(transaction.Scope) (bool, error)
+	}); ok {
+		// At most domain.MaxActiveQueries jobs are active, so this many
+		// transactions reach every due job.
+		for range domain.MaxActiveQueries {
+			var finished bool
+			err := s.tx.Within(ctx, func(sc transaction.Scope) (err error) {
+				finished, err = expirer.ExpireNextLocalWithin(sc)
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			if !finished {
+				break
+			}
+		}
+	}
 	var in Input
 	var found bool
 	e := s.tx.Within(ctx, func(sc transaction.Scope) error {
 		var e error
-		if expirer, ok := s.jobs.(interface{ ExpireLocalWithin(transaction.Scope) error }); ok {
-			if e = expirer.ExpireLocalWithin(sc); e != nil {
-				return e
-			}
-		}
 		in, found, e = s.jobs.ClaimWithin(sc)
 		return e
 	})

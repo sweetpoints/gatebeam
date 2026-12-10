@@ -21,7 +21,8 @@ const (
 // finished, or record that a cancelled job's execution has stopped, and the
 // eviction that follows, so that concurrent ones cannot leave more finished
 // jobs stored than evictFinished allows. A transaction takes it before it
-// locks or changes any observability_queries row.
+// locks or changes any observability_queries row. A transaction that takes it
+// makes at most one job finished.
 const finishedLock = `SELECT pg_advisory_xact_lock(hashtextextended('observability_finished_queries',0))`
 
 // cancelledRunning is the SQL condition, on observability_queries row q, of
